@@ -1,0 +1,649 @@
+namespace ferrocal.solver
+
+priv fn st_approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn st_approx_rel(a: f64, b: f64, rel_tol: f64, abs_tol: f64) -> bool {
+    let diff: f64 = (a - b).abs()
+    let scale: f64 = if a.abs() > b.abs() { a.abs() } else { b.abs() }
+    diff <= abs_tol || diff <= rel_tol * scale
+}
+
+priv fn st_mass_balance_err(eq: EquilibriumResult, target_x: Vec<f64>) -> f64 {
+    let n_comp: u64 = target_x.len()
+    let max_err: f64 = 0.0
+    for k in 0..n_comp {
+        let sum_k: f64 = 0.0
+        for p in 0..eq.phases.len() {
+            sum_k += eq.phases[p].fraction * eq.phases[p].composition[k]
+        }
+        let err: f64 = (sum_k - target_x[k]).abs()
+        if err > max_err {
+            max_err = err
+        }
+    }
+    max_err
+}
+
+priv fn st_build_isomorphous_ab() -> ferrocal.model.CompiledSystem fails { ferrocal.FerrocalError } {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT A    FCC_A1         50.0    0.0   0.0 !
+    ELEMENT B    FCC_A1         60.0    0.0   0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE LIQUID % 1 1.0 !
+    CONSTITUENT LIQUID :A,B: !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :A,B: !
+
+    PARAMETER G(FCC_A1,A;0) 298.15 -25.0*T*LN(T); 3000 N !
+    PARAMETER G(FCC_A1,B;0) 298.15 -25.0*T*LN(T); 3000 N !
+    PARAMETER G(LIQUID,A;0) 298.15 +10000.0 - 10.0*T - 25.0*T*LN(T); 3000 N !
+    PARAMETER G(LIQUID,B;0) 298.15 +14000.0 - 10.0*T - 25.0*T*LN(T); 3000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    ferrocal.model.compile_system(db, ["A", "B"], .None)?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Binary Regular-Solution Miscibility Gap
+// ---------------------------------------------------------------------------
+
+test "binary regular solution miscibility gap splits into two symmetric instances" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT A    FCC_A1         50.0    0.0   0.0 !
+    ELEMENT B    FCC_A1         50.0    0.0   0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :A,B: !
+
+    PARAMETER G(FCC_A1,A;0) 298.15 0.0; 3000 N !
+    PARAMETER G(FCC_A1,B;0) 298.15 0.0; 3000 N !
+    PARAMETER L(FCC_A1,A,B;0) 298.15 +25000.0; 3000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db, ["A", "B"], .None)?
+    let opts: SolverOptions = SolverOptions.default()
+    let eq: EquilibriumResult = solve_equilibrium(sys, 1000.0, ferrocal.P_STD, [0.5, 0.5], opts)?
+
+    assert eq.converged
+    assert eq.kkt_residual < 1.0e-7
+    assert eq.phases.len() == 2
+    assert eq.phases[0].phase_name == "FCC_A1"
+    assert eq.phases[1].phase_name == "FCC_A1"
+    assert st_approx_eq(eq.phases[0].fraction, 0.5, 1.0e-4)
+    assert st_approx_eq(eq.phases[1].fraction, 0.5, 1.0e-4)
+    assert st_approx_eq(eq.phases[0].composition[1] + eq.phases[1].composition[1], 1.0, 1.0e-4)
+    assert (eq.phases[0].composition[1] - eq.phases[1].composition[1]).abs() > 0.5
+    assert st_approx_eq(eq.mu[0], eq.mu[1], 1.0e-3)
+    assert st_mass_balance_err(eq, [0.5, 0.5]) < 1.0e-7
+}
+
+// ---------------------------------------------------------------------------
+// 2. Binary Eutectic / 2-Phase Liquid-Solid Equilibrium
+// ---------------------------------------------------------------------------
+
+test "binary eutectic 2-phase liquid-solid equilibrium satisfies lever rule and KKT" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT A    FCC_A1         50.0    0.0   0.0 !
+    ELEMENT B    BCC_A2         60.0    0.0   0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE LIQUID % 1 1.0 !
+    CONSTITUENT LIQUID :A,B: !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :A,B: !
+    PHASE BCC_A2 % 1 1.0 !
+    CONSTITUENT BCC_A2 :A,B: !
+
+    PARAMETER G(FCC_A1,A;0) 298.15 0.0; 3000 N !
+    PARAMETER G(FCC_A1,B;0) 298.15 +8000.0; 3000 N !
+    PARAMETER G(BCC_A2,A;0) 298.15 +8000.0; 3000 N !
+    PARAMETER G(BCC_A2,B;0) 298.15 0.0; 3000 N !
+    PARAMETER G(LIQUID,A;0) 298.15 +10000.0 - 10.0*T; 3000 N !
+    PARAMETER G(LIQUID,B;0) 298.15 +12000.0 - 10.0*T; 3000 N !
+    PARAMETER L(LIQUID,A,B;0) 298.15 -5000.0; 3000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db, ["A", "B"], .None)?
+    let opts: SolverOptions = SolverOptions.default()
+    let target_x: Vec<f64> = [0.75, 0.25]
+    let eq: EquilibriumResult = solve_equilibrium(sys, 750.0, ferrocal.P_STD, target_x, opts)?
+
+    assert eq.converged
+    assert eq.kkt_residual < 1.0e-7
+    assert eq.phases.len() == 2
+    assert st_approx_eq(eq.phases[0].fraction + eq.phases[1].fraction, 1.0, 1.0e-8)
+    assert st_mass_balance_err(eq, target_x) < 1.0e-7
+
+    // Check lever rule explicitly.
+    let x0: f64 = eq.phases[0].composition[1]
+    let x1: f64 = eq.phases[1].composition[1]
+    assert (x0 - x1).abs() > 0.05
+    let lever_f0: f64 = (target_x[1] - x1) / (x0 - x1)
+    assert st_approx_eq(eq.phases[0].fraction, lever_f0, 1.0e-6)
+
+    // Verify all phase driving forces satisfy stability bound.
+    let dfs: Vec<DrivingForceResult> = compute_all_driving_forces(sys, 750.0, ferrocal.P_STD, eq.mu, opts.pdens)
+    assert dfs.len() == 3
+    for i in 0..dfs.len() {
+        assert dfs[i].driving_force >= -1.0e-5
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. 3-Phase Ternary Equilibrium
+// ---------------------------------------------------------------------------
+
+test "ternary 3-phase equilibrium satisfies Gibbs phase rule and mass balance" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT A    ALPHA          50.0    0.0   0.0 !
+    ELEMENT B    BETA           50.0    0.0   0.0 !
+    ELEMENT C    GAMMA          50.0    0.0   0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE ALPHA % 1 1.0 !
+    CONSTITUENT ALPHA :A,B,C: !
+    PHASE BETA % 1 1.0 !
+    CONSTITUENT BETA :A,B,C: !
+    PHASE GAMMA % 1 1.0 !
+    CONSTITUENT GAMMA :A,B,C: !
+
+    PARAMETER G(ALPHA,A;0) 298.15 -20000.0; 3000 N !
+    PARAMETER G(ALPHA,B;0) 298.15 0.0; 3000 N !
+    PARAMETER G(ALPHA,C;0) 298.15 0.0; 3000 N !
+
+    PARAMETER G(BETA,A;0) 298.15 0.0; 3000 N !
+    PARAMETER G(BETA,B;0) 298.15 -20000.0; 3000 N !
+    PARAMETER G(BETA,C;0) 298.15 0.0; 3000 N !
+
+    PARAMETER G(GAMMA,A;0) 298.15 0.0; 3000 N !
+    PARAMETER G(GAMMA,B;0) 298.15 0.0; 3000 N !
+    PARAMETER G(GAMMA,C;0) 298.15 -20000.0; 3000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db, ["A", "B", "C"], .None)?
+    let opts: SolverOptions = SolverOptions.default()
+    let target_x: Vec<f64> = [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
+    let eq: EquilibriumResult = solve_equilibrium(sys, 1000.0, ferrocal.P_STD, target_x, opts)?
+
+    assert eq.converged
+    assert eq.kkt_residual < 1.0e-7
+    assert eq.phases.len() == 3
+    assert st_mass_balance_err(eq, target_x) < 1.0e-7
+    let f_sum: f64 = eq.phases[0].fraction + eq.phases[1].fraction + eq.phases[2].fraction
+    assert st_approx_eq(f_sum, 1.0, 1.0e-7)
+    // Symmetric ternary system -> equal chemical potentials for A, B, C.
+    assert st_approx_eq(eq.mu[0], eq.mu[1], 1.0e-2)
+    assert st_approx_eq(eq.mu[1], eq.mu[2], 1.0e-2)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Order-Disorder (BCC_B2/BCC_A2) & :G Ideal Gas Pressure Equilibrium
+// ---------------------------------------------------------------------------
+
+test "order-disorder BCC_B2 equilibrium and ideal gas pressure shift" {
+    let tdb_od: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT VA   VACUUM         0.0     0.0   0.0 !
+    ELEMENT AL   FCC_A1         26.982  0.0   0.0 !
+    ELEMENT NI   FCC_A1         58.693  0.0   0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    TYPE_DEFINITION A GES A_P_D BCC_B2 DIS_PART BCC_A2 ,,, !
+
+    PHASE BCC_A2 % 2 1 3 !
+    CONSTITUENT BCC_A2 :AL,NI:VA: !
+
+    PHASE BCC_B2 %A 3 0.5 0.5 3 !
+    CONSTITUENT BCC_B2 :AL,NI:AL,NI:VA: !
+
+    PARAMETER G(BCC_A2,AL:VA;0) 298.15 -5000.0 - 10.0*T; 6000 N !
+    PARAMETER G(BCC_A2,NI:VA;0) 298.15 -8000.0 - 12.0*T; 6000 N !
+    PARAMETER L(BCC_A2,AL,NI:VA;0) 298.15 -40000.0 + 5.0*T; 6000 N !
+
+    PARAMETER G(BCC_B2,AL:NI:VA;0) 298.15 -35000.0 + 4.0*T; 6000 N !
+    PARAMETER G(BCC_B2,NI:AL:VA;0) 298.15 -35000.0 + 4.0*T; 6000 N !
+    """
+    let db_od = ferrocal.tdb.parse_tdb(tdb_od)?
+    let sys_od: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db_od, ["AL", "NI", "VA"], .None)?
+    let opts: SolverOptions = SolverOptions.default()
+    let eq_od: EquilibriumResult = solve_equilibrium(sys_od, 1000.0, ferrocal.P_STD, [0.5, 0.5], opts)?
+
+    assert eq_od.converged
+    assert eq_od.phases.len() == 1
+    assert eq_od.phases[0].phase_name == "BCC_B2"
+    // Sublattice ordering: y_Al(subl 0) != y_Al(subl 1).
+    assert (eq_od.phases[0].site_fractions[0] - eq_od.phases[0].site_fractions[2]).abs() > 0.2
+    let .Some(idx_a2) = sys_od.find_phase_idx("BCC_A2") else {
+        assert false
+        return ()
+    }
+    let gm_dis: f64 = ferrocal.model.eval_gm(sys_od, idx_a2, 1000.0, ferrocal.P_STD, [0.5, 0.5, 1.0])
+    assert eq_od.gm < gm_dis
+
+    // Ideal gas :G pressure dependence.
+    let tdb_gas: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT O    GAS            15.999  0.0   0.0 !
+    SPECIES O2   O2 !
+    TYPE_DEFINITION % SEQ * !
+    PHASE GAS:G % 1 1.0 !
+    CONSTITUENT GAS:G :O2: !
+    PARAMETER G(GAS,O2;0) 298.15 -1000.0 - 205.0*T + RTLNP#; 6000 N !
+    """
+    let db_gas = ferrocal.tdb.parse_tdb(tdb_gas)?
+    let sys_gas: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db_gas, ["O"], .None)?
+    let eq1: EquilibriumResult = solve_equilibrium(sys_gas, 1000.0, ferrocal.P_STD, [1.0], opts)?
+    let eq10: EquilibriumResult = solve_equilibrium(sys_gas, 1000.0, 10.0 * ferrocal.P_STD, [1.0], opts)?
+    let expected_shift: f64 = (ferrocal.R_GAS * 1000.0 * 10.0f64.ln()) / 2.0
+    assert eq1.converged && eq10.converged
+    assert st_approx_rel(eq10.gm - eq1.gm, expected_shift, 1.0e-9, 1.0e-6)
+}
+
+// ---------------------------------------------------------------------------
+// 5. :Y Ionic Liquid & :I Ionic Solid Electroneutrality Equilibrium
+// ---------------------------------------------------------------------------
+
+test "ionic liquid :Y and ionic solid :I electroneutrality equilibrium" {
+    let tdb_il: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT VA   VACUUM         0.0     0.0   0.0 !
+    ELEMENT FE   BCC_A2         55.845  0.0   0.0 !
+    ELEMENT O    GAS            15.999  0.0   0.0 !
+
+    SPECIES FE+2  FE1/+2 !
+    SPECIES O-2   O1/-2 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE IONIC_LIQ:Y % 2 1 1 !
+    CONSTITUENT IONIC_LIQ:Y :FE+2:O-2,VA: !
+
+    PARAMETER G(IONIC_LIQ,FE+2:O-2;0) 298.15 -250000.0 - 40.0*T; 6000 N !
+    PARAMETER G(IONIC_LIQ,FE+2:VA;0) 298.15 -10000.0 - 20.0*T; 6000 N !
+    PARAMETER L(IONIC_LIQ,FE+2:O-2,VA;0) 298.15 -15000.0; 6000 N !
+    """
+    let db_il = ferrocal.tdb.parse_tdb(tdb_il)?
+    let sys_il: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db_il, ["FE", "O", "VA"], .None)?
+    let opts: SolverOptions = SolverOptions.default()
+    let eq_il: EquilibriumResult = solve_equilibrium(sys_il, 1800.0, ferrocal.P_STD, [0.7, 0.3], opts)?
+    assert eq_il.converged
+    assert eq_il.phases.len() == 1
+    assert st_mass_balance_err(eq_il, [0.7, 0.3]) < 1.0e-6
+
+    // :I Ionic Solid with electroneutrality: (CA+2, NA+1)1 : (CL-1, VA)2.
+    let tdb_is: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT VA   VACUUM         0.0     0.0   0.0 !
+    ELEMENT CA   FCC_A1         40.078  0.0   0.0 !
+    ELEMENT NA   BCC_A2         22.990  0.0   0.0 !
+    ELEMENT CL   GAS            35.453  0.0   0.0 !
+
+    SPECIES CA+2  CA1/+2 !
+    SPECIES NA+1  NA1/+1 !
+    SPECIES CL-1  CL1/-1 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE HALIDE:I % 2 1 2 !
+    CONSTITUENT HALIDE:I :CA+2,NA+1:CL-1,VA: !
+
+    PARAMETER G(HALIDE,CA+2:CL-1;0) 298.15 -795000.0 - 50.0*T; 3000 N !
+    PARAMETER G(HALIDE,NA+1:CL-1;0) 298.15 -411000.0 - 40.0*T; 3000 N !
+    PARAMETER G(HALIDE,CA+2:VA;0) 298.15 -10000.0; 3000 N !
+    PARAMETER G(HALIDE,NA+1:VA;0) 298.15 -10000.0; 3000 N !
+    """
+    let db_is = ferrocal.tdb.parse_tdb(tdb_is)?
+    let sys_is: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db_is, ["CA", "NA", "CL", "VA"], .None)?
+    let target_is: Vec<f64> = [0.2, 0.2, 0.6]
+    let eq_is: EquilibriumResult = solve_equilibrium(sys_is, 800.0, ferrocal.P_STD, target_is, opts)?
+    assert eq_is.converged
+    assert st_mass_balance_err(eq_is, target_is) < 1.0e-6
+    let y_is: Vec<f64> = eq_is.phases[0].site_fractions
+    let net_charge: f64 = 2.0 * y_is[0] + 1.0 * y_is[1] - 2.0 * y_is[2]
+    assert net_charge.abs() < 1.0e-5
+}
+
+// ---------------------------------------------------------------------------
+// 6. MQMQA (SUBQ) Molten Salt Equilibrium
+// ---------------------------------------------------------------------------
+
+test "MQMQA SUBQ molten salt equilibrium converges with exact mass balance" {
+    let db: ferrocal.tdb.TdbDatabase = ferrocal.tdb.TdbDatabase.new()
+    db.elements.push(ferrocal.tdb.ElementDef { name: "LI", ref_state: "BCC", mass: 6.941, h298: 0.0, s298: 0.0 })
+    db.elements.push(ferrocal.tdb.ElementDef { name: "NA", ref_state: "BCC", mass: 22.99, h298: 0.0, s298: 0.0 })
+    db.elements.push(ferrocal.tdb.ElementDef { name: "F", ref_state: "GAS", mass: 18.998, h298: 0.0, s298: 0.0 })
+
+    let e_lif: u64 = db.expr_pool.const_node(-600000.0)
+    let e_naf: u64 = db.expr_pool.const_node(-570000.0)
+    let e_xs: u64 = db.expr_pool.const_node(-12000.0)
+
+    let mq: ferrocal.tdb.MqmqaPhaseDef = ferrocal.tdb.MqmqaPhaseDef {
+        is_subq: true,
+        cation_groups: [1, 1],
+        anion_groups: [1],
+        pairs: [
+            ferrocal.tdb.MqmqaPairDef {
+                cation: "LI",
+                anion: "F",
+                zeta: 6.0,
+                stoichiometry: [1.0, 1.0],
+                body: ferrocal.tdb.PiecewiseExpr { branches: [ferrocal.tdb.PiecewiseBranch { t_min: 298.15, t_max: 3000.0, expr_id: e_lif }] }
+            },
+            ferrocal.tdb.MqmqaPairDef {
+                cation: "NA",
+                anion: "F",
+                zeta: 6.0,
+                stoichiometry: [1.0, 1.0],
+                body: ferrocal.tdb.PiecewiseExpr { branches: [ferrocal.tdb.PiecewiseBranch { t_min: 298.15, t_max: 3000.0, expr_id: e_naf }] }
+            }
+        ],
+        quadruplets: [
+            ferrocal.tdb.MqmqaQuadruplet { cations: ["LI", "LI"], anions: ["F", "F"], coordinations: [6.0, 6.0, 6.0, 6.0] },
+            ferrocal.tdb.MqmqaQuadruplet { cations: ["LI", "NA"], anions: ["F", "F"], coordinations: [6.0, 6.0, 6.0, 6.0] },
+            ferrocal.tdb.MqmqaQuadruplet { cations: ["NA", "NA"], anions: ["F", "F"], coordinations: [6.0, 6.0, 6.0, 6.0] }
+        ],
+        excess_terms: [
+            ferrocal.tdb.MqmqaExcessTerm {
+                mixing_code: "G",
+                cations: ["LI", "NA"],
+                anions: ["F", "F"],
+                exponents: [0, 0],
+                additional_constituents: [],
+                additional_exponent: 0,
+                expr_id: e_xs
+            }
+        ]
+    }
+
+    db.phases.push(ferrocal.tdb.PhaseDef {
+        name: "SALT_LIQ",
+        type_defs: "%",
+        model_hint: ferrocal.tdb.ModelHint.MqmqaSubq,
+        site_ratios: [1.0, 1.0],
+        constituents: [["LI", "NA"], ["F"]],
+        magnetic_afm: 0.0,
+        magnetic_p: 0.0,
+        has_magnetic: false,
+        disordered_part: .None,
+        never_disorder: false,
+        mqmqa: .Some(move mq)
+    })
+
+    let sys: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db, ["LI", "NA", "F"], .None)?
+    let opts: SolverOptions = SolverOptions.default()
+    let target_x: Vec<f64> = [0.25, 0.25, 0.50]
+    let eq: EquilibriumResult = solve_equilibrium(sys, 1100.0, ferrocal.P_STD, target_x, opts)?
+
+    assert eq.converged
+    assert eq.phases.len() == 1
+    assert eq.gm.is_finite()
+    assert st_mass_balance_err(eq, target_x) < 1.0e-5
+}
+
+// ---------------------------------------------------------------------------
+// 7. Mixing Properties, Driving Forces, and Equilibrium Sensitivities
+// ---------------------------------------------------------------------------
+
+test "mixing props, driving forces, and equilibrium sensitivities match thermodynamics" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT A    FCC_A1         50.0    0.0   0.0 !
+    ELEMENT B    FCC_A1         60.0    0.0   0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :A,B: !
+
+    PARAMETER G(FCC_A1,A;0) 298.15 -5000.0 - 20.0*T*LN(T); 3000 N !
+    PARAMETER G(FCC_A1,B;0) 298.15 -8000.0 - 22.0*T*LN(T); 3000 N !
+    PARAMETER L(FCC_A1,A,B;0) 298.15 +10000.0; 3000 N !
+    PARAMETER V0(FCC_A1,A;0) 298.15 1.0E-5; 3000 N !
+    PARAMETER V0(FCC_A1,B;0) 298.15 1.2E-5; 3000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db, ["A", "B"], .None)?
+    let opts: SolverOptions = SolverOptions.default()
+    let t: f64 = 1600.0
+    let p: f64 = ferrocal.model.P0_REF
+    let x: Vec<f64> = [0.4, 0.6]
+    let eq: EquilibriumResult = solve_equilibrium(sys, t, p, x, opts)?
+    assert eq.converged
+
+    // Verify mixing properties against analytical regular solution formulas.
+    let mp: MixingProps = compute_mixing_props(sys, 0, t, p, eq.phases[0].site_fractions)
+    let id_mix: f64 = 0.4 * 0.4f64.ln() + 0.6 * 0.6f64.ln()
+    let expected_hm_mix: f64 = 10000.0 * 0.4 * 0.6
+    let expected_sm_mix: f64 = -ferrocal.R_GAS * id_mix
+    let expected_gm_mix: f64 = expected_hm_mix - t * expected_sm_mix
+    assert st_approx_rel(mp.hm_mix, expected_hm_mix, 1.0e-8, 1.0e-5)
+    assert st_approx_rel(mp.sm_mix, expected_sm_mix, 1.0e-8, 1.0e-5)
+    assert st_approx_rel(mp.gm_mix, expected_gm_mix, 1.0e-8, 1.0e-5)
+
+    // Verify driving forces.
+    let dfs: Vec<DrivingForceResult> = compute_all_driving_forces(sys, t, p, eq.mu, opts.pdens)
+    assert dfs.len() == 1
+    assert dfs[0].driving_force.abs() < 1.0e-4
+
+    // Verify sensitivities: dgm_dt == -sm, dgm_dp == vm, dmu_dt vs FD.
+    let sens: SensitivityResult = compute_sensitivities(sys, eq, opts)?
+    assert st_approx_rel(sens.dgm_dt, -eq.sm, 1.0e-5, 1.0e-4)
+    assert st_approx_rel(sens.dgm_dp, eq.vm, 1.0e-5, 1.0e-12)
+
+    let dt: f64 = 0.5
+    let eq_p: EquilibriumResult = solve_equilibrium(sys, t + dt, p, x, opts)?
+    let eq_m: EquilibriumResult = solve_equilibrium(sys, t - dt, p, x, opts)?
+    let fd_dmu0: f64 = (eq_p.mu[0] - eq_m.mu[0]) / (2.0 * dt)
+    let fd_dmu1: f64 = (eq_p.mu[1] - eq_m.mu[1]) / (2.0 * dt)
+    assert st_approx_rel(sens.dmu_dt[0], fd_dmu0, 1.0e-4, 1.0e-3)
+    assert st_approx_rel(sens.dmu_dt[1], fd_dmu1, 1.0e-4, 1.0e-3)
+}
+
+// ---------------------------------------------------------------------------
+// 8. MU Condition & Activity Condition (Pure and Solution Reference)
+// ---------------------------------------------------------------------------
+
+test "solve_mu_condition and solve_activity_condition with pure and solution references" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT A    FCC_A1         50.0    0.0   0.0 !
+    ELEMENT B    FCC_A1         60.0    0.0   0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :A,B: !
+
+    PARAMETER G(FCC_A1,A;0) 298.15 -4000.0 - 15.0*T; 3000 N !
+    PARAMETER G(FCC_A1,B;0) 298.15 -6000.0 - 18.0*T; 3000 N !
+    PARAMETER L(FCC_A1,A,B;0) 298.15 +5000.0; 3000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db, ["A", "B"], .None)?
+    let opts: SolverOptions = SolverOptions.default()
+    let t: f64 = 1200.0
+    let p: f64 = ferrocal.P_STD
+
+    let eq_ref: EquilibriumResult = solve_equilibrium(sys, t, p, [0.3, 0.7], opts)?
+    assert eq_ref.converged
+
+    // MU condition recovers x = [0.3, 0.7].
+    let mu_res: MuConditionResult = solve_mu_condition(sys, t, p, [0.5, 0.5], 1, eq_ref.mu[1], opts)?
+    assert mu_res.residual < 1.0e-2
+    assert st_approx_eq(mu_res.solved_x[1], 0.7, 1.0e-5)
+
+    // Pure-reference activity condition.
+    let mu_pure_b: f64 = eval_reference_chemical_potential(sys, 1, "FCC_A1", t, p, .None, opts)?
+    let acr_b: f64 = ((eq_ref.mu[1] - mu_pure_b) / (ferrocal.R_GAS * t)).exp()
+    let spec_pure: ActivitySpec = ActivitySpec {
+        comp_idx: 1,
+        target_acr: acr_b,
+        ref_phase_name: "FCC_A1",
+        ref_t: .None,
+        ref_p: .None,
+        ref_comp: .None
+    }
+    let acr_res: MuConditionResult = solve_activity_condition(sys, t, p, [0.5, 0.5], spec_pure, opts)?
+    assert acr_res.residual < 1.0e-2
+    assert st_approx_eq(acr_res.solved_x[1], 0.7, 1.0e-5)
+
+    // Solution-reference activity condition: ACR = 1.0 relative to x_ref = [0.4, 0.6] -> x = [0.4, 0.6].
+    let spec_sol: ActivitySpec = ActivitySpec {
+        comp_idx: 1,
+        target_acr: 1.0,
+        ref_phase_name: "FCC_A1",
+        ref_t: .None,
+        ref_p: .None,
+        ref_comp: .Some([0.4, 0.6])
+    }
+    let sol_res: MuConditionResult = solve_activity_condition(sys, t, p, [0.5, 0.5], spec_sol, opts)?
+    assert sol_res.residual < 1.0e-2
+    assert st_approx_eq(sol_res.solved_x[1], 0.6, 1.0e-5)
+}
+
+// ---------------------------------------------------------------------------
+// 9. Property Conditions (HM, NP) & Simultaneous General Conditions
+// ---------------------------------------------------------------------------
+
+test "solve_property_condition (HM and NP) and solve_general_conditions" {
+    let sys: ferrocal.model.CompiledSystem = st_build_isomorphous_ab()?
+    let opts: SolverOptions = SolverOptions.default()
+    let p: f64 = ferrocal.P_STD
+    let x: Vec<f64> = [0.5, 0.5]
+
+    // 1. Property condition on HM.
+    let eq_true: EquilibriumResult = solve_equilibrium(sys, 1100.0, p, x, opts)?
+    assert eq_true.converged
+    let hm_res: PropertyConditionResult = solve_property_condition(
+        sys, 900.0, 1450.0, p, x, .Hm(eq_true.hm), opts
+    )?
+    assert st_approx_eq(hm_res.solved_t, 1100.0, 1.0e-2)
+
+    // 2. Property condition on NP(LIQUID) = 0.5.
+    let np_res: PropertyConditionResult = solve_property_condition(
+        sys, 950.0, 1450.0, p, x, .Np("LIQUID", 0.5), opts
+    )?
+    assert np_res.residual < 1.0e-4
+    assert np_res.solved_t > 1050.0 && np_res.solved_t < 1350.0
+
+    // 3. Simultaneous general multi-condition solve: free T and free X[0] with MU(B) and HM.
+    let eq_gen_true: EquilibriumResult = solve_equilibrium(sys, 1300.0, p, [0.4, 0.6], opts)?
+    assert eq_gen_true.converged
+    let gen_spec: GeneralConditionSpec = GeneralConditionSpec {
+        fixed_t: .None,
+        fixed_p: .Some(p),
+        initial_t: 1250.0,
+        initial_p: p,
+        initial_x: [0.5, 0.5],
+        conditions: [
+            .ChemicalPotential(1, eq_gen_true.mu[1]),
+            .Enthalpy(eq_gen_true.hm)
+        ],
+        t_min: 1000.0,
+        t_max: 1600.0,
+        p_min: 1.0e4,
+        p_max: 1.0e7,
+        max_iters: 35,
+        tol: 1.0e-5
+    }
+    let gen_res: GeneralConditionResult = solve_general_conditions(sys, gen_spec, opts)?
+    assert gen_res.converged
+    assert gen_res.max_residual < 1.0e-4
+    assert st_approx_eq(gen_res.solved_t, 1300.0, 0.5)
+    assert st_approx_eq(gen_res.solved_x[1], 0.6, 1.0e-3)
+}
+
+// ---------------------------------------------------------------------------
+// 10. Liquidus, Phase-Boundary, and T0 Solvers
+// ---------------------------------------------------------------------------
+
+test "find_liquidus_t, find_phase_boundary_t, and compute_t0 on binary isomorphous system" {
+    let sys: ferrocal.model.CompiledSystem = st_build_isomorphous_ab()?
+    let opts: SolverOptions = SolverOptions.default()
+    let p: f64 = ferrocal.P_STD
+    let x: Vec<f64> = [0.5, 0.5]
+
+    let liq: LiquidusResult = find_liquidus_t(sys, "LIQUID", p, x, 950.0, 1450.0, opts)?
+    assert liq.converged
+    assert liq.temperature > 1150.0 && liq.temperature < 1380.0
+
+    let pb: LiquidusResult = find_phase_boundary_t(sys, "FCC_A1", p, x, 950.0, 1450.0, opts)?
+    assert pb.converged
+    assert st_approx_eq(pb.temperature, liq.temperature, 0.2)
+
+    // T0 curve: for ideal solutions with dS_m(A)=dS_m(B)=10, T0(x) = 1000*(1-x_B) + 1400*x_B.
+    let t0_pts: Vec<T0Point> = compute_t0(
+        sys, "LIQUID", "FCC_A1", p, [[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]], 900.0, 1500.0
+    )?
+    assert t0_pts.len() == 3
+    assert t0_pts[0].converged && st_approx_eq(t0_pts[0].temperature, 1000.0, 0.1)
+    assert t0_pts[1].converged && st_approx_eq(t0_pts[1].temperature, 1200.0, 0.1)
+    assert t0_pts[2].converged && st_approx_eq(t0_pts[2].temperature, 1400.0, 0.1)
+    // T0 at x=0.5 must lie strictly below liquidus.
+    assert t0_pts[1].temperature < liq.temperature
+}
+
+// ---------------------------------------------------------------------------
+// 11. Phase Diagram Mappers (map_step, map_binary, map_ternary, map_isopleth)
+// ---------------------------------------------------------------------------
+
+test "map_step, map_binary, map_ternary, and map_isopleth extract tie-lines and ZPF segments" {
+    let sys: ferrocal.model.CompiledSystem = st_build_isomorphous_ab()?
+    let opts: SolverOptions = SolverOptions.default()
+    let p: f64 = ferrocal.P_STD
+
+    // 1. map_step across solidus and liquidus.
+    let step_res: MapResult = map_step(sys, p, [0.5, 0.5], 950.0, 1450.0, 11, opts)?
+    assert step_res.kind == "step"
+    assert step_res.points.len() == 11
+    assert step_res.zpf_segments.len() >= 2
+
+    // 2. map_binary extracts 2-phase tie-lines and ZPF boundaries.
+    let bin_res: MapResult = map_binary(sys, p, 1050.0, 1350.0, 5, 17, opts)?
+    assert bin_res.kind == "binary"
+    assert bin_res.points.len() == 85
+    assert bin_res.tie_lines.len() >= 3
+    assert bin_res.zpf_segments.len() >= 2
+
+    // 3. map_isopleth across binary composition path.
+    let iso_res: MapResult = map_isopleth(sys, p, [0.8, 0.2], [0.2, 0.8], 5, 1050.0, 1350.0, 5, opts)?
+    assert iso_res.kind == "isopleth"
+    assert iso_res.points.len() == 25
+    assert iso_res.zpf_segments.len() >= 1
+
+    // 4. map_ternary on 3-phase ternary system.
+    let tdb_tern: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT A    ALPHA          50.0    0.0   0.0 !
+    ELEMENT B    BETA           50.0    0.0   0.0 !
+    ELEMENT C    GAMMA          50.0    0.0   0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE ALPHA % 1 1.0 !
+    CONSTITUENT ALPHA :A,B,C: !
+    PHASE BETA % 1 1.0 !
+    CONSTITUENT BETA :A,B,C: !
+    PHASE GAMMA % 1 1.0 !
+    CONSTITUENT GAMMA :A,B,C: !
+
+    PARAMETER G(ALPHA,A;0) 298.15 -20000.0; 3000 N !
+    PARAMETER G(ALPHA,B;0) 298.15 0.0; 3000 N !
+    PARAMETER G(ALPHA,C;0) 298.15 0.0; 3000 N !
+    PARAMETER G(BETA,A;0) 298.15 0.0; 3000 N !
+    PARAMETER G(BETA,B;0) 298.15 -20000.0; 3000 N !
+    PARAMETER G(BETA,C;0) 298.15 0.0; 3000 N !
+    PARAMETER G(GAMMA,A;0) 298.15 0.0; 3000 N !
+    PARAMETER G(GAMMA,B;0) 298.15 0.0; 3000 N !
+    PARAMETER G(GAMMA,C;0) 298.15 -20000.0; 3000 N !
+    """
+    let db_t = ferrocal.tdb.parse_tdb(tdb_tern)?
+    let sys_t: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db_t, ["A", "B", "C"], .None)?
+    let tern_res: MapResult = map_ternary(sys_t, 1000.0, p, 4, opts)?
+    assert tern_res.kind == "ternary"
+    assert tern_res.points.len() == 15
+    assert tern_res.tie_lines.len() >= 1
+}

@@ -1,0 +1,563 @@
+namespace ferro_kawin
+
+priv const CNT_PI: f64 = 3.14159265358979323846
+
+/// Boltzmann constant (J / K).
+pub const K_B: f64 = 1.380649e-23
+
+/// Avogadro constant (mol^-1).
+pub const N_A: f64 = 6.02214076e23
+
+/// Heterogeneous or homogeneous nucleation site specification.
+@derive(Copy)
+pub enum NucleationSite {
+    /// Homogeneous bulk nucleation across all matrix lattice sites.
+    Bulk
+    /// Heterogeneous nucleation along dislocation lines.
+    Dislocations { dislocation_density_m2: f64, burgers_vector_m: f64 }
+    /// Heterogeneous nucleation on grain boundary faces.
+    GrainBoundaries { grain_size_m: f64, gb_energy_j_m2: f64 }
+    /// Heterogeneous nucleation along triple-junction grain edges.
+    GrainEdges { grain_size_m: f64, gb_energy_j_m2: f64 }
+    /// Heterogeneous nucleation at quadruple-junction grain corners.
+    GrainCorners { grain_size_m: f64, gb_energy_j_m2: f64 }
+}
+
+/// Temperature-dependent interfacial energy model `gamma(T)` (J / m^2).
+@derive(Copy)
+pub enum InterfacialEnergy {
+    /// Constant interfacial energy (J / m^2).
+    Constant(f64)
+    /// Linear temperature dependence: `gamma(T) = gamma_0 + dgamma_dt * (T - 298.15)`.
+    LinearT { gamma_0: f64, dgamma_dt: f64 }
+}
+
+/// Solute diffusivity specification (m^2 / s).
+@derive(Copy)
+pub enum DiffusivitySpec {
+    /// Constant isotropic diffusivity (m^2 / s).
+    Constant(f64)
+    /// Arrhenius diffusivity `D(T) = d0 * exp(-Q / (R * T))`.
+    Arrhenius { d0_m2_s: f64, q_j_mol: f64 }
+    /// Native TDB atomic mobility `D = R * T * M` via `ferrocal.model.eval_phase_mobility`.
+    TdbMobility { fallback_d_m2_s: f64 }
+}
+
+/// Complete Classical Nucleation Theory (CNT) evaluation state.
+@derive(Copy)
+pub struct CntState {
+    pub driving_force_j_m3: f64
+    pub critical_radius_m: f64
+    pub g_star_j: f64
+    pub zeldovich_z: f64
+    pub beta_star_s: f64
+    pub incubation_time_s: f64
+    pub nucleation_rate_m3_s: f64
+}
+
+priv fn cnt_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// Returns an inactive (zero-nucleation) CNT state.
+pub fn CntState.inactive() -> CntState {
+    CntState {
+        driving_force_j_m3: 0.0,
+        critical_radius_m: std.f64.INFINITY,
+        g_star_j: std.f64.INFINITY,
+        zeldovich_z: 0.0,
+        beta_star_s: 0.0,
+        incubation_time_s: std.f64.INFINITY,
+        nucleation_rate_m3_s: 0.0
+    }
+}
+
+/// Evaluates interfacial energy `gamma(T)` (J / m^2), clamped below at `1e-4 J / m^2`.
+pub fn eval_interfacial_energy(ie: InterfacialEnergy, temperature: f64) -> f64 {
+    match ie {
+        .Constant(g) => g.max(1.0e-6)
+        .LinearT { gamma_0, dgamma_dt } => (gamma_0 + dgamma_dt * (temperature - 298.15)).max(1.0e-4)
+    }
+}
+
+/// Evaluates scalar diffusivity `D` (m^2 / s) for an element in `phase_idx` at `(T, P, y)`.
+pub fn eval_diffusivity(
+    spec: DiffusivitySpec,
+    sys: ferrocal.model.CompiledSystem,
+    phase_idx: u64,
+    elem: str,
+    y: Vec<f64>,
+    temperature: f64,
+    pressure: f64
+) -> f64 {
+    let t: f64 = temperature.max(1.0)
+    match spec {
+        .Constant(d) => d
+        .Arrhenius { d0_m2_s, q_j_mol } => d0_m2_s * (-q_j_mol / (ferrocal.R_GAS * t)).exp()
+        .TdbMobility { fallback_d_m2_s } => {
+            match ferrocal.model.eval_phase_mobility(sys, phase_idx, elem, t, pressure, y) {
+                .Some(m) => {
+                    if m.is_finite() && m > 0.0 {
+                        ferrocal.R_GAS * t * m
+                    } else {
+                        fallback_d_m2_s
+                    }
+                }
+                .None => fallback_d_m2_s
+            }
+        }
+    }
+}
+
+/// Computes the heterogeneous nucleation barrier wetting factor `f(theta) in (0, 1]`.
+pub fn wet_factor(site: NucleationSite, gamma: f64) -> f64 {
+    if !gamma.is_finite() || gamma <= 0.0 {
+        return 1.0
+    }
+    match site {
+        .Bulk => 1.0
+        .Dislocations { dislocation_density_m2: _, burgers_vector_m: _ } => 1.0
+        .GrainBoundaries { grain_size_m: _, gb_energy_j_m2 } => {
+            let k: f64 = cnt_clamp(gb_energy_j_m2.max(0.0) / (2.0 * gamma), 0.0, 0.9999)
+            (0.5 * (2.0 - 3.0 * k + k * k * k)).max(1.0e-6)
+        }
+        .GrainEdges { grain_size_m: _, gb_energy_j_m2 } => {
+            let k_max: f64 = 3.0f64.sqrt() * 0.5
+            let k: f64 = cnt_clamp(gb_energy_j_m2.max(0.0) / (2.0 * gamma), 0.0, k_max * 0.999)
+            let u: f64 = k / k_max
+            let one_m_u: f64 = 1.0 - u
+            (one_m_u * one_m_u * (1.0 + 0.5 * u)).max(1.0e-6)
+        }
+        .GrainCorners { grain_size_m: _, gb_energy_j_m2 } => {
+            let k_max: f64 = (2.0f64 / 3.0f64).sqrt()
+            let k: f64 = cnt_clamp(gb_energy_j_m2.max(0.0) / (2.0 * gamma), 0.0, k_max * 0.999)
+            let u: f64 = k / k_max
+            let one_m_u: f64 = 1.0 - u
+            (one_m_u * one_m_u * (1.0 + 0.5 * u)).max(1.0e-6)
+        }
+    }
+}
+
+/// Computes available nucleation site density `N_0` (m^-3) for `site`.
+pub fn nucleation_site_density(site: NucleationSite, molar_vol_m3_mol: f64) -> f64 {
+    if !molar_vol_m3_mol.is_finite() || molar_vol_m3_mol <= 0.0 {
+        return 0.0
+    }
+    let n_bulk: f64 = N_A / molar_vol_m3_mol
+    match site {
+        .Bulk => n_bulk
+        .Dislocations { dislocation_density_m2, burgers_vector_m } => {
+            if dislocation_density_m2.is_finite() && dislocation_density_m2 > 0.0 && burgers_vector_m.is_finite() && burgers_vector_m > 0.0 {
+                dislocation_density_m2 / burgers_vector_m
+            } else {
+                0.0
+            }
+        }
+        .GrainBoundaries { grain_size_m, gb_energy_j_m2: _ } => {
+            if grain_size_m.is_finite() && grain_size_m > 0.0 {
+                3.35 * n_bulk.pow(2.0 / 3.0) / grain_size_m
+            } else {
+                0.0
+            }
+        }
+        .GrainEdges { grain_size_m, gb_energy_j_m2: _ } => {
+            if grain_size_m.is_finite() && grain_size_m > 0.0 {
+                8.5 * n_bulk.pow(1.0 / 3.0) / (grain_size_m * grain_size_m)
+            } else {
+                0.0
+            }
+        }
+        .GrainCorners { grain_size_m, gb_energy_j_m2: _ } => {
+            if grain_size_m.is_finite() && grain_size_m > 0.0 {
+                12.0 / (grain_size_m * grain_size_m * grain_size_m)
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+/// Builds a fast mapping from element index to site-fraction index if `phase` is a
+/// single-active-sublattice substitutional phase (plus optional pure-VA sublattices).
+pub fn try_build_substitutional_map(
+    sys: ferrocal.model.CompiledSystem,
+    phase_idx: u64
+) -> Option<(Vec<u64>, Vec<f64>)> {
+    let phase_opt = sys.phases.get_view(phase_idx)
+    let .Some(phase) = phase_opt else { return .None }
+    let n_elem: u64 = sys.elements.len()
+    if n_elem < 2 {
+        return .None
+    }
+    if phase.order_disorder is .Some(_) || phase.ionic_liquid is .Some(_) || phase.ionic_solid is .Some(_) || phase.aqueous is .Some(_) || phase.mqmqa is .Some(_) {
+        return .None
+    }
+
+    let n_subl: u64 = phase.subl_offsets.len()
+    let active_subl: Option<u64> = .None
+    let template_y: Vec<f64> = Vec.filled(phase.dof, 0.0)
+
+    for s in 0..n_subl {
+        let off: u64 = phase.subl_offsets[s]
+        let cnt: u64 = phase.subl_counts[s]
+        if cnt > 1 {
+            if active_subl is .Some(_) {
+                return .None
+            }
+            active_subl = .Some(s)
+        } else if cnt == 1 {
+            if !phase.is_vacancy[off] {
+                return .None
+            }
+            template_y[off] = 1.0
+        } else {
+            return .None
+        }
+    }
+
+    let .Some(s_act) = active_subl else { return .None }
+    let act_off: u64 = phase.subl_offsets[s_act]
+    let act_cnt: u64 = phase.subl_counts[s_act]
+    if act_cnt != n_elem {
+        return .None
+    }
+    for k in 0..act_cnt {
+        if phase.is_vacancy[act_off + k] {
+            return .None
+        }
+    }
+
+    let elem_to_y: Vec<u64> = []
+    for e in 0..n_elem {
+        let target: str = std.text.ascii_upper_str(sys.elements[e])
+        let found: Option<u64> = for k in 0..act_cnt {
+            if std.text.ascii_upper_str(phase.site_species[act_off + k]) == target {
+                break .Some(act_off + k)
+            }
+        } else {
+            .None
+        }
+        let .Some(y_idx) = found else { return .None }
+        elem_to_y.push(y_idx)
+    }
+
+    .Some((elem_to_y, template_y))
+}
+
+/// Constructs site fractions for a matrix phase from overall composition `x_matrix`.
+pub fn build_matrix_site_fractions(
+    sys: ferrocal.model.CompiledSystem,
+    phase_idx: u64,
+    x_matrix: Vec<f64>
+) -> Vec<f64> {
+    let phase_opt = sys.phases.get_view(phase_idx)
+    let .Some(phase) = phase_opt else { return [] }
+    let y: Vec<f64> = Vec.filled(phase.dof, 0.0)
+    let n_subl: u64 = phase.subl_offsets.len()
+    let n_elem: u64 = sys.elements.len()
+
+    for s in 0..n_subl {
+        let off: u64 = phase.subl_offsets[s]
+        let cnt: u64 = phase.subl_counts[s]
+        if cnt == 0 {
+            continue
+        }
+        if cnt == 1 {
+            y[off] = 1.0
+            continue
+        }
+        let n_vac: u64 = 0
+        let non_vac_sum: f64 = 0.0
+        for k in 0..cnt {
+            if phase.is_vacancy[off + k] {
+                n_vac += 1
+            } else {
+                let sp: str = std.text.ascii_upper_str(phase.site_species[off + k])
+                let val: f64 = 0.0
+                for e in 0..n_elem {
+                    if std.text.ascii_upper_str(sys.elements[e]) == sp && e < x_matrix.len() {
+                        val = x_matrix[e].max(0.0)
+                        break
+                    }
+                }
+                y[off + k] = val
+                non_vac_sum += val
+            }
+        }
+        if n_vac > 0 && non_vac_sum < 1.0 {
+            let vac_share: f64 = (1.0 - non_vac_sum) / n_vac.to_f64()
+            for k in 0..cnt {
+                if phase.is_vacancy[off + k] {
+                    y[off + k] = vac_share
+                }
+            }
+        } else if non_vac_sum > 0.0 {
+            for k in 0..cnt {
+                if !phase.is_vacancy[off + k] {
+                    y[off + k] = y[off + k] / non_vac_sum
+                }
+            }
+        } else {
+            let unif: f64 = 1.0 / cnt.to_f64()
+            for k in 0..cnt {
+                y[off + k] = unif
+            }
+        }
+    }
+    y
+}
+
+/// Computes exact homogeneous single-phase matrix chemical potentials `mu_matrix`
+/// and site fractions `y_matrix` at `(T, P, x_matrix)`.
+/// Uses `eval_phase_derivs` directly for substitutional phases, and
+/// `ferrocal.solver.eval_reference_chemical_potential` fallback for multi-sublattice phases.
+pub fn compute_matrix_chemical_potentials(
+    sys: ferrocal.model.CompiledSystem,
+    matrix_phase_idx: u64,
+    x_matrix: Vec<f64>,
+    temperature: f64,
+    pressure: f64
+) -> (Vec<f64>, Vec<f64>) fails { ferrocal.FerrocalError } {
+    let n_elem: u64 = sys.elements.len()
+    if matrix_phase_idx >= sys.phases.len() {
+        fail .InvalidInput { message: "matrix_phase_idx out of bounds" }
+    }
+    if x_matrix.len() != n_elem {
+        fail .InvalidInput { message: "x_matrix length must match system elements" }
+    }
+
+    match try_build_substitutional_map(sys, matrix_phase_idx) {
+        .Some((elem_to_y, template_y)) => {
+            let y: Vec<f64> = template_y
+            let x_sum: f64 = 0.0
+            for k in 0..n_elem {
+                let v: f64 = x_matrix[k].max(1.0e-12)
+                y[elem_to_y[k]] = v
+                x_sum += v
+            }
+            if x_sum <= 0.0 {
+                fail .Numerical { message: "matrix composition sum is non-positive" }
+            }
+            let inv_sum: f64 = 1.0 / x_sum
+            let x_norm: Vec<f64> = Vec.filled(n_elem, 0.0)
+            for k in 0..n_elem {
+                let v: f64 = y[elem_to_y[k]] * inv_sum
+                y[elem_to_y[k]] = v
+                x_norm[k] = v
+            }
+
+            let ev: ferrocal.model.PhaseDerivs = ferrocal.model.eval_phase_derivs(
+                sys,
+                matrix_phase_idx,
+                temperature,
+                pressure,
+                y
+            )
+            if !ev.gm.is_finite() || !ev.moles_fu.is_finite() || ev.moles_fu <= 0.0 {
+                fail .Numerical { message: "non-finite single-phase matrix evaluation" }
+            }
+
+            let inv_m: f64 = 1.0 / ev.moles_fu
+            let dgm_dx: Vec<f64> = Vec.filled(n_elem, 0.0)
+            let dot: f64 = 0.0
+            for k in 0..n_elem {
+                let gk: f64 = ev.grad_y[elem_to_y[k]] * inv_m
+                dgm_dx[k] = gk
+                dot += x_norm[k] * gk
+            }
+            let mu: Vec<f64> = Vec.filled(n_elem, 0.0)
+            for k in 0..n_elem {
+                mu[k] = ev.gm + dgm_dx[k] - dot
+            }
+            (mu, y)
+        }
+        .None => {
+            let phase_name: str = sys.phases[matrix_phase_idx].name.clone()
+            let opts: ferrocal.solver.SolverOptions = ferrocal.solver.SolverOptions.default()
+            let mu: Vec<f64> = Vec.filled(n_elem, 0.0)
+            for k in 0..n_elem {
+                mu[k] = ferrocal.solver.eval_reference_chemical_potential(
+                    sys,
+                    k,
+                    phase_name,
+                    temperature,
+                    pressure,
+                    .Some(x_matrix.clone()),
+                    opts
+                )?
+            }
+            let y: Vec<f64> = build_matrix_site_fractions(sys, matrix_phase_idx, x_matrix)
+            (mu, y)
+        }
+    }
+}
+
+/// Computes exact homogeneous matrix parallel-tangent driving force:
+/// `dG_m = max_y (mu_matrix . x_p(y) - G_p(y))` (J / mol-atom)
+/// along with the maximizing precipitate composition `best_x` and site fractions `best_y`.
+/// Uses homogeneous single-phase matrix chemical potentials (NOT equilibrium tie-line `mu`).
+pub fn compute_matrix_driving_force(
+    sys: ferrocal.model.CompiledSystem,
+    matrix_phase_idx: u64,
+    precip_phase_idx: u64,
+    x_matrix: Vec<f64>,
+    temperature: f64,
+    pressure: f64,
+    pdens: u64
+) -> (f64, Vec<f64>, Vec<f64>) fails { ferrocal.FerrocalError } {
+    if precip_phase_idx >= sys.phases.len() {
+        fail .InvalidInput { message: "precip_phase_idx out of bounds" }
+    }
+    let (mu_mat, _) = compute_matrix_chemical_potentials(
+        sys,
+        matrix_phase_idx,
+        x_matrix,
+        temperature,
+        pressure
+    )?
+    let df_res: ferrocal.solver.DrivingForceResult = ferrocal.solver.compute_phase_driving_force(
+        sys,
+        precip_phase_idx,
+        temperature,
+        pressure,
+        mu_mat,
+        pdens
+    )
+    if !df_res.driving_force.is_finite() {
+        return (0.0, df_res.best_x, df_res.best_y)
+    }
+    // `compute_phase_driving_force` returns min_y (G_p(y) - mu_mat . x_p(y)),
+    // so the positive nucleation driving force is `-df_res.driving_force`.
+    (-df_res.driving_force, df_res.best_x, df_res.best_y)
+}
+
+/// Evaluates Classical Nucleation Theory (CNT) with per-element diffusivities `diffusivities`.
+pub fn compute_cnt_multidiff(
+    driving_force_j_mol: f64,
+    molar_vol_m3_mol: f64,
+    temperature: f64,
+    gamma: f64,
+    diffusivities: Vec<f64>,
+    matrix_x: Vec<f64>,
+    precip_x: Vec<f64>,
+    site: NucleationSite,
+    shape: PrecipitateShape,
+    strain_j_m3: f64,
+    elapsed_time_s: f64
+) -> CntState {
+    if !driving_force_j_mol.is_finite() || !molar_vol_m3_mol.is_finite() || molar_vol_m3_mol <= 0.0 || !temperature.is_finite() || temperature <= 0.0 || !gamma.is_finite() || gamma <= 0.0 || !strain_j_m3.is_finite() {
+        return CntState.inactive()
+    }
+
+    let dg_vol: f64 = (driving_force_j_mol / molar_vol_m3_mol - strain_j_m3).max(0.0)
+    if dg_vol <= 1.0e-12 {
+        return CntState.inactive()
+    }
+
+    let sf: ShapeFactors = compute_shape_factors(shape)
+    let tf: f64 = sf.normal_factor
+    let wf: f64 = wet_factor(site, gamma)
+    let n0: f64 = nucleation_site_density(site, molar_vol_m3_mol)
+
+    let r_crit: f64 = 2.0 * gamma * tf / dg_vol
+    let gamma3: f64 = gamma * gamma * gamma
+    let tf3: f64 = tf * tf * tf
+    let g_star: f64 = (16.0 * CNT_PI * gamma3 / (3.0 * dg_vol * dg_vol)) * tf3 * wf
+    let v_beta: f64 = molar_vol_m3_mol / N_A
+    let a_lat: f64 = v_beta.pow(1.0 / 3.0)
+    let a4: f64 = a_lat * a_lat * a_lat * a_lat
+    let z: f64 = (v_beta * dg_vol * dg_vol) / (8.0 * CNT_PI * (K_B * temperature * gamma3).sqrt())
+
+    // Multicomponent atomic attachment rate (Svoboda / Kozeschnik / Kawin).
+    let beta_star: f64 = 0.0
+    if !matrix_x.is_empty() && matrix_x.len() == precip_x.len() && matrix_x.len() == diffusivities.len() {
+        let resistance: f64 = 0.0
+        let valid: bool = for i in 0..matrix_x.len() {
+            let xm: f64 = matrix_x[i]
+            let xp: f64 = precip_x[i]
+            let d_i: f64 = diffusivities[i]
+            let dx: f64 = xp - xm
+            if dx.abs() <= 1.0e-15 {
+                continue
+            }
+            if !xm.is_finite() || xm <= 1.0e-15 || !d_i.is_finite() || d_i <= 0.0 {
+                break false
+            }
+            resistance += (dx * dx) / (xm * d_i)
+        } else {
+            true
+        }
+        if valid && resistance.is_finite() && resistance > 1.0e-300 {
+            beta_star = (4.0 * CNT_PI * r_crit * r_crit / a4) / resistance
+        }
+    }
+
+    let denom: f64 = 2.0 * beta_star * z * z
+    let tau: f64 = if denom > 1.0e-300 && denom.is_finite() {
+        1.0 / denom
+    } else {
+        std.f64.INFINITY
+    }
+
+    let exponent: f64 = -g_star / (K_B * temperature)
+    let boltzmann: f64 = if exponent > -700.0 { exponent.exp() } else { 0.0 }
+
+    let incubation: f64 = if !tau.is_finite() {
+        0.0
+    } else if tau <= 0.0 {
+        1.0
+    } else if elapsed_time_s > 0.0 {
+        let ratio: f64 = -tau / elapsed_time_s
+        if ratio > -700.0 { ratio.exp() } else { 0.0 }
+    } else {
+        0.0
+    }
+
+    let j_rate: f64 = (n0 * z * beta_star * boltzmann * incubation).max(0.0)
+
+    CntState {
+        driving_force_j_m3: dg_vol,
+        critical_radius_m: r_crit,
+        g_star_j: g_star,
+        zeldovich_z: z,
+        beta_star_s: beta_star,
+        incubation_time_s: tau,
+        nucleation_rate_m3_s: j_rate
+    }
+}
+
+/// Evaluates Classical Nucleation Theory (CNT) with scalar effective diffusivity `diffusivity` (m^2 / s).
+pub fn compute_cnt(
+    driving_force_j_mol: f64,
+    molar_vol_m3_mol: f64,
+    temperature: f64,
+    gamma: f64,
+    diffusivity: f64,
+    matrix_x: Vec<f64>,
+    precip_x: Vec<f64>,
+    site: NucleationSite,
+    shape: PrecipitateShape,
+    strain_j_m3: f64,
+    elapsed_time_s: f64
+) -> CntState {
+    let diffs: Vec<f64> = Vec.filled(matrix_x.len(), diffusivity)
+    compute_cnt_multidiff(
+        driving_force_j_mol,
+        molar_vol_m3_mol,
+        temperature,
+        gamma,
+        diffs,
+        matrix_x,
+        precip_x,
+        site,
+        shape,
+        strain_j_m3,
+        elapsed_time_s
+    )
+}

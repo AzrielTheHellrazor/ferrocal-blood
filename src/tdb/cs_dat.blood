@@ -1,0 +1,1539 @@
+namespace ferrocal.tdb
+
+const DAT_DEFAULT_T_MIN: f64 = 0.01
+const DAT_DALTON: f64 = 1.0
+
+@derive(Copy)
+priv struct DatFuncInterval {
+    t_max: f64
+    expr_id: u64
+}
+
+priv struct DatFuncDef {
+    name: str
+    intervals: Vec<DatFuncInterval>
+}
+
+priv struct DatScanner {
+    name_width: u64
+    has_functions: bool
+    functions: Vec<DatFuncDef>
+    lines: Vec<str>
+    line_idx: u64
+    line_number: u64
+    current_line: str
+    tokens: Vec<str>
+    tok_pos: u64
+}
+
+priv struct DatHeader {
+    soln_species_counts: Vec<u64>
+    num_stoich_phases: u64
+    pure_elements: Vec<str>
+    pure_elements_mass: Vec<f64>
+    gibbs_coeff_idxs: Vec<u64>
+    excess_coeff_idxs: Vec<u64>
+}
+
+priv struct DatEndmember {
+    species_name: str
+    stoich_elements: Vec<f64>
+    body: PiecewiseExpr
+    dummy: bool
+    has_magnetic: bool
+    tc: f64
+    bmagn: f64
+}
+
+priv struct DatExcessParam {
+    kind: u8
+    // 0 = Rkm (L), 1 = RkmMagnetic (TC/BMAGN), 2 = Qkto (QKT)
+    interacting_idxs: Vec<u64>
+    order: u64
+    expr_id: u64
+    tc: f64
+    bmagn: f64
+}
+
+/// Auto-detect SGTE `.tdb` vs ChemSage `.dat` format and parse into a `TdbDatabase`.
+pub fn parse_auto(text: str) -> TdbDatabase fails { ferrocal.FerrocalError } {
+    if looks_like_tdb(text) {
+        parse_tdb(text)?
+    } else {
+        parse_dat(text)?
+    }
+}
+
+priv fn looks_like_tdb(text: str) -> bool {
+    let lines = text.lines()
+    let has_bang = text.contains("!")
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() || trimmed.starts_with("$") {
+            continue
+        }
+        let cleaned = strip_leading_char(trimmed, '"').trim_start()
+        let (raw_kw, _) = split_first_token(cleaned)
+        let kw = std.text.ascii_upper_str(raw_kw).replace("-", "_")
+        if kw.starts_with("ELEM")
+            || kw.starts_with("SPEC")
+            || kw.starts_with("FUN")
+            || kw.starts_with("PHAS")
+            || kw.starts_with("CONS")
+            || kw.starts_with("PAR")
+            || kw.starts_with("TYPE_DEF")
+            || kw.starts_with("DEFINE_SYS")
+            || kw.starts_with("DEFAULT_COM")
+            || kw.starts_with("DATABASE")
+            || kw.starts_with("TEMP_LIM")
+            || kw.starts_with("TEMPERATURE_LIM")
+            || kw.starts_with("LIST_OF_REF")
+        {
+            return true
+        }
+        // Check first 20 non-empty lines only
+        if i > 20 {
+            break
+        }
+    }
+    has_bang && text.contains("$")
+}
+
+/// Parse a ChemSage `.dat` database from text into a `TdbDatabase`.
+pub fn parse_dat(text: str) -> TdbDatabase fails { ferrocal.FerrocalError } {
+    let upper = std.text.ascii_upper_str(text)
+    let raw_lines = upper.lines()
+    if raw_lines.is_empty() {
+        fail .DatParse { line: 1, message: "empty ChemSage .dat input" }
+    }
+
+    let title = raw_lines[0].clone()
+    let name_width: u64 = 25
+    if title.len() > 77 && title.byte(77) == 'L' {
+        name_width = 28
+    }
+    let has_funcs: bool = title.len() > 79 && title.byte(79) == 'F'
+
+    let body_lines: Vec<str> = []
+    for i in 1..raw_lines.len() {
+        body_lines.push(raw_lines[i].clone())
+    }
+
+    let sc = scanner_new(move body_lines, name_width, has_funcs)
+    let db = TdbDatabase.new()
+
+    if sc.has_functions {
+        parse_dat_functions(mut sc, mut db.expr_pool)?
+    }
+
+    let header = parse_dat_header(mut sc)?
+    let num_el = header.pure_elements.len()
+    let num_g = header.gibbs_coeff_idxs.len()
+    let num_xs = header.excess_coeff_idxs.len()
+
+    // Register pure elements (mass >= 1.0 Da) and elemental species.
+    for i in 0..num_el {
+        let mass = header.pure_elements_mass[i]
+        if mass >= DAT_DALTON {
+            let el_name = header.pure_elements[i].clone()
+            db.elements.push(ElementDef {
+                name: el_name.clone(),
+                ref_state: "BLANK",
+                mass: mass,
+                h298: 0.0,
+                s298: 0.0
+            })
+            db.species.push(SpeciesDef {
+                name: el_name.clone(),
+                stoichiometry: [SpeciesComp { element: move el_name, count: 1.0 }],
+                charge: 0.0
+            })
+        }
+    }
+
+    // Parse solution phases.
+    let first_is_gas = !header.soln_species_counts.is_empty() && header.soln_species_counts[0] > 0
+    for s_idx in 0..header.soln_species_counts.len() {
+        let num_const = header.soln_species_counts[s_idx]
+        if num_const == 0 {
+            continue
+        }
+        let is_gas = s_idx == 0 && first_is_gas
+        parse_dat_solution_phase(
+            mut sc,
+            mut db,
+            header,
+            num_el,
+            num_g,
+            num_xs,
+            num_const,
+            is_gas
+        )?
+    }
+
+    // Parse pure / stoichiometric phases.
+    for _ in 0..header.num_stoich_phases {
+        parse_dat_stoich_phase(mut sc, mut db, header, num_el, num_g)?
+    }
+
+    db
+}
+
+// ---------------------------------------------------------------------------
+// Scanner helpers
+// ---------------------------------------------------------------------------
+
+priv fn scanner_new(move lines: Vec<str>, name_width: u64, has_functions: bool) -> DatScanner {
+    let first_line: str = if lines.is_empty() { "" } else { lines[0].clone() }
+    let toks = std.text.split_whitespace(first_line)
+    DatScanner {
+        name_width: name_width,
+        has_functions: has_functions,
+        functions: [],
+        lines: move lines,
+        line_idx: 1,
+        line_number: 2,
+        current_line: move first_line,
+        tokens: move toks,
+        tok_pos: 0
+    }
+}
+
+priv fn sc_next_token(mut sc: DatScanner) -> str fails { ferrocal.FerrocalError } {
+    loop {
+        if sc.tok_pos < sc.tokens.len() {
+            let t = sc.tokens[sc.tok_pos].clone()
+            sc.tok_pos += 1
+            return t
+        }
+        if sc.line_idx >= sc.lines.len() {
+            fail .DatParse { line: sc.line_number, message: "unexpected end of ChemSage .dat file" }
+        }
+        sc.current_line = sc.lines[sc.line_idx].clone()
+        sc.line_idx += 1
+        sc.line_number += 1
+        sc.tokens = std.text.split_whitespace(sc.current_line)
+        sc.tok_pos = 0
+    }
+}
+
+priv fn sc_end_record(mut sc: DatScanner) {
+    sc.tok_pos = sc.tokens.len()
+}
+
+priv fn sc_parse_u64(mut sc: DatScanner) -> u64 fails { ferrocal.FerrocalError } {
+    let tok = sc_next_token(mut sc)?
+    match (try std.num.parse_u64(tok)).ok() {
+        .Some(v) => v
+        .None => fail .DatParse { line: sc.line_number, message: "expected non-negative integer, got '$tok'" }
+    }
+}
+
+priv fn sc_parse_i64(mut sc: DatScanner) -> i64 fails { ferrocal.FerrocalError } {
+    let tok = sc_next_token(mut sc)?
+    match (try std.num.parse_i64(tok)).ok() {
+        .Some(v) => v
+        .None => fail .DatParse { line: sc.line_number, message: "expected integer, got '$tok'" }
+    }
+}
+
+priv fn sc_parse_f64(mut sc: DatScanner) -> f64 fails { ferrocal.FerrocalError } {
+    let tok = sc_next_token(mut sc)?
+    match parse_tdb_float(tok) {
+        .Some(v) => v
+        .None => fail .DatParse { line: sc.line_number, message: "expected float, got '$tok'" }
+    }
+}
+
+priv fn sc_parse_n_str(mut sc: DatScanner, n: u64) -> Vec<str> fails { ferrocal.FerrocalError } {
+    let out: Vec<str> = []
+    for _ in 0..n {
+        out.push(sc_next_token(mut sc)?)
+    }
+    out
+}
+
+priv fn sc_parse_n_u64(mut sc: DatScanner, n: u64) -> Vec<u64> fails { ferrocal.FerrocalError } {
+    let out: Vec<u64> = []
+    for _ in 0..n {
+        out.push(sc_parse_u64(mut sc)?)
+    }
+    out
+}
+
+priv fn sc_parse_n_i64(mut sc: DatScanner, n: u64) -> Vec<i64> fails { ferrocal.FerrocalError } {
+    let out: Vec<i64> = []
+    for _ in 0..n {
+        out.push(sc_parse_i64(mut sc)?)
+    }
+    out
+}
+
+priv fn sc_parse_n_f64(mut sc: DatScanner, n: u64) -> Vec<f64> fails { ferrocal.FerrocalError } {
+    let out: Vec<f64> = []
+    for _ in 0..n {
+        out.push(sc_parse_f64(mut sc)?)
+    }
+    out
+}
+
+priv fn sc_parse_record_str(mut sc: DatScanner, n: u64) -> Vec<str> fails { ferrocal.FerrocalError } {
+    let v = sc_parse_n_str(mut sc, n)?
+    sc_end_record(mut sc)
+    v
+}
+
+priv fn sc_parse_record_u64(mut sc: DatScanner, n: u64) -> Vec<u64> fails { ferrocal.FerrocalError } {
+    let v = sc_parse_n_u64(mut sc, n)?
+    sc_end_record(mut sc)
+    v
+}
+
+priv fn sc_parse_record_i64(mut sc: DatScanner, n: u64) -> Vec<i64> fails { ferrocal.FerrocalError } {
+    let v = sc_parse_n_i64(mut sc, n)?
+    sc_end_record(mut sc)
+    v
+}
+
+priv fn sc_parse_record_f64(mut sc: DatScanner, n: u64) -> Vec<f64> fails { ferrocal.FerrocalError } {
+    let v = sc_parse_n_f64(mut sc, n)?
+    sc_end_record(mut sc)
+    v
+}
+
+priv fn sc_parse_line(mut sc: DatScanner) -> str fails { ferrocal.FerrocalError } {
+    let _ = sc_next_token(mut sc)?
+    sc_end_record(mut sc)
+    sc.current_line.clone()
+}
+
+priv fn sc_parse_name(mut sc: DatScanner) -> (str, str) fails { ferrocal.FerrocalError } {
+    let line = sc_parse_line(mut sc)?
+    let w = sc.name_width
+    let cut = if line.len() < w { line.len() } else { line.floor_char_boundary(w) }
+    let name = line[0..cut].trim()
+    let flag: str = if line.len() > cut && line.is_char_boundary(cut + 1) {
+        line[cut..(cut + 1)].clone()
+    } else {
+        ""
+    }
+    (name, flag)
+}
+
+priv fn sc_parse_phase_name(mut sc: DatScanner) -> str fails { ferrocal.FerrocalError } {
+    let line = sc_parse_line(mut sc)?
+    let trimmed = line.trim()
+    let cut = if trimmed.len() < 27 { trimmed.len() } else { trimmed.floor_char_boundary(27) }
+    trimmed[0..cut].trim_end()
+}
+
+priv fn sc_parse_function_name(mut sc: DatScanner) -> str fails { ferrocal.FerrocalError } {
+    let line = sc_parse_line(mut sc)?
+    if line.len() <= 1 { return "" }
+    line[1..].trim()
+}
+
+// ---------------------------------------------------------------------------
+// Header & Gibbs/Cp expression builders
+// ---------------------------------------------------------------------------
+
+priv fn parse_dat_header(mut sc: DatScanner) -> DatHeader fails { ferrocal.FerrocalError } {
+    let num_el = sc_parse_u64(mut sc)?
+    let num_soln = sc_parse_u64(mut sc)?
+    let soln_counts = sc_parse_n_u64(mut sc, num_soln)?
+    let num_stoich = sc_parse_u64(mut sc)?
+    sc_end_record(mut sc)
+
+    let pure_elements = sc_parse_record_str(mut sc, num_el)?
+    let pure_elements_mass = sc_parse_record_f64(mut sc, num_el)?
+    let num_g = sc_parse_u64(mut sc)?
+    let gibbs_idxs = sc_parse_record_u64(mut sc, num_g)?
+    let num_xs = sc_parse_u64(mut sc)?
+    let excess_idxs = sc_parse_record_u64(mut sc, num_xs)?
+
+    DatHeader {
+        soln_species_counts: move soln_counts,
+        num_stoich_phases: num_stoich,
+        pure_elements: move pure_elements,
+        pure_elements_mass: move pure_elements_mass,
+        gibbs_coeff_idxs: move gibbs_idxs,
+        excess_coeff_idxs: move excess_idxs
+    }
+}
+
+priv fn build_gibbs_term(mut pool: ExprPool, idx: u64, line_no: u64) -> u64 fails { ferrocal.FerrocalError } {
+    if idx == 1 {
+        pool.const_node(1.0)
+    } else if idx == 2 {
+        pool.var_t()
+    } else if idx == 3 {
+        let vt = pool.var_t()
+        let vt2 = pool.var_t()
+        let lnt = pool.ln(vt2)
+        pool.mul(vt, lnt)
+    } else if idx == 4 {
+        let vt = pool.var_t()
+        pool.pow_int(vt, 2)
+    } else if idx == 5 {
+        let vt = pool.var_t()
+        pool.pow_int(vt, 3)
+    } else if idx == 6 {
+        let vt = pool.var_t()
+        pool.pow_int(vt, -1)
+    } else {
+        fail .DatParse { line: line_no, message: "unsupported Gibbs coefficient index $idx" }
+    }
+}
+
+priv fn build_excess_term(mut pool: ExprPool, idx: u64, line_no: u64) -> u64 fails { ferrocal.FerrocalError } {
+    if idx >= 1 && idx <= 6 {
+        build_gibbs_term(mut pool, idx, line_no)?
+    } else if idx == 7 {
+        pool.var_p()
+    } else if idx == 8 {
+        let vp = pool.var_p()
+        pool.pow_int(vp, 2)
+    } else {
+        fail .DatParse { line: line_no, message: "unsupported excess coefficient index $idx" }
+    }
+}
+
+priv fn build_additional_term(mut pool: ExprPool, coeff: f64, exp: f64) -> u64 {
+    if coeff == 0.0 {
+        return pool.const_node(0.0)
+    }
+    let c_node = pool.const_node(coeff)
+    if exp == 99.0 {
+        let vt = pool.var_t()
+        let lnt = pool.ln(vt)
+        return pool.mul(c_node, lnt)
+    }
+    let vt = pool.var_t()
+    let r = std.f64.round(exp)
+    let p_node = if std.f64.abs(exp - r) <= 1.0e-12 && std.f64.abs(r) <= 100.0 {
+        pool.pow_int(vt, r.to_i64())
+    } else {
+        let e_node = pool.const_node(exp)
+        pool.pow(vt, e_node)
+    }
+    pool.mul(c_node, p_node)
+}
+
+priv fn build_excess_expr(mut pool: ExprPool, coeffs: Vec<f64>, idxs: Vec<u64>, line_no: u64) -> u64 fails { ferrocal.FerrocalError } {
+    let acc = pool.const_node(0.0)
+    let n = if coeffs.len() < idxs.len() { coeffs.len() } else { idxs.len() }
+    for i in 0..n {
+        let c = coeffs[i]
+        if c != 0.0 {
+            let term = build_excess_term(mut pool, idxs[i], line_no)?
+            let cn = pool.const_node(c)
+            let prod = pool.mul(cn, term)
+            acc = pool.add(acc, prod)
+        }
+    }
+    acc
+}
+
+priv fn build_gas_pressure_expr(mut pool: ExprPool) -> u64 {
+    let r_node = pool.const_node(ferrocal.R_GAS)
+    let vt = pool.var_t()
+    let rt = pool.mul(r_node, vt)
+    let vp = pool.var_p()
+    let p0 = pool.const_node(ferrocal.P_STD)
+    let ratio = pool.div(vp, p0)
+    let ln_p = pool.ln(ratio)
+    pool.mul(rt, ln_p)
+}
+
+priv fn eval_cp_integrals(coeffs: Vec<f64>, exps: Vec<f64>, t: f64) -> (f64, f64) {
+    let h: f64 = 0.0
+    let s: f64 = 0.0
+    for i in 0..coeffs.len() {
+        let c = coeffs[i]
+        let e = exps[i]
+        if c == 0.0 { continue }
+        let h_term = if e == -1.0 { std.f64.ln(t) } else { std.f64.pow(t, e + 1.0) / (e + 1.0) }
+        let s_term = if e == 0.0 { std.f64.ln(t) } else { std.f64.pow(t, e) / e }
+        h += c * h_term
+        s += c * s_term
+    }
+    (h, s)
+}
+
+priv fn build_cp_gibbs(mut pool: ExprPool, h0: f64, s0: f64, coeffs: Vec<f64>, exps: Vec<f64>) -> u64 {
+    let const_term = h0
+    let linear_t = -s0
+    let extra = pool.const_node(0.0)
+    for i in 0..coeffs.len() {
+        let c = coeffs[i]
+        let e = exps[i]
+        if c == 0.0 { continue }
+        if e == 0.0 {
+            linear_t += c
+            let vt = pool.var_t()
+            let vt2 = pool.var_t()
+            let lnt = pool.ln(vt2)
+            let tlnt = pool.mul(vt, lnt)
+            let mc = pool.const_node(-c)
+            let prod = pool.mul(mc, tlnt)
+            extra = pool.add(extra, prod)
+        } else if e == -1.0 {
+            const_term += c
+            let vt = pool.var_t()
+            let lnt = pool.ln(vt)
+            let cn = pool.const_node(c)
+            let prod = pool.mul(cn, lnt)
+            extra = pool.add(extra, prod)
+        } else {
+            let cf = -c / (e * (e + 1.0))
+            let term = build_additional_term(mut pool, cf, e + 1.0)
+            extra = pool.add(extra, term)
+        }
+    }
+    let expr = pool.const_node(const_term)
+    if linear_t != 0.0 {
+        let lt = pool.const_node(linear_t)
+        let vt = pool.var_t()
+        let prod = pool.mul(lt, vt)
+        expr = pool.add(expr, prod)
+    }
+    pool.add(expr, extra)
+}
+
+priv fn parse_cp_intervals(
+    mut sc: DatScanner,
+    mut pool: ExprPool,
+    num_intervals: u64,
+    has_additional: bool,
+    has_transitions: bool
+) -> Vec<DatFuncInterval> fails { ferrocal.FerrocalError } {
+    let hs = sc_parse_record_f64(mut sc, 2)?
+    let h_low = hs[0]
+    let s_low = hs[1]
+    let t_low: f64 = 298.15
+    let out: Vec<DatFuncInterval> = []
+
+    for i in 0..num_intervals {
+        let t_max = sc_parse_f64(mut sc)?
+        let base = sc_parse_n_f64(mut sc, 4)?
+        let h_trans: f64 = if has_transitions && i + 1 < num_intervals {
+            sc_parse_f64(mut sc)?
+        } else {
+            0.0
+        }
+        sc_end_record(mut sc)
+
+        let coeffs: Vec<f64> = [base[0], base[1], base[2], base[3]]
+        let exps: Vec<f64> = [0.0, 1.0, 2.0, -2.0]
+        if has_additional {
+            let n_add = sc_parse_u64(mut sc)?
+            for _ in 0..n_add {
+                coeffs.push(sc_parse_f64(mut sc)?)
+                exps.push(sc_parse_f64(mut sc)?)
+            }
+            sc_end_record(mut sc)
+        }
+
+        let (h_int_low, s_int_low) = eval_cp_integrals(coeffs, exps, t_low)
+        let h0 = h_low - h_int_low
+        let s0 = s_low - s_int_low
+        let g_id = build_cp_gibbs(mut pool, h0, s0, coeffs, exps)
+        out.push(DatFuncInterval { t_max: t_max, expr_id: g_id })
+
+        let (h_int_max, s_int_max) = eval_cp_integrals(coeffs, exps, t_max)
+        h_low = h0 + h_int_max + h_trans
+        s_low = s0 + s_int_max + h_trans / t_max
+        t_low = t_max
+    }
+    out
+}
+
+priv fn parse_dat_functions(mut sc: DatScanner, mut pool: ExprPool) fails { ferrocal.FerrocalError } {
+    let num_funcs = sc_parse_u64(mut sc)?
+    sc_end_record(mut sc)
+    for _ in 0..num_funcs {
+        let name = sc_parse_function_name(mut sc)?
+        let num_ivs = sc_parse_u64(mut sc)?
+        sc_end_record(mut sc)
+        let ivs = parse_cp_intervals(mut sc, mut pool, num_ivs, true, false)?
+        sc.functions.push(DatFuncDef { name: move name, intervals: move ivs })
+    }
+}
+
+priv fn parse_dat_endmember(
+    mut sc: DatScanner,
+    mut pool: ExprPool,
+    gibbs_idxs: Vec<u64>,
+    num_el: u64,
+    num_g: u64,
+    is_stoich: bool,
+    is_gas: bool
+) -> DatEndmember fails { ferrocal.FerrocalError } {
+    let (sp_name, flag) = sc_parse_name(mut sc)?
+    let dummy = flag == "#" || flag == "!"
+    let eq_type = sc_parse_u64(mut sc)?
+    let has_mag = eq_type > 12
+    let r = if has_mag { eq_type - 12 } else { eq_type }
+    let is_gibbs = r >= 1 && r <= 6
+    let is_cp = r >= 7 && r <= 12
+    let has_add = r == 4 || r == 5 || r == 6 || r == 10 || r == 11 || r == 12
+    let has_ptvm = r == 3 || r == 6 || r == 9 || r == 12
+
+    let num_ivs = sc_parse_u64(mut sc)?
+    let stoich = sc_parse_record_f64(mut sc, num_el)?
+
+    let num_fn_terms: u64 = 0
+    if sc.has_functions {
+        let pair = sc_parse_record_u64(mut sc, 2)?
+        num_fn_terms = pair[0]
+    }
+
+    let branches: Vec<PiecewiseBranch> = []
+    let t_min = DAT_DEFAULT_T_MIN
+
+    if num_fn_terms > 0 {
+        // Combine ChemSage function terms by summing on the first function's intervals.
+        let term_coeffs: Vec<f64> = []
+        let term_fn_idxs: Vec<u64> = []
+        for _ in 0..num_fn_terms {
+            let _c0 = sc_parse_i64(mut sc)?
+            let _first = sc_parse_i64(mut sc)?
+            let _last = sc_parse_i64(mut sc)?
+            let coeff = sc_parse_f64(mut sc)?
+            sc_end_record(mut sc)
+            let fn_name = sc_parse_function_name(mut sc)?
+            let found_idx: u64 = sc.functions.len()
+            for fi in 0..sc.functions.len() {
+                if sc.functions[fi].name == fn_name {
+                    found_idx = fi
+                    break
+                }
+            }
+            if found_idx >= sc.functions.len() {
+                fail .DatParse { line: sc.line_number, message: "unknown ChemSage function '$fn_name'" }
+            }
+            term_coeffs.push(coeff)
+            term_fn_idxs.push(found_idx)
+        }
+        let base_fn_idx = term_fn_idxs[0]
+        for iv_i in 0..sc.functions[base_fn_idx].intervals.len() {
+            let raw_t_max = sc.functions[base_fn_idx].intervals[iv_i].t_max
+            let sum_id = pool.const_node(0.0)
+            for ti in 0..term_coeffs.len() {
+                let fidx = term_fn_idxs[ti]
+                let fivs = sc.functions[fidx].intervals.len()
+                if fivs > 0 {
+                    let pick = if iv_i < fivs { iv_i } else { fivs - 1 }
+                    let cn = pool.const_node(term_coeffs[ti])
+                    let prod = pool.mul(cn, sc.functions[fidx].intervals[pick].expr_id)
+                    sum_id = pool.add(sum_id, prod)
+                }
+            }
+            let final_id = if is_gas {
+                let gp = build_gas_pressure_expr(mut pool)
+                pool.add(sum_id, gp)
+            } else {
+                sum_id
+            }
+            let t_max = if t_min == raw_t_max { 10000.0 } else { raw_t_max }
+            branches.push(PiecewiseBranch { t_min: t_min, t_max: t_max, expr_id: final_id })
+            t_min = raw_t_max
+        }
+    } else if is_gibbs {
+        for _ in 0..num_ivs {
+            let raw_t_max = sc_parse_f64(mut sc)?
+            let coeffs = sc_parse_record_f64(mut sc, num_g)?
+            let energy = pool.const_node(0.0)
+            let m = if coeffs.len() < gibbs_idxs.len() { coeffs.len() } else { gibbs_idxs.len() }
+            for ci in 0..m {
+                let c = coeffs[ci]
+                if c != 0.0 {
+                    let term = build_gibbs_term(mut pool, gibbs_idxs[ci], sc.line_number)?
+                    let cn = pool.const_node(c)
+                    let prod = pool.mul(cn, term)
+                    energy = pool.add(energy, prod)
+                }
+            }
+            if has_add {
+                let n_add = sc_parse_u64(mut sc)?
+                for _ in 0..n_add {
+                    let ac = sc_parse_f64(mut sc)?
+                    let ae = sc_parse_f64(mut sc)?
+                    let at = build_additional_term(mut pool, ac, ae)
+                    energy = pool.add(energy, at)
+                }
+                sc_end_record(mut sc)
+            }
+            if has_ptvm {
+                let _ = sc_parse_record_f64(mut sc, 11)?
+            }
+            let final_id = if is_gas {
+                let gp = build_gas_pressure_expr(mut pool)
+                pool.add(energy, gp)
+            } else {
+                energy
+            }
+            let t_max = if t_min == raw_t_max { 10000.0 } else { raw_t_max }
+            branches.push(PiecewiseBranch { t_min: t_min, t_max: t_max, expr_id: final_id })
+            t_min = raw_t_max
+        }
+    } else if is_cp {
+        let cp_ivs = parse_cp_intervals(mut sc, mut pool, num_ivs, has_add, true)?
+        for i in 0..cp_ivs.len() {
+            let raw_t_max = cp_ivs[i].t_max
+            let final_id = if is_gas {
+                let gp = build_gas_pressure_expr(mut pool)
+                pool.add(cp_ivs[i].expr_id, gp)
+            } else {
+                cp_ivs[i].expr_id
+            }
+            let t_max = if t_min == raw_t_max { 10000.0 } else { raw_t_max }
+            branches.push(PiecewiseBranch { t_min: t_min, t_max: t_max, expr_id: final_id })
+            t_min = raw_t_max
+        }
+    } else {
+        fail .DatParse {
+            line: sc.line_number,
+            message: "unknown ChemSage equation type $eq_type"
+        }
+    }
+
+    let tc: f64 = 0.0
+    let bmagn: f64 = 0.0
+    if has_mag {
+        tc = sc_parse_f64(mut sc)?
+        bmagn = sc_parse_f64(mut sc)?
+        if !is_stoich {
+            sc_end_record(mut sc)
+        }
+    }
+
+    DatEndmember {
+        species_name: move sp_name,
+        stoich_elements: move stoich,
+        body: PiecewiseExpr { branches: move branches },
+        dummy: dummy,
+        has_magnetic: has_mag,
+        tc: tc,
+        bmagn: bmagn
+    }
+}
+
+priv fn const_pw(expr_id: u64) -> PiecewiseExpr {
+    PiecewiseExpr {
+        branches: [PiecewiseBranch { t_min: 0.0, t_max: std.f64.INFINITY, expr_id: expr_id }]
+    }
+}
+
+priv fn phase_exists(db: TdbDatabase, name: str) -> bool {
+    for i in 0..db.phases.len() {
+        if db.phases[i].name == name { return true }
+    }
+    false
+}
+
+priv fn ensure_dat_species(mut db: TdbDatabase, name: str, move stoich: Vec<SpeciesComp>, charge: f64) {
+    for i in 0..db.species.len() {
+        if db.species[i].name == name { return }
+    }
+    db.species.push(SpeciesDef { name: name.clone(), stoichiometry: move stoich, charge: charge })
+}
+
+priv fn stoich_from_pure(pure_elements: Vec<str>, amounts: Vec<f64>) -> Vec<SpeciesComp> {
+    let out: Vec<SpeciesComp> = []
+    let n = if pure_elements.len() < amounts.len() { pure_elements.len() } else { amounts.len() }
+    for i in 0..n {
+        if amounts[i] != 0.0 {
+            out.push(SpeciesComp { element: pure_elements[i].clone(), count: amounts[i] })
+        }
+    }
+    out
+}
+
+priv fn map_idxs_to_subl(
+    idxs: Vec<u64>,
+    phase_consts: Vec<Vec<str>>,
+    line_no: u64
+) -> Vec<Vec<str>> fails { ferrocal.FerrocalError } {
+    let cum: Vec<u64> = []
+    let running: u64 = 0
+    for s in 0..phase_consts.len() {
+        running += phase_consts[s].len()
+        cum.push(running)
+    }
+    let out: Vec<Vec<str>> = []
+    for _ in 0..phase_consts.len() {
+        out.push([])
+    }
+    for k in 0..idxs.len() {
+        let lin = idxs[k]
+        if lin == 0 || lin > running {
+            fail .DatParse { line: line_no, message: "interacting species index $lin out of range 1..=$running" }
+        }
+        let subl_idx: u64 = 0
+        while subl_idx < cum.len() && cum[subl_idx] < lin {
+            subl_idx += 1
+        }
+        let sp_idx = if subl_idx == 0 { lin - 1 } else { lin - cum[subl_idx - 1] - 1 }
+        out[subl_idx].push(phase_consts[subl_idx][sp_idx].clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Excess parameter parsers
+// ---------------------------------------------------------------------------
+
+priv fn parse_dat_excess_rkm(
+    mut sc: DatScanner,
+    mut pool: ExprPool,
+    excess_idxs: Vec<u64>,
+    num_xs: u64
+) -> Vec<DatExcessParam> fails { ferrocal.FerrocalError } {
+    let out: Vec<DatExcessParam> = []
+    loop {
+        let num_int = sc_parse_u64(mut sc)?
+        sc_end_record(mut sc)
+        if num_int == 0 { break }
+        let sp_idxs = sc_parse_n_u64(mut sc, num_int)?
+        let num_terms = sc_parse_u64(mut sc)?
+        sc_end_record(mut sc)
+        for ord in 0..num_terms {
+            let coeffs = sc_parse_record_f64(mut sc, num_xs)?
+            let eid = build_excess_expr(mut pool, coeffs, excess_idxs, sc.line_number)?
+            out.push(DatExcessParam {
+                kind: 0,
+                interacting_idxs: sp_idxs.clone(),
+                order: ord,
+                expr_id: eid,
+                tc: 0.0,
+                bmagn: 0.0
+            })
+        }
+    }
+    out
+}
+
+priv fn parse_dat_excess_mag(mut sc: DatScanner) -> Vec<DatExcessParam> fails { ferrocal.FerrocalError } {
+    let out: Vec<DatExcessParam> = []
+    loop {
+        let num_int = sc_parse_u64(mut sc)?
+        sc_end_record(mut sc)
+        if num_int == 0 { break }
+        let sp_idxs = sc_parse_n_u64(mut sc, num_int)?
+        let num_terms = sc_parse_u64(mut sc)?
+        sc_end_record(mut sc)
+        for ord in 0..num_terms {
+            let pair = sc_parse_record_f64(mut sc, 2)?
+            out.push(DatExcessParam {
+                kind: 1,
+                interacting_idxs: sp_idxs.clone(),
+                order: ord,
+                expr_id: 0,
+                tc: pair[0],
+                bmagn: pair[1]
+            })
+        }
+    }
+    out
+}
+
+priv fn parse_dat_excess_qkto(
+    mut sc: DatScanner,
+    mut pool: ExprPool,
+    excess_idxs: Vec<u64>,
+    num_xs: u64
+) -> Vec<DatExcessParam> fails { ferrocal.FerrocalError } {
+    let out: Vec<DatExcessParam> = []
+    loop {
+        let num_int = sc_parse_i64(mut sc)?
+        sc_end_record(mut sc)
+        if num_int == 0 {
+            break
+        } else if num_int < 0 {
+            let skip = (-num_int).to_u64()
+            for _ in 0..skip {
+                let _ = sc_parse_record_str(mut sc, 10)?
+            }
+            break
+        }
+        let n = num_int.to_u64()
+        let sp_idxs = sc_parse_n_u64(mut sc, n)?
+        let exps = sc_parse_n_u64(mut sc, n)?
+        let coeffs = sc_parse_record_f64(mut sc, num_xs)?
+        let eid = build_excess_expr(mut pool, coeffs, excess_idxs, sc.line_number)?
+        let ord: u64 = if !exps.is_empty() && exps[0] > 0 { exps[0] - 1 } else { 0 }
+        out.push(DatExcessParam {
+            kind: 2,
+            interacting_idxs: move sp_idxs,
+            order: ord,
+            expr_id: eid,
+            tc: 0.0,
+            bmagn: 0.0
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Solution phase parsers: IDMX, RKMP/M, QKTO/M, SUBL/M, SUBI, SUBG/SUBQ
+// ---------------------------------------------------------------------------
+
+priv fn parse_dat_solution_phase(
+    mut sc: DatScanner,
+    mut db: TdbDatabase,
+    header: DatHeader,
+    num_el: u64,
+    num_g: u64,
+    num_xs: u64,
+    num_const: u64,
+    is_gas: bool
+) fails { ferrocal.FerrocalError } {
+    let phase_name = sc_parse_phase_name(mut sc)?
+    let phase_type = sc_next_token(mut sc)?
+    sc_end_record(mut sc)
+
+    if phase_type == "SUBQ" || phase_type == "SUBG" {
+        parse_dat_subq(mut sc, mut db, header, phase_name, phase_type, num_el, num_g, num_xs)?
+    } else if phase_type == "SUBI" {
+        parse_dat_subi(mut sc, mut db, header, phase_name, num_el, num_g, num_xs, num_const)?
+    } else if phase_type == "IDMX"
+        || phase_type == "RKMP"
+        || phase_type == "RKMPM"
+        || phase_type == "QKTO"
+        || phase_type == "QKTOM"
+        || phase_type == "SUBL"
+        || phase_type == "SUBLM"
+    {
+        parse_dat_cef(mut sc, mut db, header, phase_name, phase_type, num_el, num_g, num_xs, num_const, is_gas)?
+    } else {
+        fail .Unsupported { message: "ChemSage phase type '$phase_type' in phase '$phase_name' is not supported" }
+    }
+}
+
+priv fn parse_dat_cef(
+    mut sc: DatScanner,
+    mut db: TdbDatabase,
+    header: DatHeader,
+    phase_name: str,
+    phase_type: str,
+    num_el: u64,
+    num_g: u64,
+    num_xs: u64,
+    num_const: u64,
+    is_gas: bool
+) fails { ferrocal.FerrocalError } {
+    let is_mag = phase_type.len() == 5 && phase_type.ends_with("M")
+    let base_type: str = if phase_type.len() >= 4 { phase_type[0..4] } else { phase_type }
+
+    let has_mag: bool = false
+    let mag_afm: f64 = 0.0
+    let mag_p: f64 = 0.0
+    if is_mag {
+        let pair = sc_parse_record_f64(mut sc, 2)?
+        has_mag = true
+        mag_afm = -1.0 / pair[0]
+        mag_p = pair[1]
+    }
+
+    let endmembers: Vec<DatEndmember> = []
+    for _ in 0..num_const {
+        let em = parse_dat_endmember(mut sc, mut db.expr_pool, header.gibbs_coeff_idxs, num_el, num_g, false, is_gas)?
+        if base_type == "QKTO" {
+            let _sf = sc_parse_f64(mut sc)?
+            let _cg = sc_parse_i64(mut sc)?
+            sc_end_record(mut sc)
+        }
+        endmembers.push(move em)
+    }
+
+    let site_ratios: Vec<f64> = []
+    let constituents: Vec<Vec<str>> = []
+    let em_const_idxs: Vec<Vec<u64>> = []
+
+    if base_type == "SUBL" {
+        let num_subl = sc_parse_u64(mut sc)?
+        sc_end_record(mut sc)
+        site_ratios = sc_parse_record_f64(mut sc, num_subl)?
+        let subl_counts = sc_parse_record_u64(mut sc, num_subl)?
+        let total_em: u64 = 1
+        for s in 0..num_subl {
+            let lbls = sc_parse_record_str(mut sc, subl_counts[s])?
+            constituents.push(move lbls)
+            total_em = total_em * subl_counts[s]
+        }
+        let cols: Vec<Vec<u64>> = []
+        for _ in 0..num_subl {
+            cols.push(sc_parse_record_u64(mut sc, total_em)?)
+        }
+        for e_i in 0..total_em {
+            let row: Vec<u64> = []
+            for s in 0..num_subl {
+                row.push(cols[s][e_i])
+            }
+            em_const_idxs.push(move row)
+        }
+    } else {
+        site_ratios.push(1.0)
+        let sp_names: Vec<str> = []
+        for e_i in 0..endmembers.len() {
+            let sname = endmembers[e_i].species_name.clone()
+            let stoich = stoich_from_pure(header.pure_elements, endmembers[e_i].stoich_elements)
+            ensure_dat_species(mut db, sname, move stoich, 0.0)
+            sp_names.push(move sname)
+            em_const_idxs.push([e_i + 1])
+        }
+        constituents.push(move sp_names)
+    }
+
+    let excess: Vec<DatExcessParam> = []
+    if base_type == "RKMP" || base_type == "SUBL" {
+        if !(phase_type == "SUBL" && num_const == 1) {
+            if is_mag {
+                let mag_xs = parse_dat_excess_mag(mut sc)?
+                for x in move mag_xs {
+                    excess.push(move x)
+                }
+            }
+            let rkm_xs = parse_dat_excess_rkm(mut sc, mut db.expr_pool, header.excess_coeff_idxs, num_xs)?
+            for x in move rkm_xs {
+                excess.push(move x)
+            }
+        }
+    } else if base_type == "QKTO" {
+        if is_mag {
+            let _ = parse_dat_excess_mag(mut sc)?
+        }
+        let q_xs = parse_dat_excess_qkto(mut sc, mut db.expr_pool, header.excess_coeff_idxs, num_xs)?
+        for x in move q_xs {
+            excess.push(move x)
+        }
+    }
+
+    if phase_exists(db, phase_name) {
+        return
+    }
+
+    let hint = if is_gas { ModelHint.Gas } else { ModelHint.Substitutional }
+    db.phases.push(PhaseDef {
+        name: phase_name.clone(),
+        type_defs: "%",
+        model_hint: hint,
+        site_ratios: move site_ratios,
+        constituents: constituents.clone(),
+        magnetic_afm: mag_afm,
+        magnetic_p: mag_p,
+        has_magnetic: has_mag,
+        disordered_part: .None,
+        never_disorder: false,
+        mqmqa: .None
+    })
+
+    // Emit endmember G (and optional TC/BMAGN) parameters.
+    let n_em = if endmembers.len() < em_const_idxs.len() { endmembers.len() } else { em_const_idxs.len() }
+    for e_i in 0..n_em {
+        let ca: Vec<Vec<str>> = []
+        for s in 0..em_const_idxs[e_i].len() {
+            let sp_i = em_const_idxs[e_i][s]
+            if sp_i == 0 || sp_i > constituents[s].len() {
+                fail .DatParse { line: sc.line_number, message: "out-of-range constituent index $sp_i in phase '$phase_name'" }
+            }
+            ca.push([constituents[s][sp_i - 1].clone()])
+        }
+        db.parameters.push(ParameterDef {
+            param_type: ParameterType.G,
+            phase: phase_name.clone(),
+            mobility_species: .None,
+            constituents: ca.clone(),
+            order: 0,
+            body: endmembers[e_i].body.clone()
+        })
+        if endmembers[e_i].has_magnetic {
+            let tc_id = db.expr_pool.const_node(endmembers[e_i].tc)
+            let bm_id = db.expr_pool.const_node(endmembers[e_i].bmagn)
+            db.parameters.push(ParameterDef {
+                param_type: ParameterType.TC,
+                phase: phase_name.clone(),
+                mobility_species: .None,
+                constituents: ca.clone(),
+                order: 0,
+                body: const_pw(tc_id)
+            })
+            db.parameters.push(ParameterDef {
+                param_type: ParameterType.BMAGN,
+                phase: phase_name.clone(),
+                mobility_species: .None,
+                constituents: move ca,
+                order: 0,
+                body: const_pw(bm_id)
+            })
+        }
+    }
+
+    // Emit excess parameters.
+    for x_i in 0..excess.len() {
+        let ca = map_idxs_to_subl(excess[x_i].interacting_idxs, constituents, sc.line_number)?
+        if excess[x_i].kind == 0 {
+            db.parameters.push(ParameterDef {
+                param_type: ParameterType.L,
+                phase: phase_name.clone(),
+                mobility_species: .None,
+                constituents: move ca,
+                order: excess[x_i].order,
+                body: const_pw(excess[x_i].expr_id)
+            })
+        } else if excess[x_i].kind == 1 {
+            let tc_id = db.expr_pool.const_node(excess[x_i].tc)
+            let bm_id = db.expr_pool.const_node(excess[x_i].bmagn)
+            db.parameters.push(ParameterDef {
+                param_type: ParameterType.TC,
+                phase: phase_name.clone(),
+                mobility_species: .None,
+                constituents: ca.clone(),
+                order: excess[x_i].order,
+                body: const_pw(tc_id)
+            })
+            db.parameters.push(ParameterDef {
+                param_type: ParameterType.BMAGN,
+                phase: phase_name.clone(),
+                mobility_species: .None,
+                constituents: move ca,
+                order: excess[x_i].order,
+                body: const_pw(bm_id)
+            })
+        } else {
+            db.parameters.push(ParameterDef {
+                param_type: ParameterType.QKT,
+                phase: phase_name.clone(),
+                mobility_species: .None,
+                constituents: move ca,
+                order: excess[x_i].order,
+                body: const_pw(excess[x_i].expr_id)
+            })
+        }
+    }
+}
+
+priv fn parse_dat_subi(
+    mut sc: DatScanner,
+    mut db: TdbDatabase,
+    header: DatHeader,
+    phase_name: str,
+    num_el: u64,
+    num_g: u64,
+    num_xs: u64,
+    num_const: u64
+) fails { ferrocal.FerrocalError } {
+    let endmembers: Vec<DatEndmember> = []
+    for _ in 0..num_const {
+        endmembers.push(parse_dat_endmember(mut sc, mut db.expr_pool, header.gibbs_coeff_idxs, num_el, num_g, false, false)?)
+    }
+    let counts = sc_parse_record_u64(mut sc, 2)?
+    let n_cat = counts[0]
+    let n_an = counts[1]
+    let cations = sc_parse_record_str(mut sc, n_cat)?
+    let anions = sc_parse_record_str(mut sc, n_an)?
+    let _va_idx = sc_parse_record_i64(mut sc, 1)?
+    let cat_charges = sc_parse_record_f64(mut sc, n_cat)?
+    let an_charges = sc_parse_record_f64(mut sc, n_an)?
+    let cat_idxs = sc_parse_record_u64(mut sc, num_const)?
+    let an_idxs = sc_parse_record_u64(mut sc, num_const)?
+    let excess = parse_dat_excess_rkm(mut sc, mut db.expr_pool, header.excess_coeff_idxs, num_xs)?
+
+    if phase_exists(db, phase_name) {
+        return
+    }
+
+    for i in 0..n_cat {
+        ensure_dat_species(mut db, cations[i], [SpeciesComp { element: cations[i].clone(), count: 1.0 }], std.f64.abs(cat_charges[i]))
+    }
+    for i in 0..n_an {
+        let q: f64 = if anions[i] == "VA" { 0.0 } else { -std.f64.abs(an_charges[i]) }
+        ensure_dat_species(mut db, anions[i], [SpeciesComp { element: anions[i].clone(), count: 1.0 }], q)
+    }
+
+    let constituents: Vec<Vec<str>> = [cations.clone(), anions.clone()]
+    db.phases.push(PhaseDef {
+        name: phase_name.clone(),
+        type_defs: "%",
+        model_hint: ModelHint.IonicLiquid2SL,
+        site_ratios: [1.0, 1.0],
+        constituents: constituents.clone(),
+        magnetic_afm: 0.0,
+        magnetic_p: 0.0,
+        has_magnetic: false,
+        disordered_part: .None,
+        never_disorder: false,
+        mqmqa: .None
+    })
+
+    for e_i in 0..endmembers.len() {
+        let ci = cat_idxs[e_i]
+        let ai = an_idxs[e_i]
+        if ci == 0 || ci > cations.len() || ai == 0 || ai > anions.len() {
+            fail .DatParse { line: sc.line_number, message: "SUBI index out of bounds in phase '$phase_name'" }
+        }
+        db.parameters.push(ParameterDef {
+            param_type: ParameterType.G,
+            phase: phase_name.clone(),
+            mobility_species: .None,
+            constituents: [[cations[ci - 1].clone()], [anions[ai - 1].clone()]],
+            order: 0,
+            body: endmembers[e_i].body.clone()
+        })
+    }
+
+    for x_i in 0..excess.len() {
+        let ca = map_idxs_to_subl(excess[x_i].interacting_idxs, constituents, sc.line_number)?
+        db.parameters.push(ParameterDef {
+            param_type: ParameterType.L,
+            phase: phase_name.clone(),
+            mobility_species: .None,
+            constituents: move ca,
+            order: excess[x_i].order,
+            body: const_pw(excess[x_i].expr_id)
+        })
+    }
+}
+
+priv fn parse_dat_subq(
+    mut sc: DatScanner,
+    mut db: TdbDatabase,
+    header: DatHeader,
+    phase_name: str,
+    phase_type: str,
+    num_el: u64,
+    num_g: u64,
+    num_xs: u64
+) fails { ferrocal.FerrocalError } {
+    let is_subq = phase_type == "SUBQ"
+    let shared_zeta: f64 = 0.0
+    if !is_subq {
+        shared_zeta = sc_parse_f64(mut sc)?
+        sc_end_record(mut sc)
+    }
+
+    let counts = sc_parse_record_u64(mut sc, 2)?
+    let num_pairs = counts[0]
+    let num_quads = counts[1]
+
+    let pair_ems: Vec<DatEndmember> = []
+    let pair_stoichs: Vec<Vec<f64>> = []
+    let pair_zetas: Vec<f64> = []
+    for _ in 0..num_pairs {
+        let em = parse_dat_endmember(mut sc, mut db.expr_pool, header.gibbs_coeff_idxs, num_el, num_g, false, false)?
+        let sq = sc_parse_record_f64(mut sc, 5)?
+        let zeta: f64 = if is_subq {
+            let z = sc_parse_f64(mut sc)?
+            sc_end_record(mut sc)
+            z
+        } else {
+            shared_zeta
+        }
+        pair_ems.push(move em)
+        pair_stoichs.push(move sq)
+        pair_zetas.push(zeta)
+    }
+
+    let subl_counts = sc_parse_record_u64(mut sc, 2)?
+    let n_s1 = subl_counts[0]
+    let n_s2 = subl_counts[1]
+    let s1_const = sc_parse_record_str(mut sc, n_s1)?
+    let s2_const = sc_parse_record_str(mut sc, n_s2)?
+    let s1_charges = sc_parse_record_f64(mut sc, n_s1)?
+    let s1_groups = sc_parse_record_i64(mut sc, n_s1)?
+    let s2_charges = sc_parse_record_f64(mut sc, n_s2)?
+    let s2_groups = sc_parse_record_i64(mut sc, n_s2)?
+
+    let total_pairs = n_s1 * n_s2
+    let s1_pair_idx = sc_parse_record_u64(mut sc, total_pairs)?
+    let s2_pair_idx = sc_parse_record_u64(mut sc, total_pairs)?
+
+    // Linear 1-indexed species list for quadruplets & excess terms.
+    let linear_sp: Vec<str> = [""]
+    for i in 0..n_s1 {
+        let cname = format_ion_name(s1_const[i], s1_charges[i])
+        ensure_dat_species(mut db, cname, [SpeciesComp { element: s1_const[i].clone(), count: 1.0 }], s1_charges[i])
+        linear_sp.push(move cname)
+    }
+    for i in 0..n_s2 {
+        let aname = format_ion_name(s2_const[i], -s2_charges[i])
+        ensure_dat_species(mut db, aname, [SpeciesComp { element: s2_const[i].clone(), count: 1.0 }], -s2_charges[i])
+        linear_sp.push(move aname)
+    }
+
+    let cations: Vec<str> = []
+    for i in 0..n_s1 { cations.push(linear_sp[1 + i].clone()) }
+    let anions: Vec<str> = []
+    for i in 0..n_s2 { anions.push(linear_sp[1 + n_s1 + i].clone()) }
+
+    let quadruplets: Vec<MqmqaQuadruplet> = []
+    for _ in 0..num_quads {
+        let qi = sc_parse_n_u64(mut sc, 4)?
+        let qc = sc_parse_n_f64(mut sc, 4)?
+        sc_end_record(mut sc)
+        let i_idx = qi[0]
+        let j_idx = qi[1]
+        let k_idx = qi[2]
+        let l_idx = qi[3]
+        if i_idx > j_idx || k_idx > l_idx {
+            continue
+        }
+        let z_a = qc[0]
+        let z_b = qc[1]
+        let z_x = qc[2]
+        let z_y = qc[3]
+        if i_idx == j_idx && k_idx == l_idx {
+            let z_neutral = z_a * s2_charges[k_idx - n_s1 - 1] / s1_charges[i_idx - 1]
+            z_b = z_a
+            z_x = z_neutral
+            z_y = z_neutral
+        }
+        quadruplets.push(MqmqaQuadruplet {
+            cations: [linear_sp[i_idx].clone(), linear_sp[j_idx].clone()],
+            anions: [linear_sp[k_idx].clone(), linear_sp[l_idx].clone()],
+            coordinations: [z_a, z_b, z_x, z_y]
+        })
+    }
+
+    let excess_terms: Vec<MqmqaExcessTerm> = []
+    loop {
+        let mixing_type = sc_parse_i64(mut sc)?
+        sc_end_record(mut sc)
+        if mixing_type == 0 {
+            break
+        } else if mixing_type < 0 {
+            let skip = (-mixing_type).to_u64()
+            for _ in 0..skip {
+                let _ = sc_parse_record_str(mut sc, 10)?
+            }
+            break
+        }
+        let mixing_code = sc_next_token(mut sc)?
+        let mc = sc_parse_n_u64(mut sc, 4)?
+        let me = sc_parse_n_u64(mut sc, 4)?
+        sc_end_record(mut sc)
+        let meta = sc_parse_record_f64(mut sc, 12)?
+        let add_cat = sc_parse_u64(mut sc)?
+        let add_an = sc_parse_u64(mut sc)?
+        let xs_coeffs = sc_parse_n_f64(mut sc, num_xs)?
+        sc_end_record(mut sc)
+
+        if mc[0] > mc[1] || mc[2] > mc[3] {
+            continue
+        }
+        let expr_id = build_excess_expr(mut db.expr_pool, xs_coeffs, header.excess_coeff_idxs, sc.line_number)?
+        // Metadata pairs 0..6: (P/P0 - 1) * (a + b*T + c*T*ln(T))
+        let ma = meta[0]
+        let mb = meta[2]
+        let mc_t = meta[4]
+        if ma != 0.0 || mb != 0.0 || mc_t != 0.0 {
+            let vp = db.expr_pool.var_p()
+            let p0 = db.expr_pool.const_node(ferrocal.P_STD)
+            let p_ratio = db.expr_pool.div(vp, p0)
+            let one = db.expr_pool.const_node(1.0)
+            let p_fac = db.expr_pool.sub(p_ratio, one)
+            let t_poly = db.expr_pool.const_node(ma)
+            if mb != 0.0 {
+                let bn = db.expr_pool.const_node(mb)
+                let vt = db.expr_pool.var_t()
+                let bt = db.expr_pool.mul(bn, vt)
+                t_poly = db.expr_pool.add(t_poly, bt)
+            }
+            if mc_t != 0.0 {
+                let cn = db.expr_pool.const_node(mc_t)
+                let vt = db.expr_pool.var_t()
+                let vt2 = db.expr_pool.var_t()
+                let lnt = db.expr_pool.ln(vt2)
+                let tlnt = db.expr_pool.mul(vt, lnt)
+                let prod = db.expr_pool.mul(cn, tlnt)
+                t_poly = db.expr_pool.add(t_poly, prod)
+            }
+            let p_term = db.expr_pool.mul(p_fac, t_poly)
+            expr_id = db.expr_pool.add(expr_id, p_term)
+        }
+        // Metadata pairs 6..12: additional T terms
+        let m_i: u64 = 6
+        while m_i + 1 < 12 {
+            if meta[m_i] != 0.0 {
+                let at = build_additional_term(mut db.expr_pool, meta[m_i], meta[m_i + 1])
+                expr_id = db.expr_pool.add(expr_id, at)
+            }
+            m_i += 2
+        }
+
+        let add_consts: Vec<str> = []
+        if add_cat != 0 && (mixing_code == "R" || (add_cat != mc[0] && add_cat != mc[1])) {
+            add_consts.push(linear_sp[add_cat].clone())
+        }
+        if add_an != 0 && (mixing_code == "R" || (add_an != mc[2] && add_an != mc[3])) {
+            add_consts.push(linear_sp[add_an].clone())
+        }
+        let add_exp = if mixing_code == "R" { me[0] } else { me[2] }
+
+        let cat_pair: Vec<str> = [linear_sp[mc[0]].clone(), linear_sp[mc[1]].clone()]
+        let an_pair: Vec<str> = [linear_sp[mc[2]].clone(), linear_sp[mc[3]].clone()]
+
+        db.parameters.push(ParameterDef {
+            param_type: ParameterType.MQMX,
+            phase: phase_name.clone(),
+            mobility_species: .None,
+            constituents: [cat_pair.clone(), an_pair.clone()],
+            order: me[0],
+            body: const_pw(expr_id)
+        })
+
+        excess_terms.push(MqmqaExcessTerm {
+            mixing_code: move mixing_code,
+            cations: move cat_pair,
+            anions: move an_pair,
+            exponents: move me,
+            additional_constituents: move add_consts,
+            additional_exponent: add_exp,
+            expr_id: expr_id
+        })
+    }
+
+    if phase_exists(db, phase_name) {
+        return
+    }
+
+    let pairs: Vec<MqmqaPairDef> = []
+    let n_p = if pair_ems.len() < s1_pair_idx.len() { pair_ems.len() } else { s1_pair_idx.len() }
+    for p_i in 0..n_p {
+        let ci = s1_pair_idx[p_i]
+        let ai = s2_pair_idx[p_i]
+        let cat_name = cations[ci - 1].clone()
+        let an_name = anions[ai - 1].clone()
+        db.parameters.push(ParameterDef {
+            param_type: ParameterType.MQMG,
+            phase: phase_name.clone(),
+            mobility_species: .None,
+            constituents: [[cat_name.clone()], [an_name.clone()]],
+            order: 0,
+            body: pair_ems[p_i].body.clone()
+        })
+        pairs.push(MqmqaPairDef {
+            cation: move cat_name,
+            anion: move an_name,
+            zeta: pair_zetas[p_i],
+            stoichiometry: pair_stoichs[p_i].clone(),
+            body: pair_ems[p_i].body.clone()
+        })
+    }
+
+    let hint = if is_subq { ModelHint.MqmqaSubq } else { ModelHint.MqmqaSubg }
+    db.phases.push(PhaseDef {
+        name: phase_name.clone(),
+        type_defs: "%",
+        model_hint: hint,
+        site_ratios: [1.0],
+        constituents: [move cations, move anions],
+        magnetic_afm: 0.0,
+        magnetic_p: 0.0,
+        has_magnetic: false,
+        disordered_part: .None,
+        never_disorder: false,
+        mqmqa: .Some(MqmqaPhaseDef {
+            is_subq: is_subq,
+            cation_groups: move s1_groups,
+            anion_groups: move s2_groups,
+            pairs: move pairs,
+            quadruplets: move quadruplets,
+            excess_terms: move excess_terms
+        })
+    })
+}
+
+priv fn format_ion_name(base: str, charge: f64) -> str {
+    if std.f64.abs(charge) <= 1.0e-12 || base.contains("+") || base.contains("-") {
+        return base.clone()
+    }
+    let mag = format_stoich_number(std.f64.abs(charge))
+    if charge > 0.0 {
+        "$base+$mag"
+    } else {
+        "$base-$mag"
+    }
+}
+
+priv fn parse_dat_stoich_phase(
+    mut sc: DatScanner,
+    mut db: TdbDatabase,
+    header: DatHeader,
+    num_el: u64,
+    num_g: u64
+) fails { ferrocal.FerrocalError } {
+    let em = parse_dat_endmember(mut sc, mut db.expr_pool, header.gibbs_coeff_idxs, num_el, num_g, true, false)?
+    let has_mag: bool = false
+    let mag_afm: f64 = 0.0
+    let mag_p: f64 = 0.0
+    if em.has_magnetic {
+        let pair = sc_parse_record_f64(mut sc, 2)?
+        has_mag = true
+        mag_afm = -1.0 / pair[0]
+        mag_p = pair[1]
+    }
+    if em.dummy || phase_exists(db, em.species_name) {
+        return
+    }
+
+    let site_ratios: Vec<f64> = []
+    let constituents: Vec<Vec<str>> = []
+    let n = if header.pure_elements.len() < em.stoich_elements.len() {
+        header.pure_elements.len()
+    } else {
+        em.stoich_elements.len()
+    }
+    for i in 0..n {
+        if em.stoich_elements[i] != 0.0 {
+            constituents.push([header.pure_elements[i].clone()])
+            site_ratios.push(em.stoich_elements[i])
+        }
+    }
+
+    let pname = em.species_name.clone()
+    db.phases.push(PhaseDef {
+        name: pname.clone(),
+        type_defs: "%",
+        model_hint: ModelHint.Substitutional,
+        site_ratios: move site_ratios,
+        constituents: constituents.clone(),
+        magnetic_afm: mag_afm,
+        magnetic_p: mag_p,
+        has_magnetic: has_mag,
+        disordered_part: .None,
+        never_disorder: false,
+        mqmqa: .None
+    })
+
+    db.parameters.push(ParameterDef {
+        param_type: ParameterType.G,
+        phase: pname.clone(),
+        mobility_species: .None,
+        constituents: constituents.clone(),
+        order: 0,
+        body: em.body.clone()
+    })
+
+    if em.has_magnetic {
+        let tc_id = db.expr_pool.const_node(em.tc)
+        let bm_id = db.expr_pool.const_node(em.bmagn)
+        db.parameters.push(ParameterDef {
+            param_type: ParameterType.TC,
+            phase: pname.clone(),
+            mobility_species: .None,
+            constituents: constituents.clone(),
+            order: 0,
+            body: const_pw(tc_id)
+        })
+        db.parameters.push(ParameterDef {
+            param_type: ParameterType.BMAGN,
+            phase: move pname,
+            mobility_species: .None,
+            constituents: move constituents,
+            order: 0,
+            body: const_pw(bm_id)
+        })
+    }
+}

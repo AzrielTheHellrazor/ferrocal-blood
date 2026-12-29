@@ -1,0 +1,681 @@
+namespace ferro_espei
+
+/// Per-parameter posterior summary and Vehtari et al. (2021) convergence diagnostics.
+pub struct ParameterDiagnostics {
+    pub name: str
+    pub mean: f64
+    pub std: f64
+    pub q05: f64
+    pub q50: f64
+    pub q95: f64
+    pub r_hat: f64
+    pub r_hat_tail: f64
+    pub ess_bulk: f64
+    pub ess_tail: f64
+}
+
+/// Complete MCMC convergence report across all sampled parameters.
+pub struct ConvergenceDiagnostics {
+    pub params: Vec<ParameterDiagnostics>
+    pub max_r_hat: f64
+    pub min_ess_bulk: f64
+    pub converged: bool
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn next_pow2_u64(n: u64) -> u64 {
+    let p: u64 = 1
+    while p < n {
+        p *= 2
+    }
+    p
+}
+
+/// Bottom-up merge sort for `Vec<f64>` in ascending order (NaN placed last).
+priv fn sort_f64_asc(mut arr: Vec<f64>) {
+    let n: u64 = arr.len()
+    if n <= 1 {
+        return ()
+    }
+    let tmp: Vec<f64> = Vec.filled(n, 0.0)
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid: u64 = min_u64(left + width, n)
+            let right: u64 = min_u64(left + 2 * width, n)
+            let i: u64 = left
+            let j: u64 = mid
+            let k: u64 = left
+            while i < mid && j < right {
+                let ai: f64 = arr[i]
+                let aj: f64 = arr[j]
+                let take_left: bool = if !ai.is_finite() && !aj.is_finite() {
+                    true
+                } else if !ai.is_finite() {
+                    false
+                } else if !aj.is_finite() {
+                    true
+                } else {
+                    ai <= aj
+                }
+                if take_left {
+                    tmp[k] = ai
+                    i += 1
+                } else {
+                    tmp[k] = aj
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                tmp[k] = arr[i]
+                i += 1
+                k += 1
+            }
+            while j < right {
+                tmp[k] = arr[j]
+                j += 1
+                k += 1
+            }
+            for m in left..right {
+                arr[m] = tmp[m]
+            }
+            left += 2 * width
+        }
+        width *= 2
+    }
+}
+
+/// Bottom-up merge sort of index permutation `order` by `values[idx]` ascending.
+priv fn argsort_f64_asc(values: Vec<f64>) -> Vec<u64> {
+    let n: u64 = values.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    if n <= 1 {
+        return order
+    }
+    let tmp: Vec<u64> = Vec.filled(n, 0)
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid: u64 = min_u64(left + width, n)
+            let right: u64 = min_u64(left + 2 * width, n)
+            let i: u64 = left
+            let j: u64 = mid
+            let k: u64 = left
+            while i < mid && j < right {
+                let vi: f64 = values[order[i]]
+                let vj: f64 = values[order[j]]
+                let take_left: bool = if !vi.is_finite() && !vj.is_finite() {
+                    true
+                } else if !vi.is_finite() {
+                    false
+                } else if !vj.is_finite() {
+                    true
+                } else {
+                    vi <= vj
+                }
+                if take_left {
+                    tmp[k] = order[i]
+                    i += 1
+                } else {
+                    tmp[k] = order[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                tmp[k] = order[i]
+                i += 1
+                k += 1
+            }
+            while j < right {
+                tmp[k] = order[j]
+                j += 1
+                k += 1
+            }
+            for m in left..right {
+                order[m] = tmp[m]
+            }
+            left += 2 * width
+        }
+        width *= 2
+    }
+    order
+}
+
+/// Linearly interpolated quantile on an already-sorted vector.
+priv fn quantile_sorted(sorted: Vec<f64>, q: f64) -> f64 {
+    let n: u64 = sorted.len()
+    if n == 0 {
+        return std.f64.NAN
+    }
+    if n == 1 {
+        return sorted[0]
+    }
+    let qc: f64 = q.clamp(0.0, 1.0)
+    let pos: f64 = qc * (n - 1).to_f64()
+    let lo: u64 = pos.floor().to_u64()
+    let hi: u64 = pos.ceil().to_u64()
+    if lo == hi {
+        sorted[lo]
+    } else {
+        let frac: f64 = pos - lo.to_f64()
+        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    }
+}
+
+/// Peter J. Acklam's rational approximation to the inverse standard normal CDF `Phi^{-1}(p)`.
+/// Relative error is below `1.15e-9` across `(0, 1)`.
+pub fn acklam_norm_ppf(p: f64) -> f64 {
+    let a0: f64 = -3.969683028665376e+01
+    let a1: f64 = 2.209460984245205e+02
+    let a2: f64 = -2.759285104469687e+02
+    let a3: f64 = 1.383577518672690e+02
+    let a4: f64 = -3.066479806614716e+01
+    let a5: f64 = 2.506628277459239e+00
+
+    let b0: f64 = -5.447609879822406e+01
+    let b1: f64 = 1.615858368580409e+02
+    let b2: f64 = -1.556989798598866e+02
+    let b3: f64 = 6.680131188771972e+01
+    let b4: f64 = -1.328068155288572e+01
+
+    let c0: f64 = -7.784894002430293e-03
+    let c1: f64 = -3.223964580411365e-01
+    let c2: f64 = -2.400758277161838e+00
+    let c3: f64 = -2.549732539343734e+00
+    let c4: f64 = 4.374664141464968e+00
+    let c5: f64 = 2.938163982698783e+00
+
+    let d0: f64 = 7.784695709041462e-03
+    let d1: f64 = 3.224671290700398e-01
+    let d2: f64 = 2.445134137142996e+00
+    let d3: f64 = 3.754408661907416e+00
+
+    let p_low: f64 = 0.02425
+    let p_high: f64 = 1.0 - p_low
+
+    if p < p_low {
+        let q: f64 = (-2.0 * p.ln()).sqrt()
+        let num: f64 = ((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5
+        let den: f64 = (((d0 * q + d1) * q + d2) * q + d3) * q + 1.0
+        num / den
+    } else if p <= p_high {
+        let q: f64 = p - 0.5
+        let r: f64 = q * q
+        let num: f64 = (((((a0 * r + a1) * r + a2) * r + a3) * r + a4) * r + a5) * q
+        let den: f64 = ((((b0 * r + b1) * r + b2) * r + b3) * r + b4) * r + 1.0
+        num / den
+    } else {
+        let q: f64 = (-2.0 * (1.0 - p).ln()).sqrt()
+        let num: f64 = ((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5
+        let den: f64 = (((d0 * q + d1) * q + d2) * q + d3) * q + 1.0
+        -num / den
+    }
+}
+
+/// Rank-normalizes draws using Blom's fractional rank transform:
+/// `z_i = Phi^{-1}((r_i - 3/8) / (S + 1/4))`, using average ranks for ties.
+pub fn rank_normalize(values: Vec<f64>) -> Vec<f64> {
+    let s: u64 = values.len()
+    if s == 0 {
+        let empty: Vec<f64> = []
+        return empty
+    }
+    let order: Vec<u64> = argsort_f64_asc(values)
+    let ranks: Vec<f64> = Vec.filled(s, 0.0)
+    let i: u64 = 0
+    while i < s {
+        let j: u64 = i + 1
+        let vi: f64 = values[order[i]]
+        while j < s && values[order[j]] == vi {
+            j += 1
+        }
+        let avg_rank: f64 = 0.5 * ((i + 1).to_f64() + j.to_f64())
+        for k in i..j {
+            ranks[order[k]] = avg_rank
+        }
+        i = j
+    }
+    let denom: f64 = s.to_f64() + 0.25
+    let out: Vec<f64> = Vec.with_capacity(s)
+    for k in 0..s {
+        let p: f64 = ((ranks[k] - 0.375) / denom).clamp(1.0e-12, 1.0 - 1.0e-12)
+        out.push(acklam_norm_ppf(p))
+    }
+    out
+}
+
+priv fn reshape_chains(flat: Vec<f64>, m_chains: u64, n_len: u64) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = Vec.with_capacity(m_chains)
+    for c in 0..m_chains {
+        let row: Vec<f64> = Vec.with_capacity(n_len)
+        let base: u64 = c * n_len
+        for t in 0..n_len {
+            row.push(flat[base + t])
+        }
+        out.push(move row)
+    }
+    out
+}
+
+/// Split-chain Gelman-Rubin R-hat computed across `M` chains of equal length `N`.
+pub fn split_r_hat(chains: Vec<Vec<f64>>) -> f64 {
+    let m: u64 = chains.len()
+    if m < 2 {
+        return std.f64.NAN
+    }
+    let n: u64 = chains[0].len()
+    if n < 2 {
+        return std.f64.NAN
+    }
+    for c in 0..m {
+        if chains[c].len() != n {
+            return std.f64.NAN
+        }
+    }
+    let mf: f64 = m.to_f64()
+    let nf: f64 = n.to_f64()
+
+    let means: Vec<f64> = Vec.with_capacity(m)
+    let w_sum: f64 = 0.0
+    for c in 0..m {
+        let sum_c: f64 = 0.0
+        for t in 0..n {
+            sum_c += chains[c][t]
+        }
+        let mean_c: f64 = sum_c / nf
+        means.push(mean_c)
+
+        let ss_c: f64 = 0.0
+        for t in 0..n {
+            let diff: f64 = chains[c][t] - mean_c
+            ss_c += diff * diff
+        }
+        w_sum += ss_c / (nf - 1.0)
+    }
+    let w: f64 = w_sum / mf
+
+    let grand_sum: f64 = 0.0
+    for c in 0..m {
+        grand_sum += means[c]
+    }
+    let grand_mean: f64 = grand_sum / mf
+
+    let b_ss: f64 = 0.0
+    for c in 0..m {
+        let diff: f64 = means[c] - grand_mean
+        b_ss += diff * diff
+    }
+    let b: f64 = (nf / (mf - 1.0)) * b_ss
+
+    if w <= 0.0 {
+        if b <= 0.0 {
+            return 1.0
+        } else {
+            return std.f64.INFINITY
+        }
+    }
+    let var_plus: f64 = ((nf - 1.0) / nf) * w + (1.0 / nf) * b
+    (var_plus / w).sqrt()
+}
+
+/// In-place iterative radix-2 Cooley-Tukey FFT (`n` must be a power of two).
+priv fn radix2_fft(mut re: Vec<f64>, mut im: Vec<f64>, inverse: bool) {
+    let n: u64 = re.len()
+    if n <= 1 {
+        return ()
+    }
+    let j: u64 = 0
+    for i in 1..n {
+        let bit: u64 = n >> 1
+        while (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j {
+            let tmp_re: f64 = re[i]
+            re[i] = re[j]
+            re[j] = tmp_re
+            let tmp_im: f64 = im[i]
+            im[i] = im[j]
+            im[j] = tmp_im
+        }
+    }
+
+    let sign: f64 = if inverse { 1.0 } else { -1.0 }
+    let len: u64 = 2
+    while len <= n {
+        let half: u64 = len / 2
+        let angle: f64 = sign * 2.0 * std.f64.PI / len.to_f64()
+        let wlen_re: f64 = angle.cos()
+        let wlen_im: f64 = angle.sin()
+        let i: u64 = 0
+        while i < n {
+            let w_re: f64 = 1.0
+            let w_im: f64 = 0.0
+            for k in 0..half {
+                let u_re: f64 = re[i + k]
+                let u_im: f64 = im[i + k]
+                let v_re: f64 = re[i + k + half] * w_re - im[i + k + half] * w_im
+                let v_im: f64 = re[i + k + half] * w_im + im[i + k + half] * w_re
+                re[i + k] = u_re + v_re
+                im[i + k] = u_im + v_im
+                re[i + k + half] = u_re - v_re
+                im[i + k + half] = u_im - v_im
+                let next_re: f64 = w_re * wlen_re - w_im * wlen_im
+                let next_im: f64 = w_re * wlen_im + w_im * wlen_re
+                w_re = next_re
+                w_im = next_im
+            }
+            i += len
+        }
+        len *= 2
+    }
+
+    if inverse {
+        let inv_n: f64 = 1.0 / n.to_f64()
+        for i in 0..n {
+            re[i] *= inv_n
+            im[i] *= inv_n
+        }
+    }
+}
+
+/// Computes biased lag-`t` autocovariance in `O(N log N)` via radix-2 FFT.
+priv fn autocovariance_fft(x: Vec<f64>, mean: f64) -> Vec<f64> {
+    let n: u64 = x.len()
+    let fft_len: u64 = next_pow2_u64(2 * n)
+    let re: Vec<f64> = Vec.filled(fft_len, 0.0)
+    let im: Vec<f64> = Vec.filled(fft_len, 0.0)
+
+    for i in 0..n {
+        re[i] = x[i] - mean
+    }
+
+    radix2_fft(mut re, mut im, false)
+    for i in 0..fft_len {
+        let mag2: f64 = re[i] * re[i] + im[i] * im[i]
+        re[i] = mag2
+        im[i] = 0.0
+    }
+    radix2_fft(mut re, mut im, true)
+
+    let inv_n: f64 = 1.0 / n.to_f64()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(re[i] * inv_n)
+    }
+    out
+}
+
+/// Geyer's Initial Positive / Monotone Sequence Effective Sample Size across `M` split chains
+/// of length `N` (Vehtari et al. 2021, Section 3.2).
+pub fn geyer_ips_ess(chains: Vec<Vec<f64>>) -> f64 {
+    let m: u64 = chains.len()
+    if m < 2 {
+        return 0.0
+    }
+    let n: u64 = chains[0].len()
+    if n < 4 {
+        return 0.0
+    }
+    for c in 0..m {
+        if chains[c].len() != n {
+            return 0.0
+        }
+    }
+    let mf: f64 = m.to_f64()
+    let nf: f64 = n.to_f64()
+
+    let means: Vec<f64> = Vec.with_capacity(m)
+    let w_sum: f64 = 0.0
+    let acov_mean: Vec<f64> = Vec.filled(n, 0.0)
+
+    for c in 0..m {
+        let sum_c: f64 = 0.0
+        for t in 0..n {
+            sum_c += chains[c][t]
+        }
+        let mean_c: f64 = sum_c / nf
+        means.push(mean_c)
+
+        let ss_c: f64 = 0.0
+        for t in 0..n {
+            let diff: f64 = chains[c][t] - mean_c
+            ss_c += diff * diff
+        }
+        w_sum += ss_c / (nf - 1.0)
+
+        let acov: Vec<f64> = autocovariance_fft(chains[c], mean_c)
+        for t in 0..n {
+            acov_mean[t] += acov[t]
+        }
+    }
+
+    let w: f64 = w_sum / mf
+    let grand_sum: f64 = 0.0
+    for c in 0..m {
+        grand_sum += means[c]
+    }
+    let grand_mean: f64 = grand_sum / mf
+
+    let b_ss: f64 = 0.0
+    for c in 0..m {
+        let diff: f64 = means[c] - grand_mean
+        b_ss += diff * diff
+    }
+    let b: f64 = (nf / (mf - 1.0)) * b_ss
+    let var_plus: f64 = ((nf - 1.0) / nf) * w + (1.0 / nf) * b
+
+    if !var_plus.is_finite() || var_plus <= 1.0e-30 {
+        return (m * n).to_f64()
+    }
+
+    for t in 0..n {
+        acov_mean[t] /= mf
+    }
+
+    let rho: Vec<f64> = Vec.with_capacity(n)
+    rho.push(1.0)
+    for t in 1..n {
+        rho.push(1.0 - (w - acov_mean[t]) / var_plus)
+    }
+
+    let max_pairs: u64 = n / 2
+    let sum_pairs: f64 = 0.0
+    let prev_pair: f64 = std.f64.INFINITY
+    for k in 0..max_pairs {
+        let pair: f64 = rho[2 * k] + rho[2 * k + 1]
+        if !pair.is_finite() || pair <= 0.0 {
+            break
+        }
+        let mono_pair: f64 = pair.min(prev_pair)
+        prev_pair = mono_pair
+        sum_pairs += mono_pair
+    }
+
+    let total_draws: f64 = (m * n).to_f64()
+    let tau_hat: f64 = (-1.0 + 2.0 * sum_pairs).max(1.0 / total_draws)
+    let max_ess: f64 = total_draws * total_draws.log10().max(1.0)
+    (total_draws / tau_hat).min(max_ess)
+}
+
+/// Computes full Vehtari et al. (2021) rank-normalized split-chain R-hat and Geyer IPS ESS
+/// (bulk and tail) from a 3D MCMC chain `[step][walker][param]`.
+pub fn compute_diagnostics(
+    chain: Vec<Vec<Vec<f64>>>,
+    param_names: Vec<str>,
+    burn_in: u64
+) -> ConvergenceDiagnostics {
+    let n_steps: u64 = chain.len()
+    let n_params: u64 = param_names.len()
+    if n_steps == 0 || n_params == 0 || chain[0].is_empty() {
+        let empty: Vec<ParameterDiagnostics> = []
+        return ConvergenceDiagnostics {
+            params: empty,
+            max_r_hat: std.f64.NAN,
+            min_ess_bulk: 0.0,
+            converged: false
+        }
+    }
+
+    let n_walkers: u64 = chain[0].len()
+    let start_step: u64 = if burn_in < n_steps { burn_in } else { n_steps - 1 }
+    let kept_steps: u64 = n_steps - start_step
+    let n_half: u64 = kept_steps / 2
+
+    let params_out: Vec<ParameterDiagnostics> = Vec.with_capacity(n_params)
+    let max_r_hat: f64 = 0.0
+    let min_ess_bulk: f64 = std.f64.INFINITY
+    let all_converged: bool = true
+
+    for d in 0..n_params {
+        let pname: str = param_names[d].clone()
+        let all_draws: Vec<f64> = Vec.with_capacity(kept_steps * n_walkers)
+        for s in start_step..n_steps {
+            for w in 0..n_walkers {
+                let v: f64 = chain[s][w][d]
+                if v.is_finite() {
+                    all_draws.push(v)
+                }
+            }
+        }
+
+        if all_draws.is_empty() {
+            params_out.push(ParameterDiagnostics {
+                name: pname,
+                mean: std.f64.NAN,
+                std: std.f64.NAN,
+                q05: std.f64.NAN,
+                q50: std.f64.NAN,
+                q95: std.f64.NAN,
+                r_hat: std.f64.NAN,
+                r_hat_tail: std.f64.NAN,
+                ess_bulk: 0.0,
+                ess_tail: 0.0
+            })
+            all_converged = false
+            min_ess_bulk = 0.0
+            continue
+        }
+
+        let n_all: f64 = all_draws.len().to_f64()
+        let sum_all: f64 = 0.0
+        for i in 0..all_draws.len() {
+            sum_all += all_draws[i]
+        }
+        let mu: f64 = sum_all / n_all
+
+        let var_sum: f64 = 0.0
+        for i in 0..all_draws.len() {
+            let diff: f64 = all_draws[i] - mu
+            var_sum += diff * diff
+        }
+        let var: f64 = if all_draws.len() > 1 { var_sum / (n_all - 1.0) } else { 0.0 }
+        let sd: f64 = var.sqrt()
+
+        sort_f64_asc(mut all_draws)
+        let q50: f64 = quantile_sorted(all_draws, 0.50)
+        let q05: f64 = quantile_sorted(all_draws, 0.05)
+        let q95: f64 = quantile_sorted(all_draws, 0.95)
+
+        if n_half < 2 {
+            params_out.push(ParameterDiagnostics {
+                name: pname,
+                mean: mu,
+                std: sd,
+                q05: q05,
+                q50: q50,
+                q95: q95,
+                r_hat: std.f64.NAN,
+                r_hat_tail: std.f64.NAN,
+                ess_bulk: 0.0,
+                ess_tail: 0.0
+            })
+            all_converged = false
+            min_ess_bulk = 0.0
+            continue
+        }
+
+        let m_chains: u64 = 2 * n_walkers
+        let flat_split: Vec<f64> = Vec.with_capacity(m_chains * n_half)
+        for w in 0..n_walkers {
+            for t in 0..n_half {
+                flat_split.push(chain[start_step + t][w][d])
+            }
+            for t in 0..n_half {
+                flat_split.push(chain[(n_steps - n_half) + t][w][d])
+            }
+        }
+
+        // Bulk R-hat and ESS on rank-normalized split chains.
+        let z_bulk_flat: Vec<f64> = rank_normalize(flat_split)
+        let z_bulk_chains: Vec<Vec<f64>> = reshape_chains(z_bulk_flat, m_chains, n_half)
+        let rh_bulk: f64 = split_r_hat(z_bulk_chains)
+        let e_bulk: f64 = geyer_ips_ess(z_bulk_chains)
+
+        // Folded tail R-hat.
+        let folded: Vec<f64> = Vec.with_capacity(flat_split.len())
+        for i in 0..flat_split.len() {
+            folded.push((flat_split[i] - q50).abs())
+        }
+        let z_tail_flat: Vec<f64> = rank_normalize(folded)
+        let z_tail_chains: Vec<Vec<f64>> = reshape_chains(z_tail_flat, m_chains, n_half)
+        let rh_tail: f64 = split_r_hat(z_tail_chains)
+
+        // Tail ESS: min(ESS(I(x <= q05)), ESS(I(x <= q95))).
+        let ind_05: Vec<f64> = Vec.with_capacity(flat_split.len())
+        let ind_95: Vec<f64> = Vec.with_capacity(flat_split.len())
+        for i in 0..flat_split.len() {
+            ind_05.push(if flat_split[i] <= q05 { 1.0 } else { 0.0 })
+            ind_95.push(if flat_split[i] <= q95 { 1.0 } else { 0.0 })
+        }
+        let e_q05: f64 = geyer_ips_ess(reshape_chains(ind_05, m_chains, n_half))
+        let e_q95: f64 = geyer_ips_ess(reshape_chains(ind_95, m_chains, n_half))
+        let e_tail: f64 = e_q05.min(e_q95)
+
+        if !rh_bulk.is_finite() || rh_bulk >= 1.05 {
+            all_converged = false
+        }
+        if rh_bulk.is_finite() && rh_bulk > max_r_hat {
+            max_r_hat = rh_bulk
+        }
+        if e_bulk < min_ess_bulk {
+            min_ess_bulk = e_bulk
+        }
+
+        params_out.push(ParameterDiagnostics {
+            name: pname,
+            mean: mu,
+            std: sd,
+            q05: q05,
+            q50: q50,
+            q95: q95,
+            r_hat: rh_bulk,
+            r_hat_tail: rh_tail,
+            ess_bulk: e_bulk,
+            ess_tail: e_tail
+        })
+    }
+
+    if !min_ess_bulk.is_finite() {
+        min_ess_bulk = 0.0
+    }
+
+    ConvergenceDiagnostics {
+        params: move params_out,
+        max_r_hat: max_r_hat,
+        min_ess_bulk: min_ess_bulk,
+        converged: all_converged && !params_out.is_empty()
+    }
+}

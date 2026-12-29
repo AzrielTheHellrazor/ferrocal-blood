@@ -1,0 +1,1856 @@
+namespace ferrocal.solver
+
+priv const EPS_F64: f64 = 2.220446049250313e-16
+priv const ABSENT_TOL: f64 = 1.0e-12
+priv const PHASE_PRESENT_TOL: f64 = 1.0e-6
+
+// ---------------------------------------------------------------------------
+// Internal Math & Composition Helpers
+// ---------------------------------------------------------------------------
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn normalize_comp(x: Vec<f64>, n_comp: u64) -> Vec<f64> fails { ferrocal.FerrocalError } {
+    if x.len() != n_comp {
+        fail .InvalidInput { message: "composition length mismatch" }
+    }
+    let sum: f64 = 0.0
+    for i in 0..n_comp {
+        if !x[i].is_finite() || x[i] < -1.0e-12 {
+            fail .InvalidInput { message: "composition contains invalid or negative mole fraction" }
+        }
+        let v: f64 = if x[i] > 0.0 { x[i] } else { 0.0 }
+        sum += v
+    }
+    if sum <= 1.0e-15 {
+        fail .InvalidInput { message: "composition sums to zero" }
+    }
+    let out: Vec<f64> = Vec.filled(n_comp, 0.0)
+    for i in 0..n_comp {
+        let v: f64 = if x[i] > 0.0 { x[i] } else { 0.0 }
+        out[i] = v / sum
+    }
+    out
+}
+
+priv fn phase_fraction_in_eq(eq: EquilibriumResult, phase_idx: u64) -> f64 {
+    let total: f64 = 0.0
+    for i in 0..eq.phases.len() {
+        if eq.phases[i].phase_idx == phase_idx {
+            total += eq.phases[i].fraction
+        }
+    }
+    total
+}
+
+priv fn vec_dist2(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let n: u64 = min_u64(a.len(), b.len())
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let d: f64 = a[i] - b[i]
+        sum += d * d
+    }
+    sum.sqrt()
+}
+
+priv fn trim_ascii_upper(s: str) -> str {
+    std.text.ascii_upper_str(s)
+}
+
+// ---------------------------------------------------------------------------
+// Single-Phase Constrained Minimizer (for Reference States & T0 Curves)
+// ---------------------------------------------------------------------------
+
+priv struct SinglePhaseSolution {
+    gm: f64
+    mu: Vec<f64>
+    y: Vec<f64>
+    x: Vec<f64>
+    converged: bool
+}
+
+priv fn build_subl_index_map(phase: ferrocal.model.CompiledPhase) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(phase.dof, 0)
+    for s in 0..phase.subl_counts.len() {
+        let off: u64 = phase.subl_offsets[s]
+        let cnt: u64 = phase.subl_counts[s]
+        for j in 0..cnt {
+            out[off + j] = s
+        }
+    }
+    out
+}
+
+priv fn infer_single_phase_mu(
+    sys: ferrocal.model.CompiledSystem,
+    phase_idx: u64,
+    t: f64,
+    p: f64,
+    y: Vec<f64>,
+    target_x: Vec<f64>
+) -> Vec<f64> {
+    let n_comp: u64 = sys.elements.len()
+    let phase_opt = sys.phases.get_view(phase_idx)
+    let .Some(phase) = phase_opt else {
+        return Vec.filled(n_comp, 0.0)
+    }
+
+    let d: ferrocal.model.PhaseDerivs = ferrocal.model.eval_phase_derivs(sys, phase_idx, t, p, y)
+    let dof: u64 = phase.dof
+    let n_subl: u64 = phase.subl_counts.len()
+    let subl_of: Vec<u64> = build_subl_index_map(phase)
+
+    // Collect interior site fractions where y[j] > 1e-9.
+    let interior: Vec<u64> = []
+    for j in 0..dof {
+        if y[j] > 1.0e-9 {
+            interior.push(j)
+        }
+    }
+
+    let n_rows: u64 = interior.len() + 1
+    let n_cols: u64 = n_comp + n_subl
+    let a: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(n_rows, n_cols)
+    let b: Vec<f64> = Vec.filled(n_rows, 0.0)
+
+    for row in 0..interior.len() {
+        let j: u64 = interior[row]
+        for k in 0..n_comp {
+            a.set(row, k, d.dstoich_dy.get(k, j))
+        }
+        let s: u64 = subl_of[j]
+        a.set(row, n_comp + s, 1.0)
+        b[row] = d.grad_y[j]
+    }
+
+    // Euler identity: sum_k stoich_n[k] * mu[k] = g_fu.
+    let euler_row: u64 = interior.len()
+    for k in 0..n_comp {
+        a.set(euler_row, k, d.stoich_n[k])
+    }
+    b[euler_row] = d.g_fu
+
+    let sol: Vec<f64> = ferrocal.math.solve_svd_pinv(a, b, 1.0e-10)
+    let mu: Vec<f64> = Vec.filled(n_comp, 0.0)
+    for k in 0..n_comp {
+        if target_x[k] > 1.0 - 1.0e-9 {
+            mu[k] = d.gm
+        } else {
+            mu[k] = sol[k]
+        }
+    }
+    mu
+}
+
+priv fn solve_single_phase_at_x(
+    sys: ferrocal.model.CompiledSystem,
+    phase_idx: u64,
+    t: f64,
+    p: f64,
+    target_x: Vec<f64>,
+    opts: SolverOptions
+) -> SinglePhaseSolution fails { ferrocal.FerrocalError } {
+    let n_comp: u64 = sys.elements.len()
+    let phase_opt = sys.phases.get_view(phase_idx)
+    let .Some(phase) = phase_opt else {
+        fail .InvalidInput { message: "phase index out of range" }
+    }
+    let dof: u64 = phase.dof
+    let n_subl: u64 = phase.subl_counts.len()
+    let min_y: f64 = opts.min_site_fraction
+
+    // Sample candidate site-fraction points for this phase.
+    let pdens: u64 = if opts.pdens < 20 { 20 } else { opts.pdens }
+    let samples: Vec<SamplePoint> = sample_phase_points(sys, phase_idx, t, p, pdens)
+    if samples.len() == 0 {
+        fail .Numerical { message: "no valid sample points for phase" }
+    }
+
+    // Pick sample closest to target_x, breaking ties by lowest gm.
+    let best_idx: u64 = 0
+    let best_dist: f64 = vec_dist2(samples[0].x, target_x)
+    let best_gm: f64 = samples[0].gm
+    for i in 1..samples.len() {
+        let dist: f64 = vec_dist2(samples[i].x, target_x)
+        let gm_i: f64 = samples[i].gm
+        if dist + 1.0e-6 < best_dist || ((dist - best_dist).abs() <= 1.0e-6 && gm_i < best_gm) {
+            best_idx = i
+            best_dist = dist
+            best_gm = gm_i
+        }
+    }
+
+    let y: Vec<f64> = project_site_fractions(phase, samples[best_idx].y.clone(), min_y)
+
+    // Determine which DOFs are free (species not containing absent elements).
+    let is_absent: Vec<bool> = Vec.filled(n_comp, false)
+    for k in 0..n_comp {
+        if target_x[k] <= ABSENT_TOL {
+            is_absent[k] = true
+        }
+    }
+
+    let free_dofs: Vec<u64> = []
+    for j in 0..dof {
+        let uses_absent: bool = for k in 0..n_comp {
+            if is_absent[k] && phase.stoich_matrix[k * dof + j] > 1.0e-12 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !uses_absent {
+            free_dofs.push(j)
+        } else {
+            y[j] = min_y
+        }
+    }
+    y = project_site_fractions(phase, y, min_y)
+
+    // Choose dependent component (largest target_x) to drop redundant mass-balance row.
+    let dep_k: u64 = 0
+    for k in 1..n_comp {
+        if target_x[k] > target_x[dep_k] {
+            dep_k = k
+        }
+    }
+    let indep_k: Vec<u64> = []
+    for k in 0..n_comp {
+        if k != dep_k && !is_absent[k] {
+            indep_k.push(k)
+        }
+    }
+
+    let subl_of: Vec<u64> = build_subl_index_map(phase)
+    let n_free: u64 = free_dofs.len()
+    let n_mb: u64 = indep_k.len()
+
+    // KKT-Newton refinement on (dy_free, mu_full, lam_subl).
+    if n_free > 0 {
+        let n_sys: u64 = n_free + n_comp + n_subl
+        for _iter in 0..35 {
+            let d: ferrocal.model.PhaseDerivs = ferrocal.model.eval_phase_derivs(sys, phase_idx, t, p, y)
+            let cur_x: Vec<f64> = eval_phase_composition(sys, phase_idx, y)
+            let mb_err: f64 = vec_dist2(cur_x, target_x)
+
+            // Build KKT linear system.
+            let kkt: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(n_sys, n_sys)
+            let rhs: Vec<f64> = Vec.filled(n_sys, 0.0)
+
+            // Regularized Hessian block + stationarity constraints.
+            let h_scale: f64 = 1.0
+            for a in 0..n_free {
+                let ja: u64 = free_dofs[a]
+                let diag: f64 = d.hess_yy.get(ja, ja).abs()
+                if diag > h_scale {
+                    h_scale = diag
+                }
+            }
+            let reg: f64 = 1.0e-7 * h_scale
+
+            for a in 0..n_free {
+                let ja: u64 = free_dofs[a]
+                for b in 0..n_free {
+                    let jb: u64 = free_dofs[b]
+                    let hij: f64 = d.hess_yy.get(ja, jb)
+                    if a == b {
+                        kkt.set(a, b, hij + reg)
+                    } else {
+                        kkt.set(a, b, hij)
+                    }
+                }
+                for k in 0..n_comp {
+                    kkt.set(a, n_free + k, -d.dstoich_dy.get(k, ja))
+                }
+                let s: u64 = subl_of[ja]
+                kkt.set(a, n_free + n_comp + s, -1.0)
+                rhs[a] = -d.grad_y[ja]
+            }
+
+            // Mass balance rows for independent present components.
+            for r in 0..n_mb {
+                let k: u64 = indep_k[r]
+                let row: u64 = n_free + r
+                for a in 0..n_free {
+                    let ja: u64 = free_dofs[a]
+                    let coeff: f64 = d.dstoich_dy.get(k, ja) - target_x[k] * d.dmoles_dy[ja]
+                    kkt.set(row, a, coeff)
+                }
+                rhs[row] = -(d.stoich_n[k] - target_x[k] * d.moles_fu)
+            }
+
+            // Pin absent components' mu to 0 so system stays nonsingular.
+            let next_row: u64 = n_free + n_mb
+            for k in 0..n_comp {
+                if is_absent[k] {
+                    kkt.set(next_row, n_free + k, 1.0)
+                    rhs[next_row] = 0.0
+                    next_row += 1
+                }
+            }
+
+            // Euler identity row: sum_k stoich_n[k] * mu[k] = g_fu.
+            for k in 0..n_comp {
+                kkt.set(next_row, n_free + k, d.stoich_n[k])
+            }
+            rhs[next_row] = d.g_fu
+
+            // Sublattice normalization rows.
+            for s in 0..n_subl {
+                let row: u64 = n_free + n_comp + s
+                let s_sum: f64 = 0.0
+                for a in 0..n_free {
+                    let ja: u64 = free_dofs[a]
+                    if subl_of[ja] == s {
+                        kkt.set(row, a, 1.0)
+                        s_sum += y[ja]
+                    }
+                }
+                rhs[row] = -(s_sum - 1.0)
+            }
+
+            let step: Vec<f64> = ferrocal.math.solve_linear_safe(kkt, rhs)?
+            let max_dy: f64 = 0.0
+            for a in 0..n_free {
+                let v: f64 = step[a].abs()
+                if v > max_dy {
+                    max_dy = v
+                }
+            }
+            if max_dy < 1.0e-11 && mb_err < 1.0e-9 {
+                break
+            }
+
+            // Damped backtracking line search.
+            let alpha: f64 = if max_dy > 0.3 { 0.3 / max_dy } else { 1.0 }
+            let cur_gm: f64 = d.gm
+            let accepted: bool = for _ls in 0..10 {
+                let y_try: Vec<f64> = y.clone()
+                for a in 0..n_free {
+                    let ja: u64 = free_dofs[a]
+                    y_try[ja] = y[ja] + alpha * step[a]
+                }
+                let y_proj: Vec<f64> = project_site_fractions(phase, y_try, min_y)
+                let x_proj: Vec<f64> = eval_phase_composition(sys, phase_idx, y_proj)
+                let mb_try: f64 = vec_dist2(x_proj, target_x)
+                let gm_try: f64 = ferrocal.model.eval_gm(sys, phase_idx, t, p, y_proj)
+                let improved_mb: bool = mb_err > 1.0e-7 && mb_try < mb_err + 1.0e-10
+                let improved_gm: bool = mb_try <= max_f64(mb_err * 1.05, 1.0e-6) && gm_try <= cur_gm + 1.0e-7
+                if gm_try.is_finite() && (improved_mb || improved_gm) {
+                    y = y_proj
+                    break true
+                }
+                alpha *= 0.5
+            } else {
+                false
+            }
+            if !accepted {
+                break
+            }
+        }
+    }
+
+    let final_x: Vec<f64> = eval_phase_composition(sys, phase_idx, y)
+    let final_gm: f64 = ferrocal.model.eval_gm(sys, phase_idx, t, p, y)
+    let final_err: f64 = vec_dist2(final_x, target_x)
+    if !final_gm.is_finite() || final_err > 1.0e-3 {
+        return SinglePhaseSolution {
+            gm: final_gm,
+            mu: Vec.filled(n_comp, 0.0),
+            y: y,
+            x: final_x,
+            converged: false
+        }
+    }
+
+    let mu: Vec<f64> = infer_single_phase_mu(sys, phase_idx, t, p, y, target_x)
+    SinglePhaseSolution {
+        gm: final_gm,
+        mu: mu,
+        y: y,
+        x: final_x,
+        converged: true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Reference Chemical Potential Evaluator
+// ---------------------------------------------------------------------------
+
+/// Evaluates the reference chemical potential `mu_ref` for component `comp_idx` at `(t, p)`.
+/// Supports both pure-component references (`ref_comp == .None`) and solution/compound references
+/// (`ref_comp == .Some(x_ref)`).
+pub fn eval_reference_chemical_potential(
+    sys: ferrocal.model.CompiledSystem,
+    comp_idx: u64,
+    ref_phase_name: str,
+    t: f64,
+    p: f64,
+    ref_comp: Option<Vec<f64>>,
+    opts: SolverOptions
+) -> f64 fails { ferrocal.FerrocalError } {
+    validate_tp(t, p)?
+    let n_comp: u64 = sys.elements.len()
+    if comp_idx >= n_comp {
+        fail .InvalidInput { message: "comp_idx out of range" }
+    }
+
+    let is_pure_ref: bool = match ref_comp {
+        .None => true
+        .Some(_) => false
+    }
+    let x_ref: Vec<f64> = match ref_comp {
+        .None => {
+            let pure: Vec<f64> = Vec.filled(n_comp, 0.0)
+            pure[comp_idx] = 1.0
+            pure
+        }
+        .Some(xc) => normalize_comp(xc, n_comp)?
+    }
+
+    let ref_up: str = trim_ascii_upper(ref_phase_name)
+    if ref_up == "" || ref_up == "EQUILIBRIUM" || ref_up == "SER" {
+        let eq: EquilibriumResult = solve_equilibrium(sys, t, p, x_ref, opts)?
+        if !eq.converged {
+            fail .NotConverged { message: "reference equilibrium did not converge" }
+        }
+        if is_pure_ref || x_ref[comp_idx] > 1.0 - 1.0e-9 {
+            if eq.gm.is_finite() {
+                return eq.gm
+            }
+        }
+        if eq.mu[comp_idx].is_finite() {
+            return eq.mu[comp_idx]
+        }
+        fail .Numerical { message: "non-finite reference chemical potential" }
+    }
+
+    let .Some(phase_idx) = sys.find_phase_idx(ref_up) else {
+        fail .InvalidInput { message: "unknown reference phase '$ref_phase_name'" }
+    }
+
+    let sp: SinglePhaseSolution = solve_single_phase_at_x(sys, phase_idx, t, p, x_ref, opts)?
+    if !sp.converged || !sp.gm.is_finite() {
+        fail .Numerical { message: "reference phase '$ref_phase_name' cannot represent reference composition" }
+    }
+    if is_pure_ref || x_ref[comp_idx] > 1.0 - 1.0e-9 {
+        return sp.gm
+    }
+    if sp.mu[comp_idx].is_finite() {
+        return sp.mu[comp_idx]
+    }
+    fail .Numerical { message: "non-finite solution reference chemical potential" }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Chemical Potential (`MU`) & Activity (`ACR`) Condition Solvers
+// ---------------------------------------------------------------------------
+
+priv fn build_scaled_x(base_x: Vec<f64>, comp_idx: u64, x_k: f64) -> Vec<f64> {
+    let n_comp: u64 = base_x.len()
+    let out: Vec<f64> = Vec.filled(n_comp, 0.0)
+    let clamped_k: f64 = clamp_f64(x_k, 1.0e-12, 1.0 - 1.0e-12)
+    let rem: f64 = 1.0 - clamped_k
+    let other_sum: f64 = 0.0
+    for j in 0..n_comp {
+        if j != comp_idx && base_x[j] > 0.0 {
+            other_sum += base_x[j]
+        }
+    }
+    out[comp_idx] = clamped_k
+    if other_sum > 1.0e-15 {
+        for j in 0..n_comp {
+            if j != comp_idx {
+                let bj: f64 = if base_x[j] > 0.0 { base_x[j] } else { 0.0 }
+                out[j] = rem * (bj / other_sum)
+            }
+        }
+    } else {
+        let share: f64 = rem / (n_comp - 1).to_f64()
+        for j in 0..n_comp {
+            if j != comp_idx {
+                out[j] = share
+            }
+        }
+    }
+    out
+}
+
+/// Solves equilibrium at fixed `(t, p)` adjusting `x[comp_idx]` (scaling remaining components
+/// proportionally to `base_x`) so that `eq.mu[comp_idx] == target_mu`.
+pub fn solve_mu_condition(
+    sys: ferrocal.model.CompiledSystem,
+    t: f64,
+    p: f64,
+    base_x: Vec<f64>,
+    comp_idx: u64,
+    target_mu: f64,
+    opts: SolverOptions
+) -> MuConditionResult fails { ferrocal.FerrocalError } {
+    validate_tp(t, p)?
+    let n_comp: u64 = sys.elements.len()
+    if n_comp < 2 {
+        fail .InvalidInput { message: "solve_mu_condition requires at least 2 components" }
+    }
+    if comp_idx >= n_comp {
+        fail .InvalidInput { message: "comp_idx out of range" }
+    }
+    if !target_mu.is_finite() {
+        fail .InvalidInput { message: "target_mu must be finite" }
+    }
+    let norm_base: Vec<f64> = normalize_comp(base_x, n_comp)?
+
+    let rt: f64 = max_f64(ferrocal.R_GAS * t, 1.0)
+    let mu_tol: f64 = clamp_f64(opts.kkt_tol * rt * 1.0e2, 1.0e-5, 1.0e-3)
+    let x_tol: f64 = 1.0e-11
+
+    let a: f64 = 1.0e-8
+    let b: f64 = 1.0 - 1.0e-8
+    let xa: Vec<f64> = build_scaled_x(norm_base, comp_idx, a)
+    let eq_a: EquilibriumResult = solve_equilibrium(sys, t, p, xa, opts)?
+    let fa: f64 = eq_a.mu[comp_idx] - target_mu
+    let iters: u64 = 1
+
+    if fa > mu_tol {
+        let a_tiny: f64 = 1.0e-10
+        let x_tiny: Vec<f64> = build_scaled_x(norm_base, comp_idx, a_tiny)
+        let eq_tiny: EquilibriumResult = solve_equilibrium(sys, t, p, x_tiny, opts)?
+        let f_tiny: f64 = eq_tiny.mu[comp_idx] - target_mu
+        iters += 1
+        if f_tiny.is_finite() && f_tiny <= fa {
+            a = a_tiny
+            xa = x_tiny
+            eq_a = eq_tiny
+            fa = f_tiny
+        }
+    }
+
+    if fa.abs() <= mu_tol {
+        return MuConditionResult {
+            equilibrium: eq_a,
+            solved_x: xa,
+            comp_idx: comp_idx,
+            target_mu: target_mu,
+            achieved_mu: fa + target_mu,
+            residual: fa.abs(),
+            iterations: iters
+        }
+    }
+
+    let xb: Vec<f64> = build_scaled_x(norm_base, comp_idx, b)
+    let eq_b: EquilibriumResult = solve_equilibrium(sys, t, p, xb, opts)?
+    let fb: f64 = eq_b.mu[comp_idx] - target_mu
+    iters += 1
+
+    if fb < -mu_tol {
+        let b_edge: f64 = 1.0 - 1.0e-10
+        let x_edge: Vec<f64> = build_scaled_x(norm_base, comp_idx, b_edge)
+        let eq_edge: EquilibriumResult = solve_equilibrium(sys, t, p, x_edge, opts)?
+        let f_edge: f64 = eq_edge.mu[comp_idx] - target_mu
+        iters += 1
+        if f_edge.is_finite() && f_edge >= fb {
+            b = b_edge
+            xb = x_edge
+            eq_b = eq_edge
+            fb = f_edge
+        }
+    }
+
+    if fb.abs() <= mu_tol {
+        return MuConditionResult {
+            equilibrium: eq_b,
+            solved_x: xb,
+            comp_idx: comp_idx,
+            target_mu: target_mu,
+            achieved_mu: fb + target_mu,
+            residual: fb.abs(),
+            iterations: iters
+        }
+    }
+
+    if !fa.is_finite() || !fb.is_finite() || fa * fb > 0.0 {
+        fail .NotConverged { message: "target chemical potential is not bracketed in (0, 1)" }
+    }
+
+    // Brent's method on [a, b] with fa * fb <= 0.
+    let c: f64 = a
+    let fc: f64 = fa
+    let d: f64 = b - a
+    let e: f64 = d
+    let best_eq: EquilibriumResult = if fb.abs() < fa.abs() { move eq_b } else { move eq_a }
+    let best_x: Vec<f64> = if fb.abs() < fa.abs() { xb } else { xa }
+    let best_f: f64 = if fb.abs() < fa.abs() { fb } else { fa }
+    let warm: Option<WarmStart> = .Some(WarmStart.from_result(best_eq))
+
+    for _step in 0..60 {
+        if (fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0) {
+            c = a
+            fc = fa
+            d = b - a
+            e = d
+        }
+        if fc.abs() < fb.abs() {
+            a = b
+            b = c
+            c = a
+            fa = fb
+            fb = fc
+            fc = fa
+        }
+
+        let tol1: f64 = 2.0 * EPS_F64 * b.abs() + 0.5 * x_tol
+        let xm: f64 = 0.5 * (c - b)
+        if xm.abs() <= tol1 || fb.abs() <= mu_tol {
+            return MuConditionResult {
+                equilibrium: best_eq,
+                solved_x: best_x,
+                comp_idx: comp_idx,
+                target_mu: target_mu,
+                achieved_mu: best_f + target_mu,
+                residual: best_f.abs(),
+                iterations: iters
+            }
+        }
+
+        if e.abs() >= tol1 && fa.abs() > fb.abs() {
+            let s: f64 = fb / fa
+            let p_num: f64 = 0.0
+            let q_den: f64 = 1.0
+            if (a - c).abs() <= 1.0e-15 {
+                p_num = 2.0 * xm * s
+                q_den = 1.0 - s
+            } else {
+                let q1: f64 = fa / fc
+                let r1: f64 = fb / fc
+                p_num = s * (2.0 * xm * q1 * (q1 - r1) - (b - a) * (r1 - 1.0))
+                q_den = (q1 - 1.0) * (r1 - 1.0) * (s - 1.0)
+            }
+            if p_num > 0.0 {
+                q_den = -q_den
+            }
+            p_num = p_num.abs()
+            let bound1: f64 = 3.0 * xm * q_den - (tol1 * q_den).abs()
+            let bound2: f64 = (e * q_den).abs()
+            if 2.0 * p_num < min_f64(bound1, bound2) && q_den.abs() > 1.0e-30 {
+                e = d
+                d = p_num / q_den
+            } else {
+                d = xm
+                e = d
+            }
+        } else {
+            d = xm
+            e = d
+        }
+
+        a = b
+        fa = fb
+        if d.abs() > tol1 {
+            b += d
+        } else if xm >= 0.0 {
+            b += tol1
+        } else {
+            b -= tol1
+        }
+        b = clamp_f64(b, 1.0e-10, 1.0 - 1.0e-10)
+
+        let x_new: Vec<f64> = build_scaled_x(norm_base, comp_idx, b)
+        let eq_new: EquilibriumResult = solve_equilibrium_warm(sys, t, p, x_new, opts, warm)?
+        iters += 1
+        let f_new: f64 = eq_new.mu[comp_idx] - target_mu
+        if eq_new.converged {
+            warm = .Some(WarmStart.from_result(eq_new))
+        }
+        fb = f_new
+        if f_new.is_finite() && f_new.abs() <= best_f.abs() {
+            best_f = f_new
+            best_eq = eq_new
+            best_x = x_new
+        }
+        if best_f.abs() <= mu_tol {
+            return MuConditionResult {
+                equilibrium: best_eq,
+                solved_x: best_x,
+                comp_idx: comp_idx,
+                target_mu: target_mu,
+                achieved_mu: best_f + target_mu,
+                residual: best_f.abs(),
+                iterations: iters
+            }
+        }
+    }
+
+    MuConditionResult {
+        equilibrium: best_eq,
+        solved_x: best_x,
+        comp_idx: comp_idx,
+        target_mu: target_mu,
+        achieved_mu: best_f + target_mu,
+        residual: best_f.abs(),
+        iterations: iters
+    }
+}
+
+/// Solves equilibrium at fixed `(t, p)` matching component activity `spec.target_acr`
+/// relative to `spec.ref_phase_name` and optional `spec.ref_comp`.
+pub fn solve_activity_condition(
+    sys: ferrocal.model.CompiledSystem,
+    t: f64,
+    p: f64,
+    base_x: Vec<f64>,
+    spec: ActivitySpec,
+    opts: SolverOptions
+) -> MuConditionResult fails { ferrocal.FerrocalError } {
+    validate_tp(t, p)?
+    if !spec.target_acr.is_finite() || spec.target_acr <= 0.0 {
+        fail .InvalidInput { message: "target activity must be finite and > 0" }
+    }
+    let ref_t: f64 = match spec.ref_t {
+        .Some(v) => v
+        .None => t
+    }
+    let ref_p: f64 = match spec.ref_p {
+        .Some(v) => v
+        .None => p
+    }
+    let mu_ref: f64 = eval_reference_chemical_potential(
+        sys,
+        spec.comp_idx,
+        spec.ref_phase_name,
+        ref_t,
+        ref_p,
+        spec.ref_comp,
+        opts
+    )?
+    let target_mu: f64 = mu_ref + ferrocal.R_GAS * t * spec.target_acr.ln()
+    solve_mu_condition(sys, t, p, base_x, spec.comp_idx, target_mu, opts)?
+}
+
+// ---------------------------------------------------------------------------
+// 3. Single-Variable Property Condition Solver (`HM`, `SM`, `NP`)
+// ---------------------------------------------------------------------------
+
+priv fn eval_property_value(
+    eq: EquilibriumResult,
+    target: PropertyTarget,
+    np_phase_idx: u64
+) -> (f64, f64) {
+    match target {
+        .Hm(v) => (eq.hm, v)
+        .Sm(v) => (eq.sm, v)
+        .Np(_, v) => (phase_fraction_in_eq(eq, np_phase_idx), v)
+    }
+}
+
+/// Solves for temperature `T in [t_min, t_max]` matching `HM(T)`, `SM(T)`, or `NP(phase, T)`.
+pub fn solve_property_condition(
+    sys: ferrocal.model.CompiledSystem,
+    t_min: f64,
+    t_max: f64,
+    p: f64,
+    target_x: Vec<f64>,
+    target: PropertyTarget,
+    opts: SolverOptions
+) -> PropertyConditionResult fails { ferrocal.FerrocalError } {
+    validate_tp(t_min, p)?
+    if !t_max.is_finite() || t_max <= t_min {
+        fail .InvalidInput { message: "requires finite 0 < t_min < t_max" }
+    }
+    let x_norm: Vec<f64> = normalize_comp(target_x, sys.elements.len())?
+
+    let np_phase_idx: u64 = 0
+    let target_val: f64 = 0.0
+    let prop_tol: f64 = 1.0e-6
+    match target {
+        .Hm(v) => {
+            if !v.is_finite() {
+                fail .InvalidInput { message: "target HM must be finite" }
+            }
+            target_val = v
+            prop_tol = 1.0e-3
+        }
+        .Sm(v) => {
+            if !v.is_finite() {
+                fail .InvalidInput { message: "target SM must be finite" }
+            }
+            target_val = v
+            prop_tol = 1.0e-5
+        }
+        .Np(phase_name, v) => {
+            if !v.is_finite() || v < 0.0 || v > 1.0 {
+                fail .InvalidInput { message: "target NP must be in [0, 1]" }
+            }
+            let .Some(idx) = sys.find_phase_idx(phase_name) else {
+                fail .InvalidInput { message: "unknown phase '$phase_name'" }
+            }
+            np_phase_idx = idx
+            target_val = v
+            prop_tol = 1.0e-7
+        }
+    }
+
+    let eval_opts: SolverOptions = SolverOptions {
+        pdens: opts.pdens,
+        max_newton_iters: opts.max_newton_iters,
+        max_active_set_iters: opts.max_active_set_iters,
+        kkt_tol: opts.kkt_tol,
+        driving_force_tol: opts.driving_force_tol,
+        min_site_fraction: opts.min_site_fraction,
+        merge_tol: opts.merge_tol,
+        compute_thermal: true
+    }
+
+    // Coarse scan across [t_min, t_max] to bracket sign change.
+    let n_scan: u64 = 25
+    let prev_t: f64 = t_min
+    let prev_eq: EquilibriumResult = solve_equilibrium(sys, t_min, p, x_norm, eval_opts)?
+    let (prev_val, _) = eval_property_value(prev_eq, target, np_phase_idx)
+    let prev_f: f64 = prev_val - target_val
+    let iters: u64 = 1
+
+    if prev_f.abs() <= prop_tol {
+        return PropertyConditionResult {
+            equilibrium: prev_eq,
+            solved_t: t_min,
+            target_val: target_val,
+            achieved_val: prev_val,
+            residual: prev_f.abs(),
+            iterations: iters
+        }
+    }
+
+    let warm: Option<WarmStart> = if prev_eq.converged {
+        .Some(WarmStart.from_result(prev_eq))
+    } else {
+        .None
+    }
+
+    let a: f64 = t_min
+    let b: f64 = t_max
+    let fa: f64 = prev_f
+    let fb: f64 = prev_f
+    let best_t: f64 = t_min
+    let best_f: f64 = prev_f
+    let best_eq: EquilibriumResult = move prev_eq
+
+    let bracket_found: bool = for k in 1..n_scan {
+        let tk: f64 = t_min + (t_max - t_min) * k.to_f64() / (n_scan - 1).to_f64()
+        let eq_k: EquilibriumResult = solve_equilibrium_warm(sys, tk, p, x_norm, eval_opts, warm)?
+        iters += 1
+        if eq_k.converged {
+            warm = .Some(WarmStart.from_result(eq_k))
+        }
+        let (val_k, _) = eval_property_value(eq_k, target, np_phase_idx)
+        let fk: f64 = val_k - target_val
+
+        if fk.abs() <= prop_tol {
+            return PropertyConditionResult {
+                equilibrium: eq_k,
+                solved_t: tk,
+                target_val: target_val,
+                achieved_val: val_k,
+                residual: fk.abs(),
+                iterations: iters
+            }
+        }
+        if prev_f.is_finite() && fk.is_finite() && prev_f * fk <= 0.0 {
+            a = prev_t
+            b = tk
+            fa = prev_f
+            fb = fk
+            if fk.abs() < prev_f.abs() {
+                best_t = tk
+                best_f = fk
+                best_eq = move eq_k
+            } else {
+                best_t = prev_t
+                best_f = prev_f
+            }
+            break true
+        }
+        prev_t = tk
+        prev_f = fk
+        best_t = tk
+        best_f = fk
+        best_eq = move eq_k
+    } else {
+        false
+    }
+
+    if !bracket_found {
+        fail .NotConverged { message: "property target not bracketed in [t_min, t_max]" }
+    }
+
+    // Brent's method on [a, b] to < 1e-6 K.
+    let c: f64 = a
+    let fc: f64 = fa
+    let d: f64 = b - a
+    let e: f64 = d
+    let t_tol: f64 = 1.0e-6
+
+    for _step in 0..55 {
+        if (fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0) {
+            c = a
+            fc = fa
+            d = b - a
+            e = d
+        }
+        if fc.abs() < fb.abs() {
+            a = b
+            b = c
+            c = a
+            fa = fb
+            fb = fc
+            fc = fa
+        }
+
+        let tol1: f64 = 2.0 * EPS_F64 * b.abs() + 0.5 * t_tol
+        let xm: f64 = 0.5 * (c - b)
+        if xm.abs() <= tol1 || fb.abs() <= prop_tol {
+            return PropertyConditionResult {
+                equilibrium: best_eq,
+                solved_t: best_t,
+                target_val: target_val,
+                achieved_val: best_f + target_val,
+                residual: best_f.abs(),
+                iterations: iters
+            }
+        }
+
+        if e.abs() >= tol1 && fa.abs() > fb.abs() {
+            let s: f64 = fb / fa
+            let p_num: f64 = 0.0
+            let q_den: f64 = 1.0
+            if (a - c).abs() <= 1.0e-15 {
+                p_num = 2.0 * xm * s
+                q_den = 1.0 - s
+            } else {
+                let q1: f64 = fa / fc
+                let r1: f64 = fb / fc
+                p_num = s * (2.0 * xm * q1 * (q1 - r1) - (b - a) * (r1 - 1.0))
+                q_den = (q1 - 1.0) * (r1 - 1.0) * (s - 1.0)
+            }
+            if p_num > 0.0 {
+                q_den = -q_den
+            }
+            p_num = p_num.abs()
+            let bound1: f64 = 3.0 * xm * q_den - (tol1 * q_den).abs()
+            let bound2: f64 = (e * q_den).abs()
+            if 2.0 * p_num < min_f64(bound1, bound2) && q_den.abs() > 1.0e-30 {
+                e = d
+                d = p_num / q_den
+            } else {
+                d = xm
+                e = d
+            }
+        } else {
+            d = xm
+            e = d
+        }
+
+        a = b
+        fa = fb
+        if d.abs() > tol1 {
+            b += d
+        } else if xm >= 0.0 {
+            b += tol1
+        } else {
+            b -= tol1
+        }
+        b = clamp_f64(b, t_min, t_max)
+
+        let eq_new: EquilibriumResult = solve_equilibrium_warm(sys, b, p, x_norm, eval_opts, warm)?
+        iters += 1
+        if eq_new.converged {
+            warm = .Some(WarmStart.from_result(eq_new))
+        }
+        let (val_new, _) = eval_property_value(eq_new, target, np_phase_idx)
+        let f_new: f64 = val_new - target_val
+        fb = f_new
+        if f_new.is_finite() && f_new.abs() <= best_f.abs() {
+            best_f = f_new
+            best_t = b
+            best_eq = eq_new
+        }
+    }
+
+    PropertyConditionResult {
+        equilibrium: best_eq,
+        solved_t: best_t,
+        target_val: target_val,
+        achieved_val: best_f + target_val,
+        residual: best_f.abs(),
+        iterations: iters
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Simultaneous General Multi-Condition Newton Solver
+// ---------------------------------------------------------------------------
+
+priv enum ParsedResCond {
+    Mu(u64, f64)
+    Acr(u64, f64, str)
+    CompoundAcr(u64, f64, str, Vec<f64>)
+    Hm(f64)
+    Sm(f64)
+    Np(u64, f64)
+}
+
+priv fn project_free_x_simplex(xf_in: Vec<f64>, budget: f64, eps: f64) -> Vec<f64> {
+    let xf: Vec<f64> = xf_in.clone()
+    let k: u64 = xf.len()
+    if k == 0 {
+        return xf
+    }
+    let min_v: f64 = min_f64(eps, budget / (k + 2).to_f64())
+    let sum: f64 = 0.0
+    for i in 0..k {
+        if !xf[i].is_finite() || xf[i] < min_v {
+            xf[i] = min_v
+        }
+        sum += xf[i]
+    }
+    let max_sum: f64 = max_f64(budget - min_v, min_v * k.to_f64())
+    if sum > max_sum && sum > 0.0 {
+        let scale: f64 = max_sum / sum
+        for i in 0..k {
+            xf[i] *= scale
+        }
+    }
+    xf
+}
+
+priv fn assemble_general_comp(
+    n_comp: u64,
+    fixed_x_idx: Vec<u64>,
+    fixed_x_val: Vec<f64>,
+    free_x_idx: Vec<u64>,
+    free_x_val: Vec<f64>,
+    dep_idx_opt: Option<u64>,
+    x_budget: f64
+) -> Vec<f64> {
+    let comp: Vec<f64> = Vec.filled(n_comp, 0.0)
+    for i in 0..fixed_x_idx.len() {
+        comp[fixed_x_idx[i]] = fixed_x_val[i]
+    }
+    let used: f64 = 0.0
+    for i in 0..free_x_idx.len() {
+        comp[free_x_idx[i]] = free_x_val[i]
+        used += free_x_val[i]
+    }
+    if dep_idx_opt is .Some(dep) {
+        let rem: f64 = x_budget - used
+        comp[dep] = if rem > 1.0e-12 { rem } else { 1.0e-12 }
+    }
+    // Renormalize to exact sum = 1.0.
+    let total: f64 = 0.0
+    for i in 0..n_comp {
+        total += comp[i]
+    }
+    if total > 0.0 {
+        for i in 0..n_comp {
+            comp[i] /= total
+        }
+    }
+    comp
+}
+
+priv fn eval_general_residuals(
+    sys: ferrocal.model.CompiledSystem,
+    t: f64,
+    p: f64,
+    comp: Vec<f64>,
+    conds: Vec<ParsedResCond>,
+    opts: SolverOptions,
+    warm: Option<WarmStart>
+) -> (Vec<f64>, EquilibriumResult) fails { ferrocal.FerrocalError } {
+    let eq: EquilibriumResult = solve_equilibrium_warm(sys, t, p, comp, opts, warm)?
+    let rt: f64 = max_f64(ferrocal.R_GAS * t, 1.0)
+    let r: Vec<f64> = Vec.filled(conds.len(), 0.0)
+
+    for i in 0..conds.len() {
+        let val: f64 = match conds[i] {
+            .Mu(k, target) => (eq.mu[k] - target) / rt
+            .Acr(k, ln_target, ref_phase) => {
+                let mu_ref: f64 = eval_reference_chemical_potential(sys, k, ref_phase, t, p, .None, opts)?
+                (eq.mu[k] - mu_ref) / rt - ln_target
+            }
+            .CompoundAcr(k, ln_target, ref_phase, ref_comp) => {
+                let rc_owned: Vec<f64> = ref_comp.clone()
+                let mu_ref: f64 = eval_reference_chemical_potential(sys, k, ref_phase, t, p, .Some(rc_owned), opts)?
+                (eq.mu[k] - mu_ref) / rt - ln_target
+            }
+            .Hm(target) => (eq.hm - target) / rt
+            .Sm(target) => (eq.sm - target) / ferrocal.R_GAS
+            .Np(phase_idx, target) => phase_fraction_in_eq(eq, phase_idx) - target
+        }
+        r[i] = val
+    }
+    (r, eq)
+}
+
+/// Simultaneous multi-condition damped Newton solver supporting arbitrary combinations of
+/// free `(T, P, X)` degrees of freedom and `MU`, `ACR`, `CompoundActivity`, `HM`, `SM`, `NP`.
+pub fn solve_general_conditions(
+    sys: ferrocal.model.CompiledSystem,
+    spec: GeneralConditionSpec,
+    opts: SolverOptions
+) -> GeneralConditionResult fails { ferrocal.FerrocalError } {
+    let n_comp: u64 = sys.elements.len()
+    if n_comp == 0 {
+        fail .InvalidInput { message: "system has no components" }
+    }
+    validate_tp(spec.initial_t, spec.initial_p)?
+
+    let free_t: bool = match spec.fixed_t {
+        .Some(_) => false
+        .None => true
+    }
+    let free_p: bool = match spec.fixed_p {
+        .Some(_) => false
+        .None => true
+    }
+    if free_t && (!spec.t_min.is_finite() || !spec.t_max.is_finite() || spec.t_min <= 0.0 || spec.t_max <= spec.t_min) {
+        fail .InvalidInput { message: "invalid t_min/t_max bounds for free T" }
+    }
+    if free_p && (!spec.p_min.is_finite() || !spec.p_max.is_finite() || spec.p_min <= 0.0 || spec.p_max <= spec.p_min) {
+        fail .InvalidInput { message: "invalid p_min/p_max bounds for free P" }
+    }
+
+    // Separate MoleFraction conditions from residual conditions.
+    let is_fixed_x: Vec<bool> = Vec.filled(n_comp, false)
+    let fixed_x_idx: Vec<u64> = []
+    let fixed_x_val: Vec<f64> = []
+    let sum_fixed_x: f64 = 0.0
+    let res_conds: Vec<ParsedResCond> = []
+    let needs_thermal: bool = false
+
+    for i in 0..spec.conditions.len() {
+        match spec.conditions[i] {
+            .MoleFraction(k, val) => {
+                if k >= n_comp {
+                    fail .InvalidInput { message: "MoleFraction component index out of range" }
+                }
+                if is_fixed_x[k] {
+                    fail .InvalidInput { message: "duplicate MoleFraction condition" }
+                }
+                if !val.is_finite() || val < -1.0e-12 || val > 1.0 + 1.0e-12 {
+                    fail .InvalidInput { message: "invalid MoleFraction value" }
+                }
+                is_fixed_x[k] = true
+                let vc: f64 = clamp_f64(val, 0.0, 1.0)
+                fixed_x_idx.push(k)
+                fixed_x_val.push(vc)
+                sum_fixed_x += vc
+            }
+            .ChemicalPotential(k, val) => {
+                if k >= n_comp || !val.is_finite() {
+                    fail .InvalidInput { message: "invalid ChemicalPotential condition" }
+                }
+                res_conds.push(.Mu(k, val))
+            }
+            .Activity(k, val, ref_phase) => {
+                if k >= n_comp || !val.is_finite() || val <= 0.0 {
+                    fail .InvalidInput { message: "invalid Activity condition" }
+                }
+                res_conds.push(.Acr(k, val.ln(), ref_phase.clone()))
+            }
+            .CompoundActivity(k, val, ref_phase, ref_comp) => {
+                if k >= n_comp || !val.is_finite() || val <= 0.0 {
+                    fail .InvalidInput { message: "invalid CompoundActivity condition" }
+                }
+                let norm_rc: Vec<f64> = normalize_comp(ref_comp, n_comp)?
+                res_conds.push(.CompoundAcr(k, val.ln(), ref_phase.clone(), norm_rc))
+            }
+            .Enthalpy(val) => {
+                if !val.is_finite() {
+                    fail .InvalidInput { message: "invalid Enthalpy condition" }
+                }
+                needs_thermal = true
+                res_conds.push(.Hm(val))
+            }
+            .Entropy(val) => {
+                if !val.is_finite() {
+                    fail .InvalidInput { message: "invalid Entropy condition" }
+                }
+                needs_thermal = true
+                res_conds.push(.Sm(val))
+            }
+            .PhaseFraction(phase_name, val) => {
+                if !val.is_finite() || val < 0.0 || val > 1.0 {
+                    fail .InvalidInput { message: "invalid PhaseFraction condition" }
+                }
+                let .Some(p_idx) = sys.find_phase_idx(phase_name) else {
+                    fail .InvalidInput { message: "unknown phase '$phase_name' in PhaseFraction" }
+                }
+                res_conds.push(.Np(p_idx, val))
+            }
+        }
+    }
+
+    // Determine dependent component and free composition indices.
+    let unfixed: Vec<u64> = []
+    for k in 0..n_comp {
+        if !is_fixed_x[k] {
+            unfixed.push(k)
+        }
+    }
+
+    let dep_idx_opt: Option<u64> = .None
+    let free_x_idx: Vec<u64> = []
+    let x_budget: f64 = 0.0
+
+    if unfixed.len() == 0 {
+        if (sum_fixed_x - 1.0).abs() > 1.0e-5 {
+            fail .InvalidInput { message: "all mole fractions fixed but do not sum to 1.0" }
+        }
+    } else {
+        x_budget = max_f64(1.0 - sum_fixed_x, 0.0)
+        if unfixed.len() > 1 && x_budget <= 1.0e-9 {
+            fail .InvalidInput { message: "fixed mole fractions leave no budget for free components" }
+        }
+        // Use component n_comp - 1 as dependent if unfixed; otherwise pick first unfixed component.
+        let dep: u64 = if !is_fixed_x[n_comp - 1] {
+            n_comp - 1
+        } else {
+            unfixed[0]
+        }
+        dep_idx_opt = .Some(dep)
+        for i in 0..unfixed.len() {
+            if unfixed[i] != dep {
+                free_x_idx.push(unfixed[i])
+            }
+        }
+    }
+
+    let k_free_x: u64 = free_x_idx.len()
+    let n_free: u64 = (if free_t { 1 } else { 0 }) + (if free_p { 1 } else { 0 }) + k_free_x
+    let m: u64 = res_conds.len()
+    if n_free == 0 || n_free != m {
+        fail .InvalidInput { message: "degree-of-freedom mismatch between free variables and conditions" }
+    }
+
+    // Column indices in unknown vector theta.
+    let col_cursor: u64 = 0
+    let t_col: Option<u64> = if free_t {
+        let c: u64 = col_cursor
+        col_cursor += 1
+        .Some(c)
+    } else {
+        .None
+    }
+    let p_col: Option<u64> = if free_p {
+        let c: u64 = col_cursor
+        col_cursor += 1
+        .Some(c)
+    } else {
+        .None
+    }
+    let x_col_start: u64 = col_cursor
+
+    // Initialize state (t, p, free_x_val).
+    let t: f64 = match spec.fixed_t {
+        .Some(v) => v
+        .None => clamp_f64(spec.initial_t, spec.t_min, spec.t_max)
+    }
+    let p: f64 = match spec.fixed_p {
+        .Some(v) => v
+        .None => clamp_f64(spec.initial_p, spec.p_min, spec.p_max)
+    }
+    let free_x_val: Vec<f64> = Vec.filled(k_free_x, 0.0)
+    if k_free_x > 0 {
+        let default_share: f64 = x_budget / (k_free_x + 1).to_f64()
+        for s in 0..k_free_x {
+            let k: u64 = free_x_idx[s]
+            if k < spec.initial_x.len() && spec.initial_x[k].is_finite() && spec.initial_x[k] > 0.0 {
+                free_x_val[s] = spec.initial_x[k]
+            } else {
+                free_x_val[s] = default_share
+            }
+        }
+        free_x_val = project_free_x_simplex(free_x_val, x_budget, 1.0e-8)
+    }
+
+    let eval_opts: SolverOptions = SolverOptions {
+        pdens: opts.pdens,
+        max_newton_iters: opts.max_newton_iters,
+        max_active_set_iters: opts.max_active_set_iters,
+        kkt_tol: opts.kkt_tol,
+        driving_force_tol: opts.driving_force_tol,
+        min_site_fraction: opts.min_site_fraction,
+        merge_tol: opts.merge_tol,
+        compute_thermal: needs_thermal || opts.compute_thermal
+    }
+
+    let comp: Vec<f64> = assemble_general_comp(
+        n_comp, fixed_x_idx, fixed_x_val, free_x_idx, free_x_val, dep_idx_opt, x_budget
+    )
+    let (r, eq) = eval_general_residuals(sys, t, p, comp, res_conds, eval_opts, .None)?
+    let warm: Option<WarmStart> = if eq.converged {
+        .Some(WarmStart.from_result(eq))
+    } else {
+        .None
+    }
+
+    let max_iters: u64 = if spec.max_iters > 0 { spec.max_iters } else { 40 }
+    let tol: f64 = if spec.tol > 0.0 { spec.tol } else { 1.0e-6 }
+    let iters: u64 = 0
+    let converged: bool = false
+
+    for iter in 0..max_iters {
+        let r_inf: f64 = ferrocal.math.norm_inf(r)
+        if r_inf <= tol {
+            converged = true
+            iters = iter
+            break
+        }
+        iters = iter + 1
+
+        // Build central finite-difference Jacobian J (m x m).
+        let jac: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(m, m)
+
+        if t_col is .Some(ct) {
+            let h_t: f64 = max_f64(t.abs() * 1.0e-4, 1.0e-2)
+            let tp: f64 = min_f64(t + h_t, spec.t_max)
+            let tm: f64 = max_f64(t - h_t, spec.t_min)
+            if tp - t > 1.0e-9 && t - tm > 1.0e-9 {
+                let (rp, _) = eval_general_residuals(sys, tp, p, comp, res_conds, eval_opts, warm)?
+                let (rm, _) = eval_general_residuals(sys, tm, p, comp, res_conds, eval_opts, warm)?
+                let inv_dt: f64 = 1.0 / (tp - tm)
+                for row in 0..m {
+                    jac.set(row, ct, (rp[row] - rm[row]) * inv_dt)
+                }
+            } else if tp - t > 1.0e-9 {
+                let (rp, _) = eval_general_residuals(sys, tp, p, comp, res_conds, eval_opts, warm)?
+                let inv_dt: f64 = 1.0 / (tp - t)
+                for row in 0..m {
+                    jac.set(row, ct, (rp[row] - r[row]) * inv_dt)
+                }
+            } else if t - tm > 1.0e-9 {
+                let (rm, _) = eval_general_residuals(sys, tm, p, comp, res_conds, eval_opts, warm)?
+                let inv_dt: f64 = 1.0 / (t - tm)
+                for row in 0..m {
+                    jac.set(row, ct, (r[row] - rm[row]) * inv_dt)
+                }
+            }
+        }
+
+        if p_col is .Some(cp) {
+            let h_p: f64 = max_f64(p.abs() * 1.0e-4, 1.0)
+            let pp: f64 = min_f64(p + h_p, spec.p_max)
+            let pm: f64 = max_f64(p - h_p, spec.p_min)
+            if pp - p > 1.0e-9 && p - pm > 1.0e-9 {
+                let (rp, _) = eval_general_residuals(sys, t, pp, comp, res_conds, eval_opts, warm)?
+                let (rm, _) = eval_general_residuals(sys, t, pm, comp, res_conds, eval_opts, warm)?
+                let inv_dp: f64 = 1.0 / (pp - pm)
+                for row in 0..m {
+                    jac.set(row, cp, (rp[row] - rm[row]) * inv_dp)
+                }
+            } else if pp - p > 1.0e-9 {
+                let (rp, _) = eval_general_residuals(sys, t, pp, comp, res_conds, eval_opts, warm)?
+                let inv_dp: f64 = 1.0 / (pp - p)
+                for row in 0..m {
+                    jac.set(row, cp, (rp[row] - r[row]) * inv_dp)
+                }
+            } else if p - pm > 1.0e-9 {
+                let (rm, _) = eval_general_residuals(sys, t, pm, comp, res_conds, eval_opts, warm)?
+                let inv_dp: f64 = 1.0 / (p - pm)
+                for row in 0..m {
+                    jac.set(row, cp, (r[row] - rm[row]) * inv_dp)
+                }
+            }
+        }
+
+        for slot in 0..k_free_x {
+            let cx: u64 = x_col_start + slot
+            let x_dep: f64 = match dep_idx_opt {
+                .Some(dep) => comp[dep]
+                .None => x_budget
+            }
+            let h_x: f64 = max_f64(min_f64(1.0e-4 * max_f64(x_budget, 1.0), min_f64(0.25 * free_x_val[slot], 0.25 * x_dep)), 1.0e-7)
+
+            let xp_free: Vec<f64> = free_x_val.clone()
+            xp_free[slot] += h_x
+            xp_free = project_free_x_simplex(xp_free, x_budget, 1.0e-9)
+
+            let xm_free: Vec<f64> = free_x_val.clone()
+            xm_free[slot] -= h_x
+            xm_free = project_free_x_simplex(xm_free, x_budget, 1.0e-9)
+
+            let dx_pos: f64 = xp_free[slot] - free_x_val[slot]
+            let dx_neg: f64 = free_x_val[slot] - xm_free[slot]
+            if dx_pos > 1.0e-12 && dx_neg > 1.0e-12 {
+                let cp_vec: Vec<f64> = assemble_general_comp(n_comp, fixed_x_idx, fixed_x_val, free_x_idx, xp_free, dep_idx_opt, x_budget)
+                let cm_vec: Vec<f64> = assemble_general_comp(n_comp, fixed_x_idx, fixed_x_val, free_x_idx, xm_free, dep_idx_opt, x_budget)
+                let (rp, _) = eval_general_residuals(sys, t, p, cp_vec, res_conds, eval_opts, warm)?
+                let (rm, _) = eval_general_residuals(sys, t, p, cm_vec, res_conds, eval_opts, warm)?
+                let inv_dx: f64 = 1.0 / (xp_free[slot] - xm_free[slot])
+                for row in 0..m {
+                    jac.set(row, cx, (rp[row] - rm[row]) * inv_dx)
+                }
+            } else if dx_pos > 1.0e-12 {
+                let cp_vec: Vec<f64> = assemble_general_comp(n_comp, fixed_x_idx, fixed_x_val, free_x_idx, xp_free, dep_idx_opt, x_budget)
+                let (rp, _) = eval_general_residuals(sys, t, p, cp_vec, res_conds, eval_opts, warm)?
+                let inv_dx: f64 = 1.0 / dx_pos
+                for row in 0..m {
+                    jac.set(row, cx, (rp[row] - r[row]) * inv_dx)
+                }
+            } else if dx_neg > 1.0e-12 {
+                let cm_vec: Vec<f64> = assemble_general_comp(n_comp, fixed_x_idx, fixed_x_val, free_x_idx, xm_free, dep_idx_opt, x_budget)
+                let (rm, _) = eval_general_residuals(sys, t, p, cm_vec, res_conds, eval_opts, warm)?
+                let inv_dx: f64 = 1.0 / dx_neg
+                for row in 0..m {
+                    jac.set(row, cx, (r[row] - rm[row]) * inv_dx)
+                }
+            }
+        }
+
+        // Solve J * dtheta = -r.
+        let neg_r: Vec<f64> = Vec.filled(m, 0.0)
+        for row in 0..m {
+            neg_r[row] = -r[row]
+        }
+        let dtheta: Vec<f64> = ferrocal.math.solve_linear_safe(jac, neg_r)?
+
+        // Global step cap preserving Newton direction.
+        let step_scale: f64 = 1.0
+        if t_col is .Some(ct) {
+            let max_dt: f64 = max_f64(min_f64(0.25 * (spec.t_max - spec.t_min), 0.35 * max_f64(t, 200.0)), 1.0)
+            let dt_abs: f64 = dtheta[ct].abs()
+            if dt_abs > max_dt {
+                step_scale = min_f64(step_scale, max_dt / dt_abs)
+            }
+        }
+        if p_col is .Some(cp) {
+            let max_dp: f64 = max_f64(min_f64(0.25 * (spec.p_max - spec.p_min), 0.5 * max_f64(p, 1.0e4)), 1.0)
+            let dp_abs: f64 = dtheta[cp].abs()
+            if dp_abs > max_dp {
+                step_scale = min_f64(step_scale, max_dp / dp_abs)
+            }
+        }
+        if k_free_x > 0 && x_budget > 0.0 {
+            let max_dx: f64 = 0.25 * x_budget
+            let dx_abs: f64 = 0.0
+            for slot in 0..k_free_x {
+                let v: f64 = dtheta[x_col_start + slot].abs()
+                if v > dx_abs {
+                    dx_abs = v
+                }
+            }
+            if dx_abs > max_dx {
+                step_scale = min_f64(step_scale, max_dx / dx_abs)
+            }
+        }
+
+        // Armijo / monotone backtracking line search.
+        let cur_norm: f64 = ferrocal.math.norm2(r)
+        let alpha: f64 = step_scale
+        let accepted: bool = for _ls in 0..10 {
+            let trial_t: f64 = match t_col {
+                .Some(ct) => clamp_f64(t + alpha * dtheta[ct], spec.t_min, spec.t_max)
+                .None => t
+            }
+            let trial_p: f64 = match p_col {
+                .Some(cp) => clamp_f64(p + alpha * dtheta[cp], spec.p_min, spec.p_max)
+                .None => p
+            }
+            let trial_xf: Vec<f64> = free_x_val.clone()
+            for slot in 0..k_free_x {
+                trial_xf[slot] += alpha * dtheta[x_col_start + slot]
+            }
+            trial_xf = project_free_x_simplex(trial_xf, x_budget, 1.0e-9)
+            let trial_comp: Vec<f64> = assemble_general_comp(
+                n_comp, fixed_x_idx, fixed_x_val, free_x_idx, trial_xf, dep_idx_opt, x_budget
+            )
+
+            let (trial_r, trial_eq) = eval_general_residuals(sys, trial_t, trial_p, trial_comp, res_conds, eval_opts, warm)?
+            let trial_norm: f64 = ferrocal.math.norm2(trial_r)
+            if trial_eq.converged && trial_norm.is_finite() && trial_norm < cur_norm {
+                t = trial_t
+                p = trial_p
+                free_x_val = trial_xf
+                comp = trial_comp
+                r = trial_r
+                eq = trial_eq
+                warm = .Some(WarmStart.from_result(eq))
+                break true
+            }
+            alpha *= 0.5
+        } else {
+            false
+        }
+        if !accepted {
+            break
+        }
+    }
+
+    let final_max_res: f64 = ferrocal.math.norm_inf(r)
+    if final_max_res <= tol {
+        converged = true
+    }
+
+    GeneralConditionResult {
+        equilibrium: eq,
+        solved_t: t,
+        solved_p: p,
+        solved_x: comp,
+        residuals: r,
+        max_residual: final_max_res,
+        converged: converged,
+        iterations: iters
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Liquidus, Phase-Boundary, and T0 Solvers
+// ---------------------------------------------------------------------------
+
+/// Finds the highest temperature in `[t_min, t_max]` where a solid phase appears
+/// (transition between `NP(liquid) >= 1 - 1e-6` and `NP(liquid) < 1 - 1e-6`).
+pub fn find_liquidus_t(
+    sys: ferrocal.model.CompiledSystem,
+    liquid_phase_name: str,
+    p: f64,
+    target_x: Vec<f64>,
+    t_min: f64,
+    t_max: f64,
+    opts: SolverOptions
+) -> LiquidusResult fails { ferrocal.FerrocalError } {
+    validate_tp(t_min, p)?
+    if !t_max.is_finite() || t_max <= t_min {
+        fail .InvalidInput { message: "requires finite 0 < t_min < t_max" }
+    }
+    let x_norm: Vec<f64> = normalize_comp(target_x, sys.elements.len())?
+    let .Some(liq_idx) = sys.find_phase_idx(liquid_phase_name) else {
+        fail .InvalidInput { message: "unknown liquid phase '$liquid_phase_name'" }
+    }
+    let canonical_name: str = sys.phases[liq_idx].name.clone()
+
+    // Scan downward from t_max to t_min to capture the highest-temperature liquidus crossing.
+    let n_scan: u64 = 31
+    let prev_t: f64 = t_max
+    let prev_eq: EquilibriumResult = solve_equilibrium(sys, t_max, p, x_norm, opts)?
+    let prev_all_liq: bool = phase_fraction_in_eq(prev_eq, liq_idx) >= 1.0 - PHASE_PRESENT_TOL
+    let warm: Option<WarmStart> = if prev_eq.converged {
+        .Some(WarmStart.from_result(prev_eq))
+    } else {
+        .None
+    }
+
+    let t_lo: f64 = t_min
+    let t_hi: f64 = t_max
+    let found: bool = for k in 1..n_scan {
+        let tk: f64 = t_max - (t_max - t_min) * k.to_f64() / (n_scan - 1).to_f64()
+        let eq_k: EquilibriumResult = solve_equilibrium_warm(sys, tk, p, x_norm, opts, warm)?
+        if eq_k.converged {
+            warm = .Some(WarmStart.from_result(eq_k))
+        }
+        let cur_all_liq: bool = phase_fraction_in_eq(eq_k, liq_idx) >= 1.0 - PHASE_PRESENT_TOL
+        if prev_all_liq && !cur_all_liq {
+            t_lo = tk
+            t_hi = prev_t
+            break true
+        }
+        prev_t = tk
+        prev_all_liq = cur_all_liq
+        prev_eq = eq_k
+    } else {
+        false
+    }
+
+    if !found {
+        return LiquidusResult {
+            temperature: 0.5 * (t_min + t_max),
+            phase_name: canonical_name,
+            converged: false,
+            equilibrium: prev_eq
+        }
+    }
+
+    // 35-iteration bisection on [t_lo, t_hi].
+    let last_eq: EquilibriumResult = prev_eq
+    for _iter in 0..35 {
+        if t_hi - t_lo <= 1.0e-5 {
+            break
+        }
+        let t_mid: f64 = 0.5 * (t_lo + t_hi)
+        let eq_mid: EquilibriumResult = solve_equilibrium_warm(sys, t_mid, p, x_norm, opts, warm)?
+        if eq_mid.converged {
+            warm = .Some(WarmStart.from_result(eq_mid))
+        }
+        let all_liq: bool = phase_fraction_in_eq(eq_mid, liq_idx) >= 1.0 - PHASE_PRESENT_TOL
+        if all_liq {
+            t_hi = t_mid
+        } else {
+            t_lo = t_mid
+        }
+        last_eq = eq_mid
+    }
+
+    let t_star: f64 = 0.5 * (t_lo + t_hi)
+    let eq_star: EquilibriumResult = solve_equilibrium_warm(sys, t_star, p, x_norm, opts, warm)?
+    LiquidusResult {
+        temperature: t_star,
+        phase_name: canonical_name,
+        converged: eq_star.converged,
+        equilibrium: if eq_star.converged { eq_star } else { last_eq }
+    }
+}
+
+/// Finds a temperature in `[t_min, t_max]` where `phase_name` transitions between
+/// present (`NP > 1e-6`) and absent (`NP <= 1e-6`).
+pub fn find_phase_boundary_t(
+    sys: ferrocal.model.CompiledSystem,
+    phase_name: str,
+    p: f64,
+    target_x: Vec<f64>,
+    t_min: f64,
+    t_max: f64,
+    opts: SolverOptions
+) -> LiquidusResult fails { ferrocal.FerrocalError } {
+    validate_tp(t_min, p)?
+    if !t_max.is_finite() || t_max <= t_min {
+        fail .InvalidInput { message: "requires finite 0 < t_min < t_max" }
+    }
+    let x_norm: Vec<f64> = normalize_comp(target_x, sys.elements.len())?
+    let .Some(p_idx) = sys.find_phase_idx(phase_name) else {
+        fail .InvalidInput { message: "unknown phase '$phase_name'" }
+    }
+    let canonical_name: str = sys.phases[p_idx].name.clone()
+
+    let n_scan: u64 = 31
+    let prev_t: f64 = t_min
+    let prev_eq: EquilibriumResult = solve_equilibrium(sys, t_min, p, x_norm, opts)?
+    let prev_present: bool = phase_fraction_in_eq(prev_eq, p_idx) > PHASE_PRESENT_TOL
+    let warm: Option<WarmStart> = if prev_eq.converged {
+        .Some(WarmStart.from_result(prev_eq))
+    } else {
+        .None
+    }
+
+    let t_lo: f64 = t_min
+    let t_hi: f64 = t_max
+    let lo_present: bool = prev_present
+    let found: bool = for k in 1..n_scan {
+        let tk: f64 = t_min + (t_max - t_min) * k.to_f64() / (n_scan - 1).to_f64()
+        let eq_k: EquilibriumResult = solve_equilibrium_warm(sys, tk, p, x_norm, opts, warm)?
+        if eq_k.converged {
+            warm = .Some(WarmStart.from_result(eq_k))
+        }
+        let cur_present: bool = phase_fraction_in_eq(eq_k, p_idx) > PHASE_PRESENT_TOL
+        if cur_present != prev_present {
+            t_lo = prev_t
+            t_hi = tk
+            lo_present = prev_present
+            break true
+        }
+        prev_t = tk
+        prev_present = cur_present
+        prev_eq = eq_k
+    } else {
+        false
+    }
+
+    if !found {
+        return LiquidusResult {
+            temperature: 0.5 * (t_min + t_max),
+            phase_name: canonical_name,
+            converged: false,
+            equilibrium: prev_eq
+        }
+    }
+
+    let last_eq: EquilibriumResult = prev_eq
+    for _iter in 0..35 {
+        if t_hi - t_lo <= 1.0e-5 {
+            break
+        }
+        let t_mid: f64 = 0.5 * (t_lo + t_hi)
+        let eq_mid: EquilibriumResult = solve_equilibrium_warm(sys, t_mid, p, x_norm, opts, warm)?
+        if eq_mid.converged {
+            warm = .Some(WarmStart.from_result(eq_mid))
+        }
+        let mid_present: bool = phase_fraction_in_eq(eq_mid, p_idx) > PHASE_PRESENT_TOL
+        if mid_present == lo_present {
+            t_lo = t_mid
+        } else {
+            t_hi = t_mid
+        }
+        last_eq = eq_mid
+    }
+
+    let t_star: f64 = 0.5 * (t_lo + t_hi)
+    let eq_star: EquilibriumResult = solve_equilibrium_warm(sys, t_star, p, x_norm, opts, warm)?
+    LiquidusResult {
+        temperature: t_star,
+        phase_name: canonical_name,
+        converged: eq_star.converged,
+        equilibrium: if eq_star.converged { eq_star } else { last_eq }
+    }
+}
+
+/// Computes T0 curve points where `GM(phase_a, T, P, x) == GM(phase_b, T, P, x)`
+/// for each composition in `compositions` over `[t_min, t_max]`.
+pub fn compute_t0(
+    sys: ferrocal.model.CompiledSystem,
+    phase_a: str,
+    phase_b: str,
+    p: f64,
+    compositions: Vec<Vec<f64>>,
+    t_min: f64,
+    t_max: f64
+) -> Vec<T0Point> fails { ferrocal.FerrocalError } {
+    validate_tp(t_min, p)?
+    if !t_max.is_finite() || t_max <= t_min {
+        fail .InvalidInput { message: "requires finite 0 < t_min < t_max" }
+    }
+    let .Some(idx_a) = sys.find_phase_idx(phase_a) else {
+        fail .InvalidInput { message: "unknown phase '$phase_a'" }
+    }
+    let .Some(idx_b) = sys.find_phase_idx(phase_b) else {
+        fail .InvalidInput { message: "unknown phase '$phase_b'" }
+    }
+
+    let opts: SolverOptions = SolverOptions {
+        pdens: 30,
+        max_newton_iters: 50,
+        max_active_set_iters: 12,
+        kkt_tol: 1.0e-9,
+        driving_force_tol: 1.0e-6,
+        min_site_fraction: 1.0e-12,
+        merge_tol: 1.0e-4,
+        compute_thermal: false
+    }
+
+    let n_comp: u64 = sys.elements.len()
+    let results: Vec<T0Point> = []
+
+    for ci in 0..compositions.len() {
+        let x_norm: Vec<f64> = normalize_comp(compositions[ci], n_comp)?
+
+        let n_scan: u64 = 21
+        let prev_t: f64 = t_min
+        let sp_a0: SinglePhaseSolution = solve_single_phase_at_x(sys, idx_a, t_min, p, x_norm, opts)?
+        let sp_b0: SinglePhaseSolution = solve_single_phase_at_x(sys, idx_b, t_min, p, x_norm, opts)?
+        let prev_valid: bool = sp_a0.converged && sp_b0.converged
+        let prev_f: f64 = if prev_valid { sp_a0.gm - sp_b0.gm } else { 0.0 }
+
+        let a: f64 = t_min
+        let b: f64 = t_max
+        let fa: f64 = prev_f
+        let bracketed: bool = false
+        let exact_hit: bool = false
+        let hit_t: f64 = t_min
+        let hit_gm: f64 = sp_a0.gm
+
+        if prev_valid && prev_f.abs() <= 1.0e-6 {
+            exact_hit = true
+            hit_t = t_min
+            hit_gm = 0.5 * (sp_a0.gm + sp_b0.gm)
+        } else {
+            bracketed = for k in 1..n_scan {
+                let tk: f64 = t_min + (t_max - t_min) * k.to_f64() / (n_scan - 1).to_f64()
+                let sa: SinglePhaseSolution = solve_single_phase_at_x(sys, idx_a, tk, p, x_norm, opts)?
+                let sb: SinglePhaseSolution = solve_single_phase_at_x(sys, idx_b, tk, p, x_norm, opts)?
+                let cur_valid: bool = sa.converged && sb.converged
+                if cur_valid {
+                    let fk: f64 = sa.gm - sb.gm
+                    if fk.abs() <= 1.0e-6 {
+                        exact_hit = true
+                        hit_t = tk
+                        hit_gm = 0.5 * (sa.gm + sb.gm)
+                        break false
+                    }
+                    if prev_valid && prev_f * fk <= 0.0 {
+                        a = prev_t
+                        b = tk
+                        fa = prev_f
+                        break true
+                    }
+                    prev_t = tk
+                    prev_f = fk
+                    prev_valid = true
+                }
+            } else {
+                false
+            }
+        }
+
+        if exact_hit {
+            results.push(T0Point {
+                composition: x_norm,
+                temperature: hit_t,
+                gm: hit_gm,
+                converged: true
+            })
+        } else if !bracketed {
+            results.push(T0Point {
+                composition: x_norm,
+                temperature: 0.5 * (t_min + t_max),
+                gm: 0.0,
+                converged: false
+            })
+        } else {
+            // Bisection refinement to < 1e-5 K.
+            let best_gm: f64 = 0.0
+            for _iter in 0..40 {
+                if b - a <= 1.0e-5 {
+                    break
+                }
+                let mid: f64 = 0.5 * (a + b)
+                let sa: SinglePhaseSolution = solve_single_phase_at_x(sys, idx_a, mid, p, x_norm, opts)?
+                let sb: SinglePhaseSolution = solve_single_phase_at_x(sys, idx_b, mid, p, x_norm, opts)?
+                let fm: f64 = sa.gm - sb.gm
+                best_gm = 0.5 * (sa.gm + sb.gm)
+                if fm.abs() <= 1.0e-7 {
+                    a = mid
+                    b = mid
+                    break
+                }
+                if fa * fm <= 0.0 {
+                    b = mid
+                } else {
+                    a = mid
+                    fa = fm
+                }
+            }
+            let t_star: f64 = 0.5 * (a + b)
+            let sa_f: SinglePhaseSolution = solve_single_phase_at_x(sys, idx_a, t_star, p, x_norm, opts)?
+            let sb_f: SinglePhaseSolution = solve_single_phase_at_x(sys, idx_b, t_star, p, x_norm, opts)?
+            let gm_star: f64 = if sa_f.converged && sb_f.converged {
+                0.5 * (sa_f.gm + sb_f.gm)
+            } else {
+                best_gm
+            }
+            results.push(T0Point {
+                composition: x_norm,
+                temperature: t_star,
+                gm: gm_star,
+                converged: sa_f.converged && sb_f.converged
+            })
+        }
+    }
+
+    results
+}

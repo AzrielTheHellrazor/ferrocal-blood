@@ -1,0 +1,440 @@
+namespace ferrocal.tdb
+
+/// Node in the arena-allocated expression DAG for TDB and ChemSage formulas.
+pub enum ExprNode {
+    Const { v: f64 }
+    VarT
+    VarP
+    FuncRef { name: str }
+    Symbol { name: str }
+    Neg { a: u64 }
+    Add { a: u64, b: u64 }
+    Sub { a: u64, b: u64 }
+    Mul { a: u64, b: u64 }
+    Div { a: u64, b: u64 }
+    PowInt { base: u64, exp: i64 }
+    Pow { base: u64, exp: u64 }
+    Ln { a: u64 }
+    Exp { a: u64 }
+    Abs { a: u64 }
+}
+
+/// Flat arena storing expression nodes referenced by `u64` node indices.
+pub struct ExprPool {
+    pub nodes: Vec<ExprNode>
+}
+
+pub fn ExprPool.new() -> ExprPool {
+    ExprPool { nodes: [] }
+}
+
+pub fn ExprPool.push(mut p: ExprPool, move node: ExprNode) -> u64 {
+    let id: u64 = p.nodes.len()
+    p.nodes.push(move node)
+    id
+}
+
+pub fn ExprPool.const_node(mut p: ExprPool, v: f64) -> u64 {
+    p.push(ExprNode.Const { v: v })
+}
+
+pub fn ExprPool.var_t(mut p: ExprPool) -> u64 {
+    p.push(ExprNode.VarT)
+}
+
+pub fn ExprPool.var_p(mut p: ExprPool) -> u64 {
+    p.push(ExprNode.VarP)
+}
+
+pub fn ExprPool.func_ref(mut p: ExprPool, move name: str) -> u64 {
+    p.push(ExprNode.FuncRef { name: move name })
+}
+
+pub fn ExprPool.symbol(mut p: ExprPool, move name: str) -> u64 {
+    p.push(ExprNode.Symbol { name: move name })
+}
+
+pub fn ExprPool.neg(mut p: ExprPool, a: u64) -> u64 {
+    p.push(ExprNode.Neg { a: a })
+}
+
+pub fn ExprPool.add(mut p: ExprPool, a: u64, b: u64) -> u64 {
+    if is_zero_node(p, a) { return b }
+    if is_zero_node(p, b) { return a }
+    p.push(ExprNode.Add { a: a, b: b })
+}
+
+pub fn ExprPool.sub(mut p: ExprPool, a: u64, b: u64) -> u64 {
+    if is_zero_node(p, b) { return a }
+    p.push(ExprNode.Sub { a: a, b: b })
+}
+
+pub fn ExprPool.mul(mut p: ExprPool, a: u64, b: u64) -> u64 {
+    if is_zero_node(p, a) || is_zero_node(p, b) {
+        return p.const_node(0.0)
+    }
+    if is_one_node(p, a) { return b }
+    if is_one_node(p, b) { return a }
+    p.push(ExprNode.Mul { a: a, b: b })
+}
+
+pub fn ExprPool.div(mut p: ExprPool, a: u64, b: u64) -> u64 {
+    if is_zero_node(p, a) { return p.const_node(0.0) }
+    if is_one_node(p, b) { return a }
+    p.push(ExprNode.Div { a: a, b: b })
+}
+
+pub fn ExprPool.pow_int(mut p: ExprPool, base: u64, exp: i64) -> u64 {
+    if exp == 0 { return p.const_node(1.0) }
+    if exp == 1 { return base }
+    p.push(ExprNode.PowInt { base: base, exp: exp })
+}
+
+pub fn ExprPool.pow(mut p: ExprPool, base: u64, exp: u64) -> u64 {
+    p.push(ExprNode.Pow { base: base, exp: exp })
+}
+
+pub fn ExprPool.ln(mut p: ExprPool, a: u64) -> u64 {
+    p.push(ExprNode.Ln { a: a })
+}
+
+pub fn ExprPool.exp(mut p: ExprPool, a: u64) -> u64 {
+    p.push(ExprNode.Exp { a: a })
+}
+
+pub fn ExprPool.abs(mut p: ExprPool, a: u64) -> u64 {
+    p.push(ExprNode.Abs { a: a })
+}
+
+priv fn is_zero_node(p: ExprPool, id: u64) -> bool {
+    if id >= p.nodes.len() { return false }
+    match p.nodes[id] {
+        .Const { v } => v == 0.0
+        _ => false
+    }
+}
+
+priv fn is_one_node(p: ExprPool, id: u64) -> bool {
+    if id >= p.nodes.len() { return false }
+    match p.nodes[id] {
+        .Const { v } => v == 1.0
+        _ => false
+    }
+}
+
+/// Evaluate an expression node at temperature `t` (K) and pressure `press` (Pa).
+/// `FuncRef("R")` evaluates to `ferrocal.R_GAS`; other function/symbol references yield `0.0`.
+pub fn ExprPool.eval(p: ExprPool, id: u64, t: f64, press: f64) -> f64 {
+    if id >= p.nodes.len() { return 0.0 }
+    match p.nodes[id] {
+        .Const { v } => v
+        .VarT => t
+        .VarP => press
+        .FuncRef { name } => if name == "R" { ferrocal.R_GAS } else { 0.0 }
+        .Symbol { .. } => 0.0
+        .Neg { a } => -p.eval(a, t, press)
+        .Add { a, b } => p.eval(a, t, press) + p.eval(b, t, press)
+        .Sub { a, b } => p.eval(a, t, press) - p.eval(b, t, press)
+        .Mul { a, b } => p.eval(a, t, press) * p.eval(b, t, press)
+        .Div { a, b } => p.eval(a, t, press) / p.eval(b, t, press)
+        .PowInt { base, exp } => pow_f64_i64(p.eval(base, t, press), exp)
+        .Pow { base, exp } => std.f64.pow(p.eval(base, t, press), p.eval(exp, t, press))
+        .Ln { a } => std.f64.ln(p.eval(a, t, press))
+        .Exp { a } => std.f64.exp(p.eval(a, t, press))
+        .Abs { a } => std.f64.abs(p.eval(a, t, press))
+    }
+}
+
+priv fn pow_f64_i64(base: f64, exp: i64) -> f64 {
+    if exp == 0 { return 1.0 }
+    if exp == 1 { return base }
+    if exp == -1 { return 1.0 / base }
+    if exp == 2 { return base * base }
+    if exp == 3 { return base * base * base }
+    if exp == -2 { return 1.0 / (base * base) }
+    std.f64.pow(base, exp.to_f64())
+}
+
+/// Temperature interval `[t_min, t_max)` bound to an expression node in `ExprPool`.
+@derive(Copy)
+pub struct PiecewiseBranch {
+    pub t_min: f64
+    pub t_max: f64
+    pub expr_id: u64
+}
+
+/// Piecewise temperature-dependent expression.
+pub struct PiecewiseExpr {
+    pub branches: Vec<PiecewiseBranch>
+}
+
+/// `ELEMENT` definition.
+pub struct ElementDef {
+    pub name: str
+    pub ref_state: str
+    pub mass: f64
+    pub h298: f64
+    pub s298: f64
+}
+
+/// Single element stoichiometry entry inside a `SpeciesDef`.
+pub struct SpeciesComp {
+    pub element: str
+    pub count: f64
+}
+
+/// `SPECIES` definition (elemental, stoichiometric compound, or ion).
+pub struct SpeciesDef {
+    pub name: str
+    pub stoichiometry: Vec<SpeciesComp>
+    pub charge: f64
+}
+
+/// Thermodynamic model hint attached to a `PHASE`.
+@derive(Copy, Eq)
+pub enum ModelHint {
+    Substitutional
+    IonicLiquid2SL
+    IonicSolid
+    Gas
+    Aqueous
+    MqmqaSubg
+    MqmqaSubq
+}
+
+/// Pair endmember definition for ChemSage `SUBG`/`SUBQ` MQMQA phases.
+pub struct MqmqaPairDef {
+    pub cation: str
+    pub anion: str
+    pub zeta: f64
+    pub stoichiometry: Vec<f64>
+    pub body: PiecewiseExpr
+}
+
+/// Quadruplet coordination numbers `[Z_A, Z_B, Z_X, Z_Y]` for MQMQA phases.
+pub struct MqmqaQuadruplet {
+    pub cations: Vec<str>
+    pub anions: Vec<str>
+    pub coordinations: Vec<f64>
+}
+
+/// Excess interaction term for MQMQA (`SUBG`/`SUBQ`) phases.
+pub struct MqmqaExcessTerm {
+    pub mixing_code: str
+    pub cations: Vec<str>
+    pub anions: Vec<str>
+    pub exponents: Vec<u64>
+    pub additional_constituents: Vec<str>
+    pub additional_exponent: u64
+    pub expr_id: u64
+}
+
+/// Phase-level MQMQA metadata for ChemSage `SUBG`/`SUBQ` molten salts.
+pub struct MqmqaPhaseDef {
+    pub is_subq: bool
+    pub cation_groups: Vec<i64>
+    pub anion_groups: Vec<i64>
+    pub pairs: Vec<MqmqaPairDef>
+    pub quadruplets: Vec<MqmqaQuadruplet>
+    pub excess_terms: Vec<MqmqaExcessTerm>
+}
+
+/// `PHASE` + `CONSTITUENT` + resolved `TYPE_DEFINITION` metadata.
+pub struct PhaseDef {
+    pub name: str
+    pub type_defs: str
+    pub model_hint: ModelHint
+    pub site_ratios: Vec<f64>
+    pub constituents: Vec<Vec<str>>
+    pub magnetic_afm: f64
+    pub magnetic_p: f64
+    pub has_magnetic: bool
+    pub disordered_part: Option<str>
+    pub never_disorder: bool
+    pub mqmqa: Option<MqmqaPhaseDef>
+}
+
+/// Normalized `PARAMETER` type.
+@derive(Copy, Eq)
+pub enum ParameterType {
+    G
+    L
+    TC
+    BMAGN
+    NT
+    V0
+    VA
+    VK
+    QKT
+    MQ
+    MF
+    DQ
+    MQMG
+    MQMX
+    GD
+    THETA
+    LNTHETA
+    THETAF
+    B0
+    B1
+    C0
+}
+
+/// `PARAMETER` definition.
+pub struct ParameterDef {
+    pub param_type: ParameterType
+    pub phase: str
+    pub mobility_species: Option<str>
+    pub constituents: Vec<Vec<str>>
+    pub order: u64
+    pub body: PiecewiseExpr
+}
+
+/// `FUNCTION` definition.
+pub struct FunctionDef {
+    pub name: str
+    pub body: PiecewiseExpr
+}
+
+/// Ordered-to-disordered phase partition link extracted from `TYPE_DEFINITION`.
+pub struct OrderDisorderPair {
+    pub ordered: str
+    pub disordered: str
+    pub never_disorder: bool
+}
+
+/// Complete parsed representation of an SGTE `.tdb` or ChemSage `.dat` database.
+pub struct TdbDatabase {
+    pub elements: Vec<ElementDef>
+    pub species: Vec<SpeciesDef>
+    pub functions: Vec<FunctionDef>
+    pub phases: Vec<PhaseDef>
+    pub parameters: Vec<ParameterDef>
+    pub expr_pool: ExprPool
+}
+
+pub fn TdbDatabase.new() -> TdbDatabase {
+    TdbDatabase {
+        elements: [],
+        species: [],
+        functions: [],
+        phases: [],
+        parameters: [],
+        expr_pool: ExprPool.new()
+    }
+}
+
+pub fn TdbDatabase.find_element(db: TdbDatabase, name: str) -> Option<view ElementDef> {
+    let target = std.text.ascii_upper_str(name)
+    for i in 0..db.elements.len() {
+        if db.elements[i].name == target {
+            return db.elements.get_view(i)
+        }
+    }
+    .None
+}
+
+pub fn TdbDatabase.find_phase(db: TdbDatabase, name: str) -> Option<view PhaseDef> {
+    let target = std.text.ascii_upper_str(name)
+    for i in 0..db.phases.len() {
+        if db.phases[i].name == target {
+            return db.phases.get_view(i)
+        }
+    }
+    .None
+}
+
+pub fn TdbDatabase.find_function(db: TdbDatabase, name: str) -> Option<view FunctionDef> {
+    let target = std.text.ascii_upper_str(name)
+    for i in 0..db.functions.len() {
+        if db.functions[i].name == target {
+            return db.functions.get_view(i)
+        }
+    }
+    .None
+}
+
+pub fn TdbDatabase.element_names(db: TdbDatabase) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..db.elements.len() {
+        out.push(db.elements[i].name.clone())
+    }
+    out
+}
+
+pub fn TdbDatabase.phase_names(db: TdbDatabase) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..db.phases.len() {
+        out.push(db.phases[i].name.clone())
+    }
+    out
+}
+
+pub fn TdbDatabase.order_disorder_pairs(db: TdbDatabase) -> Vec<OrderDisorderPair> {
+    let out: Vec<OrderDisorderPair> = []
+    for i in 0..db.phases.len() {
+        if db.phases[i].disordered_part is .Some(dis) {
+            out.push(OrderDisorderPair {
+                ordered: db.phases[i].name.clone(),
+                disordered: dis.clone(),
+                never_disorder: db.phases[i].never_disorder
+            })
+        }
+    }
+    out
+}
+
+/// Evaluate a `PiecewiseExpr` within a `TdbDatabase`, resolving `FuncRef` calls recursively.
+pub fn TdbDatabase.eval_piecewise(db: TdbDatabase, pw: PiecewiseExpr, t: f64, press: f64) -> f64 {
+    eval_piecewise_depth(db, pw, t, press, 0)
+}
+
+priv fn eval_piecewise_depth(db: TdbDatabase, pw: PiecewiseExpr, t: f64, press: f64, depth: u64) -> f64 {
+    if depth > 32 || pw.branches.is_empty() {
+        return 0.0
+    }
+    for i in 0..pw.branches.len() {
+        let br = pw.branches.get_view(i)
+        if br is .Some(b) {
+            if t >= b.t_min && t < b.t_max {
+                return eval_node_depth(db, b.expr_id, t, press, depth)
+            }
+        }
+    }
+    let last_idx = pw.branches.len() - 1
+    eval_node_depth(db, pw.branches[last_idx].expr_id, t, press, depth)
+}
+
+priv fn eval_node_depth(db: TdbDatabase, id: u64, t: f64, press: f64, depth: u64) -> f64 {
+    if id >= db.expr_pool.nodes.len() || depth > 32 {
+        return 0.0
+    }
+    match db.expr_pool.nodes[id] {
+        .Const { v } => v
+        .VarT => t
+        .VarP => press
+        .FuncRef { name } => {
+            if name == "R" {
+                return ferrocal.R_GAS
+            }
+            if db.find_function(name) is .Some(fdef) {
+                return eval_piecewise_depth(db, fdef.body, t, press, depth + 1)
+            }
+            0.0
+        }
+        .Symbol { .. } => 0.0
+        .Neg { a } => -eval_node_depth(db, a, t, press, depth)
+        .Add { a, b } => eval_node_depth(db, a, t, press, depth) + eval_node_depth(db, b, t, press, depth)
+        .Sub { a, b } => eval_node_depth(db, a, t, press, depth) - eval_node_depth(db, b, t, press, depth)
+        .Mul { a, b } => eval_node_depth(db, a, t, press, depth) * eval_node_depth(db, b, t, press, depth)
+        .Div { a, b } => eval_node_depth(db, a, t, press, depth) / eval_node_depth(db, b, t, press, depth)
+        .PowInt { base, exp } => pow_f64_i64(eval_node_depth(db, base, t, press, depth), exp)
+        .Pow { base, exp } => std.f64.pow(
+            eval_node_depth(db, base, t, press, depth),
+            eval_node_depth(db, exp, t, press, depth)
+        )
+        .Ln { a } => std.f64.ln(eval_node_depth(db, a, t, press, depth))
+        .Exp { a } => std.f64.exp(eval_node_depth(db, a, t, press, depth))
+        .Abs { a } => std.f64.abs(eval_node_depth(db, a, t, press, depth))
+    }
+}

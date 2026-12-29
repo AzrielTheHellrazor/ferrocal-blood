@@ -1,0 +1,135 @@
+namespace ferrocal_cli
+
+priv fn cli_approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+// ---------------------------------------------------------------------------
+// 1. CSV Parsers (Strings, Floats, Normalization)
+// ---------------------------------------------------------------------------
+
+test "parse_csv_str and parse_csv_f64 handle whitespace empty segments and normalization" {
+    let strs: Vec<str> = parse_csv_str(" Fe , Cr , , Ni ")
+    assert strs.len() == 3
+    assert strs[0] == "Fe"
+    assert strs[1] == "Cr"
+    assert strs[2] == "Ni"
+
+    let empty_strs: Vec<str> = parse_csv_str(" , , ")
+    assert empty_strs.is_empty()
+
+    let nums: Vec<f64> = parse_csv_f64(" 0.25, 0.75 , ")?
+    assert nums.len() == 2
+    assert cli_approx_eq(nums[0], 0.25, 1.0e-12)
+    assert cli_approx_eq(nums[1], 0.75, 1.0e-12)
+
+    let norm: Vec<f64> = normalize_comp_csv([2.0, 3.0], 2)?
+    assert cli_approx_eq(norm[0], 0.4, 1.0e-12)
+    assert cli_approx_eq(norm[1], 0.6, 1.0e-12)
+
+    let bad_csv = try parse_csv_f64("0.5, not_a_num")
+    assert bad_csv.is_err()
+
+    let bad_len = try normalize_comp_csv([0.5, 0.5], 3)
+    assert bad_len.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 2. CLI Flag & Solidification Model Parsing
+// ---------------------------------------------------------------------------
+
+test "parse_opt_flags and parse_scheil_model parse valid flags and reject invalid inputs" {
+    let args: Vec<str> = [
+        "ferrocal-blood",
+        "scheil",
+        "--P", "202650.0",
+        "--phases", "LIQUID, FCC_A1",
+        "--pdens", "64",
+        "--iters", "15",
+        "--model", "CK",
+        "--alpha", "0.25"
+    ]
+    let opts: CliOptions = parse_opt_flags(args, 2)?
+    assert cli_approx_eq(opts.pressure, 202650.0, 1.0e-6)
+    assert opts.pdens == 64
+    assert opts.iters == 15
+    assert opts.model == "ck"
+    assert cli_approx_eq(opts.alpha, 0.25, 1.0e-12)
+    match opts.phases {
+        .Some(phs) => {
+            assert phs.len() == 2
+            assert phs[0] == "LIQUID"
+            assert phs[1] == "FCC_A1"
+        }
+        .None => assert false
+    }
+
+    let m_scheil: ferro_scheil.BackDiffusionModel = parse_scheil_model("scheil", 0.1)?
+    assert m_scheil.method_name() == "scheil"
+    let m_lever: ferro_scheil.BackDiffusionModel = parse_scheil_model("lever", 0.1)?
+    assert m_lever.method_name() == "equilibrium"
+    let m_ck: ferro_scheil.BackDiffusionModel = parse_scheil_model("ck", 0.2)?
+    assert m_ck.method_name() == "clyne-kurz"
+    let m_ohn: ferro_scheil.BackDiffusionModel = parse_scheil_model("ohnaka", 0.2)?
+    assert m_ohn.method_name() == "ohnaka-plate"
+
+    let bad_flag = try parse_opt_flags(["prog", "--bogus", "1"], 1)
+    assert bad_flag.is_err()
+
+    let missing_val = try parse_opt_flags(["prog", "--P"], 1)
+    assert missing_val.is_err()
+
+    let bad_model = try parse_scheil_model("unknown", 0.1)
+    assert bad_model.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Formatting Helpers & Usage Output
+// ---------------------------------------------------------------------------
+
+test "formatting helpers render fixed sci vectors and usage cleanly" {
+    assert fmt_fixed(0.0, 3) == "0.000"
+    assert fmt_fixed(-12.3456, 2) == "-12.35"
+    assert fmt_fixed(1.999, 2) == "2.00"
+    assert fmt_fixed(101325.0, 0) == "101325"
+    assert fmt_sci(0.0, 2) == "0.00e+0"
+    assert fmt_sci(1.234e-11, 2) == "1.23e-11"
+    assert fmt_sci(-4.56e8, 2) == "-4.56e+8"
+    assert format_f64_vec([0.25, 0.75], 2) == "[0.25, 0.75]"
+    assert cli_approx_eq(elapsed_ms(1000000, 3500000), 2.5, 1.0e-12)
+    assert cli_approx_eq(elapsed_ms(5000, 1000), 0.0, 1.0e-12)
+
+    let usage: str = format_usage()
+    assert usage.contains("ferrocal-blood 0.1.0")
+    assert usage.contains("info ")
+    assert usage.contains("eq ")
+    assert usage.contains("liquidus ")
+    assert usage.contains("map ")
+    assert usage.contains("scheil ")
+    assert usage.contains("bench ")
+    assert usage.contains("selftest")
+
+    let grid2: Vec<Vec<f64>> = build_bench_isotherm_grid(2)
+    assert grid2.len() == 21
+    assert cli_approx_eq(grid2[0][0], 1.0, 1.0e-12)
+    assert cli_approx_eq(grid2[20][1], 1.0, 1.0e-12)
+
+    let grid3: Vec<Vec<f64>> = build_bench_isotherm_grid(3)
+    assert grid3.len() == 21
+    assert cli_approx_eq(grid3[10][0] + grid3[10][1] + grid3[10][2], 1.0, 1.0e-12)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Zero-Cap End-to-End Selftest Report Across All 4 Libraries
+// ---------------------------------------------------------------------------
+
+test "run_selftest_report exercises ferrocal scheil espei and kawin" {
+    let report: str = run_selftest_report()?
+    assert report.contains("ferrocal-blood selftest")
+    assert report.contains("[ferrocal]")
+    assert report.contains("[ferro_scheil]")
+    assert report.contains("[ferro_espei]")
+    assert report.contains("[ferro_kawin]")
+    assert report.contains("conv=true")
+    assert report.contains("Total elapsed:")
+}

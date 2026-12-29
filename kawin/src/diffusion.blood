@@ -1,0 +1,819 @@
+namespace ferro_kawin
+
+priv const DIFF_X_FLOOR: f64 = 1.0e-12
+priv const DIFF_MOB_FLOOR: f64 = 1.0e-40
+priv const DIFF_MAX_STEPS: u64 = 200000
+
+/// Multi-phase effective mobility homogenization rule (Larsson-Engstrom / DICTRA / Kawin).
+@derive(Copy)
+pub enum HomogenizationModelKind {
+    /// Parallel rule of mixtures (Wiener upper bound): `M_eff = sum_p f_p * M_p`.
+    WienerUpper
+    /// Series harmonic rule (Wiener lower bound): `M_eff = (sum_p f_p / M_p)^(-1)`.
+    WienerLower
+    /// 3D Hashin-Shtrikman upper bound (`M_ref = max_p M_p`).
+    HashinShtrikmanUpper
+    /// 3D Hashin-Shtrikman lower bound (`M_ref = min_p M_p`).
+    HashinShtrikmanLower
+    /// Labyrinth / tortuosity factor (`n = 2`): `M_eff = sum_p f_p^2 * M_p`.
+    Labyrinth
+}
+
+/// 1D multicomponent diffusion mode.
+pub enum DiffusionMode {
+    /// Single-phase multicomponent diffusion in the named phase.
+    SinglePhase(str)
+    /// Multi-phase local-equilibrium homogenization using the selected mixing law.
+    Homogenization(HomogenizationModelKind)
+}
+
+/// 1D domain boundary condition at `z = 0` or `z = length_m`.
+pub enum BoundaryCondition {
+    /// Zero-flux (Neumann / closed) boundary: `J_V = 0`.
+    ZeroFlux
+    /// Fixed composition (Dirichlet) ghost state at the boundary face (distance `0.5 * dz`).
+    FixedComposition(Vec<f64>)
+}
+
+/// Atomic diffusivity / mobility specification for 1D multicomponent diffusion.
+pub enum DiffusionDiffusivity {
+    /// Diagonal constant tracer diffusivity per element (m^2 / s), mapped via `M_k = D_k / (R * T)`.
+    ConstantMatrix(Vec<f64>)
+    /// Per-element Arrhenius `(d0_m2_s, q_j_mol)` tracer diffusivity.
+    ArrheniusPerElement(Vec<(f64, f64)>)
+    /// Native TDB atomic mobility via `ferrocal.model.eval_phase_mobility` at every spatial node.
+    TdbMobility { fallback_d_m2_s: f64 }
+}
+
+/// Configuration for a 1D multicomponent Andersson-Agren diffusion simulation.
+pub struct DiffusionConfig {
+    pub mode: DiffusionMode
+    pub temperature_k: f64
+    pub pressure_pa: f64
+    pub length_m: f64
+    pub n_nodes: u64
+    pub total_time_s: f64
+    pub initial_compositions: Vec<Vec<f64>>
+    pub left_bc: BoundaryCondition
+    pub right_bc: BoundaryCondition
+    pub diffusivity: DiffusionDiffusivity
+    pub cfl_factor: f64
+    pub n_output_snapshots: u64
+    pub solver_opts: ferrocal.solver.SolverOptions
+}
+
+/// Complete output of a 1D multicomponent diffusion simulation.
+pub struct DiffusionResult {
+    pub z_m: Vec<f64>
+    pub times_s: Vec<f64>
+    pub compositions: Vec<Vec<Vec<f64>>>
+    pub phase_fractions: Vec<Vec<Vec<f64>>>
+    pub mass_balance_max_err: f64
+    pub steps_taken: u64
+    pub converged: bool
+}
+
+priv struct DiffNodeState {
+    mu: Vec<f64>
+    mob: Vec<f64>
+    phase_fracs: Vec<f64>
+}
+
+priv fn diff_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn diff_validate_and_norm_comp(
+    comp: Vec<f64>,
+    n_elem: u64
+) -> Vec<f64> fails { ferrocal.FerrocalError } {
+    if comp.len() != n_elem {
+        fail .InvalidInput { message: "composition vector length must match system elements" }
+    }
+    let sum: f64 = 0.0
+    for k in 0..n_elem {
+        let v: f64 = comp[k]
+        if !v.is_finite() || v < -1.0e-9 {
+            fail .InvalidInput { message: "composition contains invalid mole fraction" }
+        }
+        sum += v.max(0.0)
+    }
+    if (sum - 1.0).abs() > 1.0e-4 {
+        fail .InvalidInput { message: "composition mole fractions must sum to 1.0" }
+    }
+    let out: Vec<f64> = Vec.filled(n_elem, 0.0)
+    let clamped_sum: f64 = 0.0
+    for k in 0..n_elem {
+        let v: f64 = comp[k].max(DIFF_X_FLOOR)
+        out[k] = v
+        clamped_sum += v
+    }
+    for k in 0..n_elem {
+        out[k] = out[k] / clamped_sum
+    }
+    out
+}
+
+/// Evaluates atomic mobility `M_k` (mol * m^2 / (J * s)) for element index `elem_idx` in `phase_idx`.
+priv fn diff_eval_mobility(
+    diff_spec: DiffusionDiffusivity,
+    sys: ferrocal.model.CompiledSystem,
+    phase_idx: u64,
+    elem_idx: u64,
+    temperature: f64,
+    pressure: f64,
+    y: Vec<f64>
+) -> f64 {
+    let t: f64 = temperature.max(1.0)
+    let rt: f64 = ferrocal.R_GAS * t
+    match diff_spec {
+        .ConstantMatrix(ds) => {
+            let d: f64 = if elem_idx < ds.len() {
+                ds[elem_idx]
+            } else if !ds.is_empty() {
+                ds[0]
+            } else {
+                1.0e-15
+            }
+            (d / rt).max(DIFF_MOB_FLOOR)
+        }
+        .ArrheniusPerElement(pairs) => {
+            let (d0, q) = if elem_idx < pairs.len() {
+                pairs[elem_idx]
+            } else if !pairs.is_empty() {
+                pairs[0]
+            } else {
+                (1.0e-15f64, 0.0f64)
+            }
+            let d: f64 = d0 * (-q / rt).exp()
+            (d / rt).max(DIFF_MOB_FLOOR)
+        }
+        .TdbMobility { fallback_d_m2_s } => {
+            match ferrocal.model.eval_phase_mobility(sys, phase_idx, sys.elements[elem_idx], t, pressure, y) {
+                .Some(m) => {
+                    if m.is_finite() && m > 0.0 {
+                        m.max(DIFF_MOB_FLOOR)
+                    } else {
+                        (fallback_d_m2_s / rt).max(DIFF_MOB_FLOOR)
+                    }
+                }
+                .None => (fallback_d_m2_s / rt).max(DIFF_MOB_FLOOR)
+            }
+        }
+    }
+}
+
+/// Combines per-phase `(fraction, mobility)` pairs into a homogenized effective mobility.
+pub fn combine_homogenized_mobility(
+    kind: HomogenizationModelKind,
+    fracs: Vec<f64>,
+    mobs: Vec<f64>
+) -> f64 {
+    let act_f: Vec<f64> = []
+    let act_m: Vec<f64> = []
+    let f_sum: f64 = 0.0
+    let n: u64 = if fracs.len() < mobs.len() { fracs.len() } else { mobs.len() }
+    for i in 0..n {
+        if fracs[i] > 0.0 {
+            act_f.push(fracs[i])
+            act_m.push(mobs[i].max(DIFF_MOB_FLOOR))
+            f_sum += fracs[i]
+        }
+    }
+    if act_f.is_empty() || f_sum <= 0.0 {
+        return DIFF_MOB_FLOOR
+    }
+    if act_f.len() == 1 {
+        return act_m[0]
+    }
+
+    match kind {
+        .WienerUpper => {
+            let val: f64 = 0.0
+            for i in 0..act_f.len() {
+                val += (act_f[i] / f_sum) * act_m[i]
+            }
+            val.max(DIFF_MOB_FLOOR)
+        }
+        .WienerLower => {
+            let inv_sum: f64 = 0.0
+            for i in 0..act_f.len() {
+                inv_sum += (act_f[i] / f_sum) / act_m[i]
+            }
+            if inv_sum > 0.0 { (1.0 / inv_sum).max(DIFF_MOB_FLOOR) } else { DIFF_MOB_FLOOR }
+        }
+        .HashinShtrikmanUpper => {
+            let m_ref: f64 = DIFF_MOB_FLOOR
+            for i in 0..act_m.len() {
+                if act_m[i] > m_ref {
+                    m_ref = act_m[i]
+                }
+            }
+            let denom: f64 = 0.0
+            for i in 0..act_f.len() {
+                denom += (act_f[i] / f_sum) / (act_m[i] + 2.0 * m_ref)
+            }
+            if denom > 0.0 { ((1.0 / denom) - 2.0 * m_ref).max(DIFF_MOB_FLOOR) } else { m_ref }
+        }
+        .HashinShtrikmanLower => {
+            let m_ref: f64 = std.f64.INFINITY
+            for i in 0..act_m.len() {
+                if act_m[i] < m_ref {
+                    m_ref = act_m[i]
+                }
+            }
+            m_ref = m_ref.max(DIFF_MOB_FLOOR)
+            let denom: f64 = 0.0
+            for i in 0..act_f.len() {
+                denom += (act_f[i] / f_sum) / (act_m[i] + 2.0 * m_ref)
+            }
+            if denom > 0.0 { ((1.0 / denom) - 2.0 * m_ref).max(DIFF_MOB_FLOOR) } else { m_ref }
+        }
+        .Labyrinth => {
+            let val: f64 = 0.0
+            for i in 0..act_f.len() {
+                let fp: f64 = act_f[i] / f_sum
+                val += fp * fp * act_m[i]
+            }
+            val.max(DIFF_MOB_FLOOR)
+        }
+    }
+}
+
+/// Computes interface mobility between adjacent cells (harmonic if ratio > 100, else arithmetic).
+priv fn diff_interface_mobility(m_left: f64, m_right: f64) -> f64 {
+    let ml: f64 = m_left.max(0.0)
+    let mr: f64 = m_right.max(0.0)
+    if ml <= 0.0 || mr <= 0.0 {
+        return 0.0
+    }
+    let hi: f64 = ml.max(mr)
+    let lo: f64 = ml.min(mr)
+    if hi > 100.0 * lo {
+        2.0 * ml * mr / (ml + mr)
+    } else {
+        0.5 * (ml + mr)
+    }
+}
+
+/// Evaluates thermodynamic chemical potentials, mobilities, and phase fractions at one node.
+priv fn diff_eval_node(
+    sys: ferrocal.model.CompiledSystem,
+    single_phase_idx: Option<u64>,
+    homog_kind: Option<HomogenizationModelKind>,
+    diff_spec: DiffusionDiffusivity,
+    x: Vec<f64>,
+    temperature: f64,
+    pressure: f64,
+    opts: ferrocal.solver.SolverOptions,
+    warm: Option<ferrocal.solver.WarmStart>
+) -> (DiffNodeState, Option<ferrocal.solver.WarmStart>) fails { ferrocal.FerrocalError } {
+    let n_elem: u64 = sys.elements.len()
+    match single_phase_idx {
+        .Some(p_idx) => {
+            let (mu, y) = compute_matrix_chemical_potentials(
+                sys,
+                p_idx,
+                x,
+                temperature,
+                pressure
+            )?
+            let mob: Vec<f64> = Vec.filled(n_elem, 0.0)
+            for k in 0..n_elem {
+                mob[k] = diff_eval_mobility(
+                    diff_spec,
+                    sys,
+                    p_idx,
+                    k,
+                    temperature,
+                    pressure,
+                    y
+                )
+            }
+            let st: DiffNodeState = DiffNodeState {
+                mu: mu,
+                mob: mob,
+                phase_fracs: [1.0]
+            }
+            (st, .None)
+        }
+        .None => {
+            let kind: HomogenizationModelKind = match homog_kind {
+                .Some(k) => k
+                .None => .WienerUpper
+            }
+            let eq: ferrocal.solver.EquilibriumResult = ferrocal.solver.solve_equilibrium_warm(
+                sys,
+                temperature,
+                pressure,
+                x,
+                opts,
+                warm
+            )?
+            if !eq.converged {
+                fail .NotConverged { message: "local equilibrium failed in homogenization diffusion node" }
+            }
+            let n_phases: u64 = sys.phases.len()
+            let phase_fracs: Vec<f64> = Vec.filled(n_phases, 0.0)
+            let pf_sum: f64 = 0.0
+            for i in 0..eq.phases.len() {
+                let pi: u64 = eq.phases[i].phase_idx
+                let f: f64 = eq.phases[i].fraction.max(0.0)
+                if pi < n_phases {
+                    phase_fracs[pi] = phase_fracs[pi] + f
+                    pf_sum += f
+                }
+            }
+            if pf_sum > 0.0 {
+                for p in 0..n_phases {
+                    phase_fracs[p] = phase_fracs[p] / pf_sum
+                }
+            }
+
+            let mob: Vec<f64> = Vec.filled(n_elem, 0.0)
+            for k in 0..n_elem {
+                let fracs_k: Vec<f64> = []
+                let mobs_k: Vec<f64> = []
+                for i in 0..eq.phases.len() {
+                    let f: f64 = eq.phases[i].fraction
+                    if f <= 0.0 {
+                        continue
+                    }
+                    let m_ik: f64 = diff_eval_mobility(
+                        diff_spec,
+                        sys,
+                        eq.phases[i].phase_idx,
+                        k,
+                        temperature,
+                        pressure,
+                        eq.phases[i].site_fractions
+                    )
+                    fracs_k.push(f)
+                    mobs_k.push(m_ik)
+                }
+                mob[k] = combine_homogenized_mobility(kind, fracs_k, mobs_k)
+            }
+
+            let next_warm: ferrocal.solver.WarmStart = ferrocal.solver.WarmStart.from_result(eq)
+            let st: DiffNodeState = DiffNodeState {
+                mu: eq.mu,
+                mob: mob,
+                phase_fracs: phase_fracs
+            }
+            (st, .Some(next_warm))
+        }
+    }
+}
+
+/// Computes Andersson-Agren volume-fixed frame fluxes across all `n_nodes + 1` faces
+/// (`sum_k J_V_k == 0` identically to machine precision) and returns `d_eff_max`.
+priv fn diff_compute_fluxes(
+    xs: Vec<Vec<f64>>,
+    states: Vec<DiffNodeState>,
+    bc_left_x: Option<Vec<f64>>,
+    bc_left_st: Option<DiffNodeState>,
+    bc_right_x: Option<Vec<f64>>,
+    bc_right_st: Option<DiffNodeState>,
+    dz: f64,
+    temperature: f64,
+    mut fluxes: Vec<Vec<f64>>
+) -> f64 {
+    let n_nodes: u64 = xs.len()
+    let n_elem: u64 = xs[0].len()
+    let rt: f64 = ferrocal.R_GAS * temperature.max(1.0)
+    let d_eff_max: f64 = 0.0
+
+    for i in 0..n_nodes {
+        for k in 0..n_elem {
+            let d: f64 = rt * states[i].mob[k]
+            if d > d_eff_max {
+                d_eff_max = d
+            }
+        }
+    }
+
+    let jl: Vec<f64> = Vec.filled(n_elem, 0.0)
+
+    // Left boundary face (index 0).
+    let left_done: bool = false
+    if bc_left_x is .Some(x_l) {
+        if bc_left_st is .Some(st_l) {
+            let half_dz: f64 = 0.5 * dz
+            let sum_jl: f64 = 0.0
+            for k in 0..n_elem {
+                let x_mid: f64 = 0.5 * (x_l[k] + xs[0][k])
+                let m_mid: f64 = diff_interface_mobility(st_l.mob[k], states[0].mob[k])
+                let dmu: f64 = states[0].mu[k] - st_l.mu[k]
+                let dx: f64 = (xs[0][k] - x_l[k]).abs()
+                if dx > 1.0e-8 {
+                    let phi: f64 = diff_clamp(x_mid * dmu.abs() / (rt * dx), 1.0, 100.0)
+                    let d_eff: f64 = 2.0 * rt * m_mid * phi
+                    if d_eff > d_eff_max {
+                        d_eff_max = d_eff
+                    }
+                }
+                let val: f64 = -x_mid * m_mid * (dmu / half_dz)
+                jl[k] = val
+                sum_jl += val
+            }
+            for k in 0..n_elem {
+                let x_mid: f64 = 0.5 * (x_l[k] + xs[0][k])
+                fluxes[0][k] = jl[k] - x_mid * sum_jl
+            }
+            left_done = true
+        }
+    }
+    if !left_done {
+        for k in 0..n_elem {
+            fluxes[0][k] = 0.0
+        }
+    }
+
+    // Internal faces i + 1/2 (stored at fluxes[i + 1]).
+    for i in 0..(n_nodes - 1) {
+        let sum_jl: f64 = 0.0
+        for k in 0..n_elem {
+            let x_mid: f64 = 0.5 * (xs[i][k] + xs[i + 1][k])
+            let m_mid: f64 = diff_interface_mobility(states[i].mob[k], states[i + 1].mob[k])
+            let dmu: f64 = states[i + 1].mu[k] - states[i].mu[k]
+            let dx: f64 = (xs[i + 1][k] - xs[i][k]).abs()
+            if dx > 1.0e-8 {
+                let phi: f64 = diff_clamp(x_mid * dmu.abs() / (rt * dx), 1.0, 100.0)
+                let d_eff: f64 = rt * m_mid * phi
+                if d_eff > d_eff_max {
+                    d_eff_max = d_eff
+                }
+            }
+            let val: f64 = -x_mid * m_mid * (dmu / dz)
+            jl[k] = val
+            sum_jl += val
+        }
+        for k in 0..n_elem {
+            let x_mid: f64 = 0.5 * (xs[i][k] + xs[i + 1][k])
+            fluxes[i + 1][k] = jl[k] - x_mid * sum_jl
+        }
+    }
+
+    // Right boundary face (index n_nodes).
+    let right_done: bool = false
+    if bc_right_x is .Some(x_r) {
+        if bc_right_st is .Some(st_r) {
+            let half_dz: f64 = 0.5 * dz
+            let last: u64 = n_nodes - 1
+            let sum_jl: f64 = 0.0
+            for k in 0..n_elem {
+                let x_mid: f64 = 0.5 * (xs[last][k] + x_r[k])
+                let m_mid: f64 = diff_interface_mobility(states[last].mob[k], st_r.mob[k])
+                let dmu: f64 = st_r.mu[k] - states[last].mu[k]
+                let dx: f64 = (x_r[k] - xs[last][k]).abs()
+                if dx > 1.0e-8 {
+                    let phi: f64 = diff_clamp(x_mid * dmu.abs() / (rt * dx), 1.0, 100.0)
+                    let d_eff: f64 = 2.0 * rt * m_mid * phi
+                    if d_eff > d_eff_max {
+                        d_eff_max = d_eff
+                    }
+                }
+                let val: f64 = -x_mid * m_mid * (dmu / half_dz)
+                jl[k] = val
+                sum_jl += val
+            }
+            for k in 0..n_elem {
+                let x_mid: f64 = 0.5 * (xs[last][k] + x_r[k])
+                fluxes[n_nodes][k] = jl[k] - x_mid * sum_jl
+            }
+            right_done = true
+        }
+    }
+    if !right_done {
+        for k in 0..n_elem {
+            fluxes[n_nodes][k] = 0.0
+        }
+    }
+
+    d_eff_max
+}
+
+priv fn diff_domain_mean(xs: Vec<Vec<f64>>, n_elem: u64) -> Vec<f64> {
+    let mean: Vec<f64> = Vec.filled(n_elem, 0.0)
+    let inv_n: f64 = 1.0 / xs.len().to_f64()
+    for i in 0..xs.len() {
+        for k in 0..n_elem {
+            mean[k] = mean[k] + xs[i][k]
+        }
+    }
+    for k in 0..n_elem {
+        mean[k] = mean[k] * inv_n
+    }
+    mean
+}
+
+priv fn diff_clone_grid(xs: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn diff_extract_pfracs(states: Vec<DiffNodeState>) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    for i in 0..states.len() {
+        out.push(states[i].phase_fracs.clone())
+    }
+    out
+}
+
+/// Runs a 1D multicomponent conservative finite-volume diffusion simulation in the
+/// Andersson-Agren volume-fixed frame (`SinglePhase` or `Homogenization` mode).
+pub fn simulate_diffusion(
+    sys: ferrocal.model.CompiledSystem,
+    cfg: DiffusionConfig
+) -> DiffusionResult fails { ferrocal.FerrocalError } {
+    let n_elem: u64 = sys.elements.len()
+    if n_elem < 2 {
+        fail .InvalidInput { message: "diffusion requires at least 2 elements" }
+    }
+    if cfg.n_nodes < 5 {
+        fail .InvalidInput { message: "n_nodes must be >= 5" }
+    }
+    if !cfg.length_m.is_finite() || cfg.length_m <= 0.0 {
+        fail .InvalidInput { message: "length_m must be finite and > 0" }
+    }
+    if !cfg.temperature_k.is_finite() || cfg.temperature_k <= 0.0 {
+        fail .InvalidInput { message: "temperature_k must be finite and > 0" }
+    }
+    if !cfg.pressure_pa.is_finite() || cfg.pressure_pa <= 0.0 {
+        fail .InvalidInput { message: "pressure_pa must be finite and > 0" }
+    }
+    if !cfg.total_time_s.is_finite() || cfg.total_time_s <= 0.0 {
+        fail .InvalidInput { message: "total_time_s must be finite and > 0" }
+    }
+    if !cfg.cfl_factor.is_finite() || cfg.cfl_factor <= 0.0 || cfg.cfl_factor >= 1.0 {
+        fail .InvalidInput { message: "cfl_factor must be in (0, 1)" }
+    }
+    if cfg.initial_compositions.len() != cfg.n_nodes {
+        fail .InvalidInput { message: "initial_compositions length must equal n_nodes" }
+    }
+
+    let single_phase_idx: Option<u64> = .None
+    let homog_kind: Option<HomogenizationModelKind> = .None
+    match cfg.mode {
+        .SinglePhase(pname) => {
+            let .Some(idx) = sys.find_phase_idx(pname) else {
+                fail .InvalidInput { message: "diffusion single phase not found in CompiledSystem" }
+            }
+            single_phase_idx = .Some(idx)
+        }
+        .Homogenization(kind) => {
+            if sys.phases.is_empty() {
+                fail .InvalidInput { message: "CompiledSystem has no phases for homogenization" }
+            }
+            homog_kind = .Some(kind)
+        }
+    }
+
+    let xs: Vec<Vec<f64>> = []
+    for i in 0..cfg.n_nodes {
+        xs.push(diff_validate_and_norm_comp(cfg.initial_compositions[i], n_elem)?)
+    }
+
+    let bc_left_x: Option<Vec<f64>> = match cfg.left_bc {
+        .ZeroFlux => .None
+        .FixedComposition(c) => .Some(diff_validate_and_norm_comp(c, n_elem)?)
+    }
+    let bc_right_x: Option<Vec<f64>> = match cfg.right_bc {
+        .ZeroFlux => .None
+        .FixedComposition(c) => .Some(diff_validate_and_norm_comp(c, n_elem)?)
+    }
+
+    let dz: f64 = cfg.length_m / cfg.n_nodes.to_f64()
+    let z_m: Vec<f64> = []
+    for i in 0..cfg.n_nodes {
+        z_m.push((i.to_f64() + 0.5) * dz)
+    }
+
+    let init_mean: Vec<f64> = diff_domain_mean(xs, n_elem)
+
+    let n_snaps: u64 = if cfg.n_output_snapshots < 2 { 2 } else { cfg.n_output_snapshots }
+    let record_targets: Vec<f64> = []
+    for i in 0..n_snaps {
+        record_targets.push(cfg.total_time_s * i.to_f64() / (n_snaps - 1).to_f64())
+    }
+
+    // Evaluate boundary ghost states once (isothermal).
+    let bc_left_st: Option<DiffNodeState> = match bc_left_x {
+        .Some(xl) => {
+            let (st, _) = diff_eval_node(
+                sys,
+                single_phase_idx,
+                homog_kind,
+                cfg.diffusivity,
+                xl,
+                cfg.temperature_k,
+                cfg.pressure_pa,
+                cfg.solver_opts,
+                .None
+            )?
+            .Some(st)
+        }
+        .None => .None
+    }
+    let bc_right_st: Option<DiffNodeState> = match bc_right_x {
+        .Some(xr) => {
+            let (st, _) = diff_eval_node(
+                sys,
+                single_phase_idx,
+                homog_kind,
+                cfg.diffusivity,
+                xr,
+                cfg.temperature_k,
+                cfg.pressure_pa,
+                cfg.solver_opts,
+                .None
+            )?
+            .Some(st)
+        }
+        .None => .None
+    }
+
+    // Evaluate initial node states and store warm-starts.
+    let states: Vec<DiffNodeState> = []
+    let warms: Vec<Option<ferrocal.solver.WarmStart>> = []
+    for i in 0..cfg.n_nodes {
+        let (st, w) = diff_eval_node(
+            sys,
+            single_phase_idx,
+            homog_kind,
+            cfg.diffusivity,
+            xs[i],
+            cfg.temperature_k,
+            cfg.pressure_pa,
+            cfg.solver_opts,
+            .None
+        )?
+        states.push(st)
+        warms.push(w)
+    }
+
+    let rec_times: Vec<f64> = [0.0]
+    let rec_comps: Vec<Vec<Vec<f64>>> = [diff_clone_grid(xs)]
+    let rec_pfracs: Vec<Vec<Vec<f64>>> = [diff_extract_pfracs(states)]
+
+    let fluxes: Vec<Vec<f64>> = []
+    for _ in 0..(cfg.n_nodes + 1) {
+        fluxes.push(Vec.filled(n_elem, 0.0))
+    }
+
+    let t: f64 = 0.0
+    let steps_taken: u64 = 0
+    let next_rec_idx: u64 = 1
+
+    while t < cfg.total_time_s - 1.0e-15 && steps_taken < DIFF_MAX_STEPS {
+        let d_eff_max: f64 = diff_compute_fluxes(
+            xs,
+            states,
+            bc_left_x,
+            bc_left_st,
+            bc_right_x,
+            bc_right_st,
+            dz,
+            cfg.temperature_k,
+            mut fluxes
+        )
+
+        let dt_cfl: f64 = if d_eff_max > 0.0 {
+            cfg.cfl_factor * dz * dz / (2.0 * d_eff_max)
+        } else {
+            cfg.total_time_s
+        }
+        let remaining: f64 = cfg.total_time_s - t
+        let dt: f64 = dt_cfl.min(remaining)
+        if next_rec_idx < record_targets.len() {
+            let to_rec: f64 = record_targets[next_rec_idx] - t
+            if to_rec > 0.0 && to_rec < dt {
+                dt = to_rec
+            }
+        }
+        if !dt.is_finite() || dt <= 0.0 {
+            fail .Numerical { message: "invalid adaptive time step in diffusion solver" }
+        }
+
+        // Positivity-preserving step guard.
+        let x_next: Vec<Vec<f64>> = diff_clone_grid(xs)
+        let accepted: bool = for _ in 0..8 {
+            let inv_dz: f64 = dt / dz
+            let step_ok: bool = for i in 0..cfg.n_nodes {
+                let clipped: bool = false
+                let sum: f64 = 0.0
+                let cell_ok: bool = for k in 0..n_elem {
+                    let val: f64 = xs[i][k] - inv_dz * (fluxes[i + 1][k] - fluxes[i][k])
+                    if val < -1.0e-9 {
+                        break false
+                    }
+                    if val < DIFF_X_FLOOR {
+                        x_next[i][k] = DIFF_X_FLOOR
+                        clipped = true
+                    } else {
+                        x_next[i][k] = val
+                    }
+                    sum += x_next[i][k]
+                } else {
+                    true
+                }
+                if !cell_ok {
+                    break false
+                }
+                if clipped && sum > 0.0 {
+                    for k in 0..n_elem {
+                        x_next[i][k] = x_next[i][k] / sum
+                    }
+                }
+            } else {
+                true
+            }
+            if step_ok {
+                break true
+            }
+            dt = dt * 0.5
+        } else {
+            false
+        }
+
+        if !accepted {
+            let inv_dz: f64 = dt / dz
+            for i in 0..cfg.n_nodes {
+                let sum: f64 = 0.0
+                for k in 0..n_elem {
+                    let val: f64 = (xs[i][k] - inv_dz * (fluxes[i + 1][k] - fluxes[i][k])).max(DIFF_X_FLOOR)
+                    x_next[i][k] = val
+                    sum += val
+                }
+                for k in 0..n_elem {
+                    x_next[i][k] = x_next[i][k] / sum
+                }
+            }
+        }
+
+        xs = x_next
+        t += dt
+        steps_taken += 1
+
+        // Re-evaluate node states at updated compositions.
+        let new_states: Vec<DiffNodeState> = []
+        for i in 0..cfg.n_nodes {
+            let (st, w) = diff_eval_node(
+                sys,
+                single_phase_idx,
+                homog_kind,
+                cfg.diffusivity,
+                xs[i],
+                cfg.temperature_k,
+                cfg.pressure_pa,
+                cfg.solver_opts,
+                warms[i]
+            )?
+            new_states.push(st)
+            warms[i] = w
+        }
+        states = new_states
+
+        while next_rec_idx < record_targets.len() && t >= record_targets[next_rec_idx] - 1.0e-12 * cfg.total_time_s.max(1.0) {
+            rec_times.push(t)
+            rec_comps.push(diff_clone_grid(xs))
+            rec_pfracs.push(diff_extract_pfracs(states))
+            next_rec_idx += 1
+        }
+    }
+
+    let converged: bool = t >= cfg.total_time_s - 1.0e-12 * cfg.total_time_s.max(1.0)
+    if rec_times[rec_times.len() - 1] < t - 1.0e-15 {
+        rec_times.push(t)
+        rec_comps.push(diff_clone_grid(xs))
+        rec_pfracs.push(diff_extract_pfracs(states))
+    }
+
+    let final_mean: Vec<f64> = diff_domain_mean(xs, n_elem)
+    let mass_err: f64 = 0.0
+    for k in 0..n_elem {
+        let e: f64 = (final_mean[k] - init_mean[k]).abs()
+        if e > mass_err {
+            mass_err = e
+        }
+    }
+
+    DiffusionResult {
+        z_m: z_m,
+        times_s: rec_times,
+        compositions: rec_comps,
+        phase_fractions: rec_pfracs,
+        mass_balance_max_err: mass_err,
+        steps_taken: steps_taken,
+        converged: converged
+    }
+}

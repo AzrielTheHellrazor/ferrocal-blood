@@ -1,0 +1,771 @@
+namespace ferrocal.solver
+
+priv const MAP_PHASE_TOL: f64 = 1.0e-6
+
+// ---------------------------------------------------------------------------
+// Internal Mapping Helpers
+// ---------------------------------------------------------------------------
+
+priv fn map_validate_tp(t: f64, p: f64) fails { ferrocal.FerrocalError } {
+    if !t.is_finite() || t <= 0.0 {
+        fail .InvalidInput { message: "temperature must be finite and > 0 K" }
+    }
+    if !p.is_finite() || p <= 0.0 {
+        fail .InvalidInput { message: "pressure must be finite and > 0 Pa" }
+    }
+}
+
+priv fn map_normalize_comp(x: Vec<f64>, n_comp: u64) -> Vec<f64> fails { ferrocal.FerrocalError } {
+    if x.len() != n_comp {
+        fail .InvalidInput { message: "composition length mismatch" }
+    }
+    let sum: f64 = 0.0
+    for i in 0..n_comp {
+        if !x[i].is_finite() || x[i] < -1.0e-12 {
+            fail .InvalidInput { message: "composition contains invalid or negative mole fraction" }
+        }
+        let v: f64 = if x[i] > 0.0 { x[i] } else { 0.0 }
+        sum += v
+    }
+    if sum <= 1.0e-15 {
+        fail .InvalidInput { message: "composition sums to zero" }
+    }
+    let out: Vec<f64> = Vec.filled(n_comp, 0.0)
+    for i in 0..n_comp {
+        let v: f64 = if x[i] > 0.0 { x[i] } else { 0.0 }
+        out[i] = v / sum
+    }
+    out
+}
+
+priv fn map_dist(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let d: f64 = a[i] - b[i]
+        sum += d * d
+    }
+    sum.sqrt()
+}
+
+priv fn map_interp_comp(x1: Vec<f64>, x2: Vec<f64>, s: f64) -> Vec<f64> {
+    let n: u64 = x1.len()
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let v: f64 = (1.0 - s) * x1[i] + s * x2[i]
+        let vc: f64 = if v > 0.0 { v } else { 0.0 }
+        out[i] = vc
+        sum += vc
+    }
+    if sum > 0.0 {
+        for i in 0..n {
+            out[i] /= sum
+        }
+    }
+    out
+}
+
+priv fn map_phase_present(eq: EquilibriumResult, phase_idx: u64) -> bool {
+    for i in 0..eq.phases.len() {
+        if eq.phases[i].phase_idx == phase_idx && eq.phases[i].fraction > MAP_PHASE_TOL {
+            return true
+        }
+    }
+    false
+}
+
+priv fn map_str_in_vec(v: Vec<str>, s: str) -> bool {
+    for i in 0..v.len() {
+        if v[i] == s {
+            return true
+        }
+    }
+    false
+}
+
+priv fn map_coexisting_names(eq: EquilibriumResult) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..eq.phases.len() {
+        if eq.phases[i].fraction > MAP_PHASE_TOL {
+            let name: str = eq.phases[i].phase_name.clone()
+            if !map_str_in_vec(out, name) {
+                out.push(name)
+            }
+        }
+    }
+    out
+}
+
+priv fn map_phase_comes_before(a: PhaseAmount, b: PhaseAmount, is_binary: bool) -> bool {
+    if is_binary && a.composition.len() >= 2 && b.composition.len() >= 2 {
+        if (a.composition[1] - b.composition[1]).abs() > 1.0e-12 {
+            return a.composition[1] < b.composition[1]
+        }
+        return a.phase_name < b.phase_name
+    }
+    if a.phase_name != b.phase_name {
+        return a.phase_name < b.phase_name
+    }
+    for k in 0..a.composition.len() {
+        if k < b.composition.len() && (a.composition[k] - b.composition[k]).abs() > 1.0e-12 {
+            return a.composition[k] < b.composition[k]
+        }
+    }
+    false
+}
+
+priv fn map_extract_tie_line(eq: EquilibriumResult, is_binary: bool) -> Option<TieLine> {
+    if !eq.converged || eq.phases.len() < 2 {
+        return .None
+    }
+    let active_idx: Vec<u64> = []
+    for i in 0..eq.phases.len() {
+        if eq.phases[i].fraction > MAP_PHASE_TOL {
+            active_idx.push(i)
+        }
+    }
+    if active_idx.len() < 2 {
+        return .None
+    }
+
+    // Sort active phase indices deterministically.
+    for i in 0..active_idx.len() {
+        let best: u64 = i
+        for j in (i + 1)..active_idx.len() {
+            if map_phase_comes_before(eq.phases[active_idx[j]], eq.phases[active_idx[best]], is_binary) {
+                best = j
+            }
+        }
+        if best != i {
+            let tmp: u64 = active_idx[i]
+            active_idx[i] = active_idx[best]
+            active_idx[best] = tmp
+        }
+    }
+
+    // Require distinct phase compositions (avoid degenerate zero-width tie-lines).
+    let max_sep: f64 = 0.0
+    for i in 0..active_idx.len() {
+        for j in (i + 1)..active_idx.len() {
+            let d: f64 = map_dist(eq.phases[active_idx[i]].composition, eq.phases[active_idx[j]].composition)
+            if d > max_sep {
+                max_sep = d
+            }
+        }
+    }
+    if max_sep <= 1.0e-5 {
+        return .None
+    }
+
+    let names: Vec<str> = []
+    let comps: Vec<Vec<f64>> = []
+    let fracs: Vec<f64> = []
+    for i in 0..active_idx.len() {
+        let p: PhaseAmount = eq.phases[active_idx[i]]
+        names.push(p.phase_name.clone())
+        comps.push(p.composition.clone())
+        fracs.push(p.fraction)
+    }
+
+    .Some(TieLine {
+        temperature: eq.temperature,
+        pressure: eq.pressure,
+        phase_names: names,
+        phase_compositions: comps,
+        phase_fractions: fracs
+    })
+}
+
+priv fn map_is_dup_tie_line(ties: Vec<TieLine>, cand: TieLine, comp_tol: f64) -> bool {
+    for i in 0..ties.len() {
+        let prev: TieLine = ties[i]
+        if (prev.temperature - cand.temperature).abs() > 1.0e-4 {
+            continue
+        }
+        if prev.phase_names.len() != cand.phase_names.len() {
+            continue
+        }
+        let same: bool = for k in 0..prev.phase_names.len() {
+            if prev.phase_names[k] != cand.phase_names[k] {
+                break false
+            }
+            if map_dist(prev.phase_compositions[k], cand.phase_compositions[k]) >= comp_tol {
+                break false
+            }
+        } else {
+            true
+        }
+        if same {
+            return true
+        }
+    }
+    false
+}
+
+priv fn map_clone_warm(warm_init: Option<WarmStart>) -> Option<WarmStart> {
+    match warm_init {
+        .Some(w) => {
+            let sf_c: Vec<Vec<f64>> = []
+            for i in 0..w.site_fractions.len() {
+                sf_c.push(w.site_fractions[i].clone())
+            }
+            .Some(WarmStart {
+                mu: w.mu.clone(),
+                phase_indices: w.phase_indices.clone(),
+                fractions: w.fractions.clone(),
+                site_fractions: sf_c
+            })
+        }
+        .None => .None
+    }
+}
+
+priv fn map_bisect_zpf_t(
+    sys: ferrocal.model.CompiledSystem,
+    p: f64,
+    target_x: Vec<f64>,
+    phase_idx: u64,
+    t_lo_init: f64,
+    t_hi_init: f64,
+    lo_present: bool,
+    opts: SolverOptions,
+    warm_init: Option<WarmStart>
+) -> (f64, Vec<str>) fails { ferrocal.FerrocalError } {
+    let lo: f64 = t_lo_init
+    let hi: f64 = t_hi_init
+    let warm: Option<WarmStart> = map_clone_warm(warm_init)
+    let coex: Vec<str> = []
+
+    for _iter in 0..18 {
+        if hi - lo <= 1.0e-3 {
+            break
+        }
+        let mid: f64 = 0.5 * (lo + hi)
+        let eq: EquilibriumResult = solve_equilibrium_warm(sys, mid, p, target_x, opts, warm)?
+        if eq.converged {
+            warm = .Some(WarmStart.from_result(eq))
+            coex = map_coexisting_names(eq)
+        }
+        let mid_present: bool = map_phase_present(eq, phase_idx)
+        if mid_present == lo_present {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    (0.5 * (lo + hi), coex)
+}
+
+priv fn map_bisect_zpf_x(
+    sys: ferrocal.model.CompiledSystem,
+    t: f64,
+    p: f64,
+    x_a: Vec<f64>,
+    x_b: Vec<f64>,
+    phase_idx: u64,
+    a_present: bool,
+    opts: SolverOptions,
+    warm_init: Option<WarmStart>
+) -> (Vec<f64>, Vec<str>) fails { ferrocal.FerrocalError } {
+    let s_lo: f64 = 0.0
+    let s_hi: f64 = 1.0
+    let warm: Option<WarmStart> = map_clone_warm(warm_init)
+    let coex: Vec<str> = []
+
+    for _iter in 0..14 {
+        if s_hi - s_lo <= 1.0e-4 {
+            break
+        }
+        let s_mid: f64 = 0.5 * (s_lo + s_hi)
+        let x_mid: Vec<f64> = map_interp_comp(x_a, x_b, s_mid)
+        let eq: EquilibriumResult = solve_equilibrium_warm(sys, t, p, x_mid, opts, warm)?
+        if eq.converged {
+            warm = .Some(WarmStart.from_result(eq))
+            coex = map_coexisting_names(eq)
+        }
+        let mid_present: bool = map_phase_present(eq, phase_idx)
+        if mid_present == a_present {
+            s_lo = s_mid
+        } else {
+            s_hi = s_mid
+        }
+    }
+    let s_star: f64 = 0.5 * (s_lo + s_hi)
+    (map_interp_comp(x_a, x_b, s_star), coex)
+}
+
+// ---------------------------------------------------------------------------
+// 1. 1D Property / Phase-Fraction Stepping (`map_step`)
+// ---------------------------------------------------------------------------
+
+/// Steps temperature from `t_min` to `t_max` at fixed `(p, target_x)` with warm-starting,
+/// detecting and bisecting every ZPF phase appearance/disappearance boundary.
+pub fn map_step(
+    sys: ferrocal.model.CompiledSystem,
+    p: f64,
+    target_x: Vec<f64>,
+    t_min: f64,
+    t_max: f64,
+    n_t: u64,
+    opts: SolverOptions
+) -> MapResult fails { ferrocal.FerrocalError } {
+    map_validate_tp(t_min, p)?
+    if !t_max.is_finite() || t_max <= t_min {
+        fail .InvalidInput { message: "requires finite 0 < t_min < t_max" }
+    }
+    if n_t < 2 {
+        fail .InvalidInput { message: "n_t must be >= 2" }
+    }
+    let x_norm: Vec<f64> = map_normalize_comp(target_x, sys.elements.len())?
+    let is_binary: bool = sys.elements.len() == 2
+
+    let points: Vec<GridPoint> = []
+    let zpf_segments: Vec<ZpfSegment> = []
+    let tie_lines: Vec<TieLine> = []
+    let warm: Option<WarmStart> = .None
+
+    for k in 0..n_t {
+        let tk: f64 = t_min + (t_max - t_min) * k.to_f64() / (n_t - 1).to_f64()
+        let eq: EquilibriumResult = solve_equilibrium_warm(sys, tk, p, x_norm, opts, warm)?
+        if eq.converged {
+            warm = .Some(WarmStart.from_result(eq))
+        }
+        if map_extract_tie_line(eq, is_binary) is .Some(tl) {
+            if !map_is_dup_tie_line(tie_lines, tl, 1.0e-3) {
+                tie_lines.push(tl)
+            }
+        }
+        points.push(GridPoint {
+            temperature: tk,
+            pressure: p,
+            overall_x: x_norm.clone(),
+            result: eq
+        })
+    }
+
+    // Detect ZPF boundaries between adjacent temperature steps.
+    let n_phases: u64 = sys.phases.len()
+    for k in 0..(n_t - 1) {
+        let pt_lo: GridPoint = points[k]
+        let pt_hi: GridPoint = points[k + 1]
+        if !pt_lo.result.converged || !pt_hi.result.converged {
+            continue
+        }
+        let step_warm: Option<WarmStart> = .Some(WarmStart.from_result(pt_lo.result))
+        for p_idx in 0..n_phases {
+            let pres_lo: bool = map_phase_present(pt_lo.result, p_idx)
+            let pres_hi: bool = map_phase_present(pt_hi.result, p_idx)
+            if pres_lo != pres_hi {
+                let (t_zpf, coex) = map_bisect_zpf_t(
+                    sys, p, x_norm, p_idx, pt_lo.temperature, pt_hi.temperature, pres_lo, opts, step_warm
+                )?
+                zpf_segments.push(ZpfSegment {
+                    phase_name: sys.phases[p_idx].name.clone(),
+                    t1: t_zpf,
+                    x1: x_norm.clone(),
+                    t2: t_zpf,
+                    x2: x_norm.clone(),
+                    coexisting_phases: coex
+                })
+            }
+        }
+    }
+
+    MapResult {
+        kind: "step",
+        points: points,
+        zpf_segments: zpf_segments,
+        tie_lines: tie_lines
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Binary T-X Phase Diagram Mapper (`map_binary`)
+// ---------------------------------------------------------------------------
+
+/// Sweeps a `(T, X)` grid for a binary (`N = 2`) system with warm-starting,
+/// extracting deduplicated 2-phase `TieLine`s and connecting `ZpfSegment`s along phase boundaries.
+pub fn map_binary(
+    sys: ferrocal.model.CompiledSystem,
+    p: f64,
+    t_min: f64,
+    t_max: f64,
+    n_t: u64,
+    n_x: u64,
+    opts: SolverOptions
+) -> MapResult fails { ferrocal.FerrocalError } {
+    if sys.elements.len() != 2 {
+        fail .InvalidInput { message: "map_binary requires exactly 2 components" }
+    }
+    map_validate_tp(t_min, p)?
+    if !t_max.is_finite() || t_max <= t_min {
+        fail .InvalidInput { message: "requires finite 0 < t_min < t_max" }
+    }
+    if n_t < 2 || n_x < 2 {
+        fail .InvalidInput { message: "n_t and n_x must be >= 2" }
+    }
+
+    let points: Vec<GridPoint> = []
+    let tie_lines: Vec<TieLine> = []
+    let zpf_segments: Vec<ZpfSegment> = []
+    let per_temp_ties: Vec<Vec<TieLine>> = []
+
+    for it in 0..n_t {
+        let t: f64 = t_min + (t_max - t_min) * it.to_f64() / (n_t - 1).to_f64()
+        let warm: Option<WarmStart> = .None
+        let row_ties: Vec<TieLine> = []
+
+        for ix in 0..n_x {
+            let x1: f64 = ix.to_f64() / (n_x - 1).to_f64()
+            let x_vec: Vec<f64> = [1.0 - x1, x1]
+            let eq: EquilibriumResult = solve_equilibrium_warm(sys, t, p, x_vec, opts, warm)?
+            if eq.converged {
+                warm = .Some(WarmStart.from_result(eq))
+            }
+            if map_extract_tie_line(eq, true) is .Some(tl) {
+                if tl.phase_names.len() == 2 && !map_is_dup_tie_line(row_ties, tl, 1.0e-3) {
+                    row_ties.push(tl)
+                }
+            }
+            points.push(GridPoint {
+                temperature: t,
+                pressure: p,
+                overall_x: x_vec,
+                result: eq
+            })
+        }
+
+        for k in 0..row_ties.len() {
+            let names_c: Vec<str> = []
+            for j in 0..row_ties[k].phase_names.len() {
+                names_c.push(row_ties[k].phase_names[j].clone())
+            }
+            let comps_c: Vec<Vec<f64>> = []
+            for j in 0..row_ties[k].phase_compositions.len() {
+                comps_c.push(row_ties[k].phase_compositions[j].clone())
+            }
+            tie_lines.push(TieLine {
+                temperature: row_ties[k].temperature,
+                pressure: row_ties[k].pressure,
+                phase_names: names_c,
+                phase_compositions: comps_c,
+                phase_fractions: row_ties[k].phase_fractions.clone()
+            })
+        }
+        per_temp_ties.push(row_ties)
+    }
+
+    // Connect matching 2-phase tie-lines across adjacent isotherms into ZPF boundary segments.
+    for it in 0..(n_t - 1) {
+        let ties_lo: Vec<TieLine> = per_temp_ties[it]
+        let ties_hi: Vec<TieLine> = per_temp_ties[it + 1]
+        for a in 0..ties_lo.len() {
+            let tl_lo: TieLine = ties_lo[a]
+            let best_b: Option<u64> = .None
+            let best_dist: f64 = 1.0e30
+            for b in 0..ties_hi.len() {
+                let tl_hi: TieLine = ties_hi[b]
+                if tl_lo.phase_names[0] == tl_hi.phase_names[0] && tl_lo.phase_names[1] == tl_hi.phase_names[1] {
+                    let dl: f64 = map_dist(tl_lo.phase_compositions[0], tl_hi.phase_compositions[0])
+                    let dr: f64 = map_dist(tl_lo.phase_compositions[1], tl_hi.phase_compositions[1])
+                    let d_tot: f64 = dl + dr
+                    if d_tot < best_dist {
+                        best_dist = d_tot
+                        best_b = .Some(b)
+                    }
+                }
+            }
+            if best_b is .Some(b_idx) {
+                let tl_hi: TieLine = ties_hi[b_idx]
+                let coex: Vec<str> = [tl_lo.phase_names[0].clone(), tl_lo.phase_names[1].clone()]
+                // Left solvus/liquidus boundary (ZPF of right phase).
+                zpf_segments.push(ZpfSegment {
+                    phase_name: tl_lo.phase_names[1].clone(),
+                    t1: tl_lo.temperature,
+                    x1: tl_lo.phase_compositions[0].clone(),
+                    t2: tl_hi.temperature,
+                    x2: tl_hi.phase_compositions[0].clone(),
+                    coexisting_phases: coex.clone()
+                })
+                // Right solvus/solidus boundary (ZPF of left phase).
+                zpf_segments.push(ZpfSegment {
+                    phase_name: tl_lo.phase_names[0].clone(),
+                    t1: tl_lo.temperature,
+                    x1: tl_lo.phase_compositions[1].clone(),
+                    t2: tl_hi.temperature,
+                    x2: tl_hi.phase_compositions[1].clone(),
+                    coexisting_phases: coex
+                })
+            }
+        }
+    }
+
+    MapResult {
+        kind: "binary",
+        points: points,
+        zpf_segments: zpf_segments,
+        tie_lines: tie_lines
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Ternary Isothermal Section Mapper (`map_ternary`)
+// ---------------------------------------------------------------------------
+
+/// Maps a ternary (`N = 3`) isothermal simplex grid (`i + j <= n_grid`),
+/// extracting 2-phase tie-lines, 3-phase tie-triangles, and phase-boundary `ZpfSegment`s.
+pub fn map_ternary(
+    sys: ferrocal.model.CompiledSystem,
+    t: f64,
+    p: f64,
+    n_grid: u64,
+    opts: SolverOptions
+) -> MapResult fails { ferrocal.FerrocalError } {
+    if sys.elements.len() != 3 {
+        fail .InvalidInput { message: "map_ternary requires exactly 3 components" }
+    }
+    map_validate_tp(t, p)?
+    if n_grid < 2 {
+        fail .InvalidInput { message: "n_grid must be >= 2" }
+    }
+
+    let points: Vec<GridPoint> = []
+    let tie_lines: Vec<TieLine> = []
+    let zpf_segments: Vec<ZpfSegment> = []
+    let row_offsets: Vec<u64> = []
+    let denom: f64 = n_grid.to_f64()
+
+    for i in 0..(n_grid + 1) {
+        row_offsets.push(points.len())
+        let warm: Option<WarmStart> = .None
+        let j_max: u64 = n_grid - i
+        for j in 0..(j_max + 1) {
+            let k: u64 = n_grid - i - j
+            let x_vec: Vec<f64> = [i.to_f64() / denom, j.to_f64() / denom, k.to_f64() / denom]
+            let eq: EquilibriumResult = solve_equilibrium_warm(sys, t, p, x_vec, opts, warm)?
+            if eq.converged {
+                warm = .Some(WarmStart.from_result(eq))
+            }
+            if map_extract_tie_line(eq, false) is .Some(tl) {
+                if !map_is_dup_tie_line(tie_lines, tl, 2.0e-3) {
+                    tie_lines.push(tl)
+                }
+            }
+            points.push(GridPoint {
+                temperature: t,
+                pressure: p,
+                overall_x: x_vec,
+                result: eq
+            })
+        }
+    }
+
+    // Detect phase-boundary crossings on adjacent simplex grid edges.
+    let n_phases: u64 = sys.phases.len()
+    for i in 0..n_grid {
+        let j_max: u64 = n_grid - i
+        for j in 0..j_max {
+            let idx_a: u64 = row_offsets[i] + j
+            let idx_b: u64 = row_offsets[i] + j + 1
+            let idx_c: u64 = row_offsets[i + 1] + j
+            let pt_a: GridPoint = points[idx_a]
+            let pt_b: GridPoint = points[idx_b]
+            let pt_c: GridPoint = points[idx_c]
+
+            if !pt_a.result.converged || !pt_b.result.converged || !pt_c.result.converged {
+                continue
+            }
+
+            let warm_a: Option<WarmStart> = .Some(WarmStart.from_result(pt_a.result))
+            for p_idx in 0..n_phases {
+                let pa: bool = map_phase_present(pt_a.result, p_idx)
+                let pb: bool = map_phase_present(pt_b.result, p_idx)
+                let pc: bool = map_phase_present(pt_c.result, p_idx)
+
+                // If phase presence splits the triangle (1 vertex vs 2 vertices), connect the 2 crossing edges.
+                let cross_ab: bool = pa != pb
+                let cross_ac: bool = pa != pc
+                let cross_bc: bool = pb != pc
+                let n_cross: u64 = (if cross_ab { 1 } else { 0 }) + (if cross_ac { 1 } else { 0 }) + (if cross_bc { 1 } else { 0 })
+                if n_cross == 2 {
+                    let edge_pts: Vec<Vec<f64>> = []
+                    let coex: Vec<str> = []
+                    if cross_ab {
+                        let (xm, cx) = map_bisect_zpf_x(sys, t, p, pt_a.overall_x, pt_b.overall_x, p_idx, pa, opts, warm_a)?
+                        edge_pts.push(xm)
+                        coex = cx
+                    }
+                    if cross_ac {
+                        let (xm, cx) = map_bisect_zpf_x(sys, t, p, pt_a.overall_x, pt_c.overall_x, p_idx, pa, opts, warm_a)?
+                        edge_pts.push(xm)
+                        coex = cx
+                    }
+                    if cross_bc {
+                        let (xm, cx) = map_bisect_zpf_x(sys, t, p, pt_b.overall_x, pt_c.overall_x, p_idx, pb, opts, warm_a)?
+                        edge_pts.push(xm)
+                        coex = cx
+                    }
+                    if edge_pts.len() == 2 {
+                        zpf_segments.push(ZpfSegment {
+                            phase_name: sys.phases[p_idx].name.clone(),
+                            t1: t,
+                            x1: edge_pts[0].clone(),
+                            t2: t,
+                            x2: edge_pts[1].clone(),
+                            coexisting_phases: coex
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    MapResult {
+        kind: "ternary",
+        points: points,
+        zpf_segments: zpf_segments,
+        tie_lines: tie_lines
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Multicomponent Isopleth Section Mapper (`map_isopleth`)
+// ---------------------------------------------------------------------------
+
+/// Maps a 2D `(alpha in [0, 1], T in [t_min, t_max])` isopleth section connecting
+/// `x_start` to `x_end`, warm-started across composition and extracting ZPF boundary segments.
+pub fn map_isopleth(
+    sys: ferrocal.model.CompiledSystem,
+    p: f64,
+    x_start: Vec<f64>,
+    x_end: Vec<f64>,
+    n_x: u64,
+    t_min: f64,
+    t_max: f64,
+    n_t: u64,
+    opts: SolverOptions
+) -> MapResult fails { ferrocal.FerrocalError } {
+    let n_comp: u64 = sys.elements.len()
+    if n_comp < 2 {
+        fail .InvalidInput { message: "map_isopleth requires at least 2 components" }
+    }
+    map_validate_tp(t_min, p)?
+    if !t_max.is_finite() || t_max <= t_min {
+        fail .InvalidInput { message: "requires finite 0 < t_min < t_max" }
+    }
+    if n_x < 2 || n_t < 2 {
+        fail .InvalidInput { message: "n_x and n_t must be >= 2" }
+    }
+    let xs_norm: Vec<f64> = map_normalize_comp(x_start, n_comp)?
+    let xe_norm: Vec<f64> = map_normalize_comp(x_end, n_comp)?
+    let is_binary: bool = n_comp == 2
+
+    let points: Vec<GridPoint> = []
+    let tie_lines: Vec<TieLine> = []
+    let zpf_segments: Vec<ZpfSegment> = []
+
+    for it in 0..n_t {
+        let t: f64 = t_min + (t_max - t_min) * it.to_f64() / (n_t - 1).to_f64()
+        let warm: Option<WarmStart> = .None
+        for ix in 0..n_x {
+            let alpha: f64 = ix.to_f64() / (n_x - 1).to_f64()
+            let x_vec: Vec<f64> = map_interp_comp(xs_norm, xe_norm, alpha)
+            let eq: EquilibriumResult = solve_equilibrium_warm(sys, t, p, x_vec, opts, warm)?
+            if eq.converged {
+                warm = .Some(WarmStart.from_result(eq))
+            }
+            if map_extract_tie_line(eq, is_binary) is .Some(tl) {
+                if !map_is_dup_tie_line(tie_lines, tl, 1.0e-3) {
+                    tie_lines.push(tl)
+                }
+            }
+            points.push(GridPoint {
+                temperature: t,
+                pressure: p,
+                overall_x: x_vec,
+                result: eq
+            })
+        }
+    }
+
+    // Marching-squares style ZPF contour extraction across each (it, ix) cell.
+    let n_phases: u64 = sys.phases.len()
+    for it in 0..(n_t - 1) {
+        for ix in 0..(n_x - 1) {
+            let p00: GridPoint = points[it * n_x + ix]
+            let p10: GridPoint = points[it * n_x + ix + 1]
+            let p01: GridPoint = points[(it + 1) * n_x + ix]
+            let p11: GridPoint = points[(it + 1) * n_x + ix + 1]
+            if !p00.result.converged || !p10.result.converged || !p01.result.converged || !p11.result.converged {
+                continue
+            }
+
+            let warm00: Option<WarmStart> = .Some(WarmStart.from_result(p00.result))
+            for p_idx in 0..n_phases {
+                let b00: bool = map_phase_present(p00.result, p_idx)
+                let b10: bool = map_phase_present(p10.result, p_idx)
+                let b01: bool = map_phase_present(p01.result, p_idx)
+                let b11: bool = map_phase_present(p11.result, p_idx)
+
+                let c_bot: bool = b00 != b10
+                let c_top: bool = b01 != b11
+                let c_left: bool = b00 != b01
+                let c_right: bool = b10 != b11
+                let n_cross: u64 = (if c_bot { 1 } else { 0 })
+                    + (if c_top { 1 } else { 0 })
+                    + (if c_left { 1 } else { 0 })
+                    + (if c_right { 1 } else { 0 })
+
+                if n_cross >= 2 {
+                    let t_pts: Vec<f64> = []
+                    let x_pts: Vec<Vec<f64>> = []
+                    let coex: Vec<str> = []
+
+                    if c_bot {
+                        let (xm, cx) = map_bisect_zpf_x(sys, p00.temperature, p, p00.overall_x, p10.overall_x, p_idx, b00, opts, warm00)?
+                        t_pts.push(p00.temperature)
+                        x_pts.push(xm)
+                        coex = cx
+                    }
+                    if c_right {
+                        let (tm, cx) = map_bisect_zpf_t(sys, p, p10.overall_x, p_idx, p10.temperature, p11.temperature, b10, opts, warm00)?
+                        t_pts.push(tm)
+                        x_pts.push(p10.overall_x.clone())
+                        coex = cx
+                    }
+                    if c_top {
+                        let (xm, cx) = map_bisect_zpf_x(sys, p01.temperature, p, p01.overall_x, p11.overall_x, p_idx, b01, opts, warm00)?
+                        t_pts.push(p01.temperature)
+                        x_pts.push(xm)
+                        coex = cx
+                    }
+                    if c_left {
+                        let (tm, cx) = map_bisect_zpf_t(sys, p, p00.overall_x, p_idx, p00.temperature, p01.temperature, b00, opts, warm00)?
+                        t_pts.push(tm)
+                        x_pts.push(p00.overall_x.clone())
+                        coex = cx
+                    }
+
+                    if t_pts.len() >= 2 {
+                        zpf_segments.push(ZpfSegment {
+                            phase_name: sys.phases[p_idx].name.clone(),
+                            t1: t_pts[0],
+                            x1: x_pts[0].clone(),
+                            t2: t_pts[1],
+                            x2: x_pts[1].clone(),
+                            coexisting_phases: coex
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    MapResult {
+        kind: "isopleth",
+        points: points,
+        zpf_segments: zpf_segments,
+        tie_lines: tie_lines
+    }
+}

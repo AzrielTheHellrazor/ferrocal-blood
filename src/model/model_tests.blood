@@ -1,0 +1,504 @@
+namespace ferrocal.model
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn approx_rel(a: f64, b: f64, rel_tol: f64, abs_tol: f64) -> bool {
+    let diff: f64 = (a - b).abs()
+    let scale: f64 = if a.abs() > b.abs() { a.abs() } else { b.abs() }
+    diff <= abs_tol || diff <= rel_tol * scale
+}
+
+priv fn clone_vec(v: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..v.len() {
+        out.push(v[i])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Binary Redlich-Kister + IHJ Magnetic: grad_y & hess_yy vs Finite Diff
+// ---------------------------------------------------------------------------
+
+test "binary RK + IHJ magnetic grad_y and hess_yy match central finite differences" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT VA   VACUUM         0.0     0.0   0.0 !
+    ELEMENT FE   BCC_A2         55.845  0.0   0.0 !
+    ELEMENT CR   BCC_A2         51.996  0.0   0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    TYPE_DEFINITION & GES A_P_D BCC_A2 MAGNETIC -1.0 0.40 !
+
+    PHASE BCC_A2 %& 2 1 3 !
+    CONSTITUENT BCC_A2 :FE,CR:VA: !
+
+    PARAMETER G(BCC_A2,FE:VA;0) 298.15 -1225.7+124.134*T-23.5143*T*LN(T)-0.00439752*T**2; 6000 N !
+    PARAMETER G(BCC_A2,CR:VA;0) 298.15 -8856.94+157.48*T-26.908*T*LN(T)+0.00189435*T**2; 6000 N !
+    PARAMETER L(BCC_A2,FE,CR:VA;0) 298.15 +20500.0-9.68*T; 6000 N !
+    PARAMETER L(BCC_A2,FE,CR:VA;1) 298.15 -3200.0+1.15*T; 6000 N !
+    PARAMETER TC(BCC_A2,FE:VA;0) 298.15 1043.0; 6000 N !
+    PARAMETER TC(BCC_A2,CR:VA;0) 298.15 -311.5; 6000 N !
+    PARAMETER TC(BCC_A2,FE,CR:VA;0) 298.15 1650.0; 6000 N !
+    PARAMETER BMAGN(BCC_A2,FE:VA;0) 298.15 2.22; 6000 N !
+    PARAMETER BMAGN(BCC_A2,CR:VA;0) 298.15 -0.008; 6000 N !
+    PARAMETER BMAGN(BCC_A2,FE,CR:VA;0) 298.15 -0.85; 6000 N !
+    """
+
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: CompiledSystem = compile_system(db, ["FE", "CR", "VA"], .None)?
+    let .Some(p_idx) = sys.find_phase_idx("BCC_A2") else {
+        assert false
+        return ()
+    }
+
+    let t: f64 = 800.0
+    let p: f64 = P0_REF
+    let y: Vec<f64> = [0.65, 0.35, 1.0]
+    let d: PhaseDerivs = eval_phase_derivs(sys, p_idx, t, p, y)
+
+    let h: f64 = 1.0e-6
+    for i in 0..3 {
+        let yp: Vec<f64> = clone_vec(y)
+        let ym: Vec<f64> = clone_vec(y)
+        yp[i] += h
+        ym[i] -= h
+        let gp: f64 = eval_g_fu(sys, p_idx, t, p, yp)
+        let gm: f64 = eval_g_fu(sys, p_idx, t, p, ym)
+        let fd_grad: f64 = (gp - gm) / (2.0 * h)
+        assert approx_rel(d.grad_y[i], fd_grad, 1.0e-6, 1.0e-6)
+    }
+
+    let h2: f64 = 1.0e-5
+    for i in 0..3 {
+        for j in 0..3 {
+            let ypp: Vec<f64> = clone_vec(y)
+            let ypm: Vec<f64> = clone_vec(y)
+            let ymp: Vec<f64> = clone_vec(y)
+            let ymm: Vec<f64> = clone_vec(y)
+            ypp[i] += h2
+            ypp[j] += h2
+            ypm[i] += h2
+            ypm[j] -= h2
+            ymp[i] -= h2
+            ymp[j] += h2
+            ymm[i] -= h2
+            ymm[j] -= h2
+            let fd_hess: f64 = (
+                eval_g_fu(sys, p_idx, t, p, ypp)
+                - eval_g_fu(sys, p_idx, t, p, ypm)
+                - eval_g_fu(sys, p_idx, t, p, ymp)
+                + eval_g_fu(sys, p_idx, t, p, ymm)
+            ) / (4.0 * h2 * h2)
+            assert approx_rel(d.hess_yy.get(i, j), fd_hess, 1.0e-5, 1.0e-4)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Thermal Properties (GM, HM, SM, CPM, VM) vs Exact Analytical Derivatives
+// ---------------------------------------------------------------------------
+
+test "eval_thermal_props matches exact analytical HM, SM, CPM, and VM" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT VA   VACUUM         0.0     0.0   0.0 !
+    ELEMENT AL   FCC_A1         26.982  0.0   0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :AL: !
+
+    PARAMETER G(FCC_A1,AL;0) 298.15 -10000.0 + 120.0*T - 25.0*T*LN(T) - 0.002*T**2; 3000 N !
+    PARAMETER V0(FCC_A1,AL;0) 298.15 1.0E-5; 3000 N !
+    PARAMETER VA(FCC_A1,AL;0) 298.15 6.0E-5*(T-298.15); 3000 N !
+    """
+
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: CompiledSystem = compile_system(db, ["AL"], .None)?
+    let .Some(p_idx) = sys.find_phase_idx("FCC_A1") else {
+        assert false
+        return ()
+    }
+
+    let t: f64 = 600.0
+    let p: f64 = P0_REF
+    let y: Vec<f64> = [1.0]
+    let props: ThermalProps = eval_thermal_props(sys, p_idx, t, p, y)
+
+    // At P = P0_REF, volume term is zero, so G(T) = -10000 + 120*T - 25*T*ln(T) - 0.002*T^2.
+    // dG/dT = 120 - 25*(ln(T) + 1) - 0.004*T = 95 - 25*ln(T) - 0.004*T
+    // d2G/dT2 = -25/T - 0.004
+    let g_exact: f64 = -10000.0 + 120.0 * t - 25.0 * t * t.ln() - 0.002 * t * t
+    let dg_dt: f64 = 95.0 - 25.0 * t.ln() - 0.004 * t
+    let d2g_dt2: f64 = -25.0 / t - 0.004
+    let sm_exact: f64 = -dg_dt
+    let hm_exact: f64 = g_exact + t * sm_exact
+    let cpm_exact: f64 = -t * d2g_dt2
+    let vm_exact: f64 = 1.0e-5 * (6.0e-5 * (t - 298.15)).exp()
+
+    assert approx_rel(props.gm, g_exact, 1.0e-12, 1.0e-9)
+    assert approx_rel(props.sm, sm_exact, 1.0e-12, 1.0e-9)
+    assert approx_rel(props.hm, hm_exact, 1.0e-12, 1.0e-9)
+    assert approx_rel(props.cpm, cpm_exact, 1.0e-12, 1.0e-9)
+    assert approx_rel(props.vm, vm_exact, 1.0e-12, 1.0e-15)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Order-Disorder (BCC_B2 / BCC_A2) Partitioning Identity
+// ---------------------------------------------------------------------------
+
+test "order-disorder BCC_B2 reduces identically to BCC_A2 when sublattices equal" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT VA   VACUUM         0.0     0.0   0.0 !
+    ELEMENT AL   FCC_A1         26.982  0.0   0.0 !
+    ELEMENT NI   FCC_A1         58.693  0.0   0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    TYPE_DEFINITION A GES A_P_D BCC_B2 DIS_PART BCC_A2 ,,, !
+
+    PHASE BCC_A2 % 2 1 3 !
+    CONSTITUENT BCC_A2 :AL,NI:VA: !
+
+    PHASE BCC_B2 %A 3 0.5 0.5 3 !
+    CONSTITUENT BCC_B2 :AL,NI:AL,NI:VA: !
+
+    PARAMETER G(BCC_A2,AL:VA;0) 298.15 -5000.0 - 10.0*T; 6000 N !
+    PARAMETER G(BCC_A2,NI:VA;0) 298.15 -8000.0 - 12.0*T; 6000 N !
+    PARAMETER L(BCC_A2,AL,NI:VA;0) 298.15 -40000.0 + 5.0*T; 6000 N !
+
+    PARAMETER G(BCC_B2,AL:NI:VA;0) 298.15 -35000.0 + 4.0*T; 6000 N !
+    PARAMETER G(BCC_B2,NI:AL:VA;0) 298.15 -35000.0 + 4.0*T; 6000 N !
+    """
+
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: CompiledSystem = compile_system(db, ["AL", "NI", "VA"], .None)?
+    let .Some(idx_a2) = sys.find_phase_idx("BCC_A2") else {
+        assert false
+        return ()
+    }
+    let .Some(idx_b2) = sys.find_phase_idx("BCC_B2") else {
+        assert false
+        return ()
+    }
+
+    let t: f64 = 1000.0
+    let p: f64 = P0_REF
+    // Disordered state: y_subl0 == y_subl1 == [0.4, 0.6].
+    let gm_a2: f64 = eval_gm(sys, idx_a2, t, p, [0.4, 0.6, 1.0])
+    let gm_b2_dis: f64 = eval_gm(sys, idx_b2, t, p, [0.4, 0.6, 0.4, 0.6, 1.0])
+    assert approx_rel(gm_b2_dis, gm_a2, 1.0e-12, 1.0e-10)
+
+    // Ordered state: Al prefers sublattice 0, Ni prefers sublattice 1 -> lower GM!
+    let gm_b2_ord: f64 = eval_gm(sys, idx_b2, t, p, [0.9, 0.1, 0.1, 0.9, 1.0])
+    let gm_a2_eq: f64 = eval_gm(sys, idx_a2, t, p, [0.5, 0.5, 1.0])
+    assert gm_b2_ord < gm_a2_eq
+}
+
+// ---------------------------------------------------------------------------
+// 4. :Y 2-Sublattice Ionic Liquid + :G Ideal Gas RTLNP Pressure Dependence
+// ---------------------------------------------------------------------------
+
+test "ionic liquid :Y nonlinear stoichiometry and ideal gas :G RTLNP pressure dependence" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT VA   VACUUM         0.0     0.0   0.0 !
+    ELEMENT FE   BCC_A2         55.845  0.0   0.0 !
+    ELEMENT O    GAS            15.999  0.0   0.0 !
+
+    SPECIES FE+2  FE1/+2 !
+    SPECIES O-2   O1/-2 !
+    SPECIES O2    O2 !
+
+    TYPE_DEFINITION % SEQ * !
+
+    PHASE IONIC_LIQ:Y % 2 1 1 !
+    CONSTITUENT IONIC_LIQ:Y :FE+2:O-2,VA: !
+
+    PARAMETER G(IONIC_LIQ,FE+2:O-2;0) 298.15 -250000.0 - 40.0*T; 6000 N !
+    PARAMETER G(IONIC_LIQ,FE+2:VA;0) 298.15 -10000.0 - 20.0*T; 6000 N !
+    PARAMETER L(IONIC_LIQ,FE+2:O-2,VA;0) 298.15 -15000.0; 6000 N !
+
+    PHASE GAS:G % 1 1.0 !
+    CONSTITUENT GAS:G :O2: !
+    PARAMETER G(GAS,O2;0) 298.15 -1000.0 - 205.0*T + RTLNP#; 6000 N !
+    """
+
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: CompiledSystem = compile_system(db, ["FE", "O", "VA"], .None)?
+    let .Some(il_idx) = sys.find_phase_idx("IONIC_LIQ") else {
+        assert false
+        return ()
+    }
+    let .Some(gas_idx) = sys.find_phase_idx("GAS") else {
+        assert false
+        return ()
+    }
+
+    // Ionic liquid: Q = 2 * y_Fe2+, P = 2 * y_O2- + Q * y_VA = 2 * (y_O2- + y_VA).
+    // At y = [1.0, 0.4, 0.6]: Q = 2.0, P = 2.0, n_Fe = P * 1.0 = 2.0, n_O = Q * 0.4 = 0.8, moles_fu = 2.8.
+    let y_il: Vec<f64> = [1.0, 0.4, 0.6]
+    let d_il: PhaseDerivs = eval_phase_derivs(sys, il_idx, 1800.0, P0_REF, y_il)
+    assert approx_eq(d_il.moles_fu, 2.8, 1.0e-12)
+    assert approx_eq(d_il.stoich_n[0], 2.0, 1.0e-12)
+    assert approx_eq(d_il.stoich_n[1], 0.8, 1.0e-12)
+
+    // Verify grad_y against central finite differences.
+    let h: f64 = 1.0e-6
+    for i in 0..3 {
+        let yp: Vec<f64> = clone_vec(y_il)
+        let ym: Vec<f64> = clone_vec(y_il)
+        yp[i] += h
+        ym[i] -= h
+        let fd: f64 = (eval_g_fu(sys, il_idx, 1800.0, P0_REF, yp) - eval_g_fu(sys, il_idx, 1800.0, P0_REF, ym)) / (2.0 * h)
+        assert approx_rel(d_il.grad_y[i], fd, 1.0e-6, 1.0e-5)
+    }
+
+    // Gas RTLNP: GM(10*P0) - GM(P0) = (R * T * ln(10)) / 2 (O2 has 2 atoms per molecule).
+    let t_gas: f64 = 1000.0
+    let gm1: f64 = eval_gm(sys, gas_idx, t_gas, P0_REF, [1.0])
+    let gm10: f64 = eval_gm(sys, gas_idx, t_gas, 10.0 * P0_REF, [1.0])
+    let expected_shift: f64 = (ferrocal.R_GAS * t_gas * 10.0f64.ln()) / 2.0
+    assert approx_rel(gm10 - gm1, expected_shift, 1.0e-12, 1.0e-9)
+
+    let tp_gas: ThermalProps = eval_thermal_props(sys, gas_idx, t_gas, P0_REF, [1.0])
+    let expected_vm: f64 = (ferrocal.R_GAS * t_gas / P0_REF) / 2.0
+    assert approx_rel(tp_gas.vm, expected_vm, 1.0e-12, 1.0e-12)
+}
+
+// ---------------------------------------------------------------------------
+// 5. :A Aqueous Bradley-Pitzer NaCl-H2O
+// ---------------------------------------------------------------------------
+
+test "aqueous Bradley-Pitzer NaCl-H2O A_phi, ionic strength, a_w, and gamma_pm" {
+    let a298: f64 = eval_a_phi(298.15, P0_REF)
+    assert approx_eq(a298, 0.3915, 0.002)
+
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT H    GAS            1.00794 0.0   0.0 !
+    ELEMENT O    GAS            15.9994 0.0   0.0 !
+    ELEMENT NA   BCC_A2         22.9898 0.0   0.0 !
+    ELEMENT CL   GAS            35.4527 0.0   0.0 !
+
+    SPECIES H2O   H2O1 !
+    SPECIES NA+1  NA1/+1 !
+    SPECIES CL-1  CL1/-1 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE AQUEOUS:A % 1 1.0 !
+    CONSTITUENT AQUEOUS:A :H2O,NA+1,CL-1: !
+
+    PARAMETER G(AQUEOUS,H2O;0) 298.15 -237140.0 - 70.0*T; 600 N !
+    PARAMETER G(AQUEOUS,NA+1;0) 298.15 -261881.0 - 59.0*T; 600 N !
+    PARAMETER G(AQUEOUS,CL-1;0) 298.15 -131290.0 - 56.0*T; 600 N !
+    PARAMETER B0(AQUEOUS,NA+1,CL-1;0) 298.15 +0.0765; 600 N !
+    PARAMETER B1(AQUEOUS,NA+1,CL-1;0) 298.15 +0.2664; 600 N !
+    PARAMETER C0(AQUEOUS,NA+1,CL-1;0) 298.15 +0.00127; 600 N !
+    """
+
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: CompiledSystem = compile_system(db, ["H", "O", "NA", "CL"], .None)?
+    let .Some(aq_idx) = sys.find_phase_idx("AQUEOUS") else {
+        assert false
+        return ()
+    }
+
+    // 1.0 mol/kg NaCl solution.
+    let m_nacl: f64 = 1.0
+    let n_w: f64 = 1.0 / WATER_MOLAR_MASS_KG
+    let n_tot: f64 = n_w + 2.0 * m_nacl
+    let y: Vec<f64> = [n_w / n_tot, m_nacl / n_tot, m_nacl / n_tot]
+
+    let (ionic_s, a_w, gamma_pm) = eval_aqueous_diagnostics(sys, aq_idx, 298.15, P0_REF, y)
+    assert approx_eq(ionic_s, 1.0, 1.0e-9)
+    // Experimental NaCl 1.0 m at 298.15 K: a_w ~ 0.9669, gamma_+- ~ 0.657.
+    assert a_w > 0.95 && a_w < 0.98
+    assert gamma_pm > 0.60 && gamma_pm < 0.72
+}
+
+// ---------------------------------------------------------------------------
+// 6. MQMQA SUBQ Quadruplet Energy & Derivatives
+// ---------------------------------------------------------------------------
+
+test "MQMQA SUBQ quadruplet energy and HyperDual gradient match finite differences" {
+    let db: ferrocal.tdb.TdbDatabase = ferrocal.tdb.TdbDatabase.new()
+    db.elements.push(ferrocal.tdb.ElementDef { name: "LI", ref_state: "BCC", mass: 6.941, h298: 0.0, s298: 0.0 })
+    db.elements.push(ferrocal.tdb.ElementDef { name: "NA", ref_state: "BCC", mass: 22.99, h298: 0.0, s298: 0.0 })
+    db.elements.push(ferrocal.tdb.ElementDef { name: "F", ref_state: "GAS", mass: 18.998, h298: 0.0, s298: 0.0 })
+
+    let e_lif: u64 = db.expr_pool.const_node(-600000.0)
+    let e_naf: u64 = db.expr_pool.const_node(-570000.0)
+    let e_xs: u64 = db.expr_pool.const_node(-12000.0)
+
+    let mq: ferrocal.tdb.MqmqaPhaseDef = ferrocal.tdb.MqmqaPhaseDef {
+        is_subq: true,
+        cation_groups: [1, 1],
+        anion_groups: [1],
+        pairs: [
+            ferrocal.tdb.MqmqaPairDef {
+                cation: "LI",
+                anion: "F",
+                zeta: 6.0,
+                stoichiometry: [1.0, 1.0],
+                body: ferrocal.tdb.PiecewiseExpr { branches: [ferrocal.tdb.PiecewiseBranch { t_min: 298.15, t_max: 3000.0, expr_id: e_lif }] }
+            },
+            ferrocal.tdb.MqmqaPairDef {
+                cation: "NA",
+                anion: "F",
+                zeta: 6.0,
+                stoichiometry: [1.0, 1.0],
+                body: ferrocal.tdb.PiecewiseExpr { branches: [ferrocal.tdb.PiecewiseBranch { t_min: 298.15, t_max: 3000.0, expr_id: e_naf }] }
+            }
+        ],
+        quadruplets: [
+            ferrocal.tdb.MqmqaQuadruplet { cations: ["LI", "LI"], anions: ["F", "F"], coordinations: [6.0, 6.0, 6.0, 6.0] },
+            ferrocal.tdb.MqmqaQuadruplet { cations: ["LI", "NA"], anions: ["F", "F"], coordinations: [6.0, 6.0, 6.0, 6.0] },
+            ferrocal.tdb.MqmqaQuadruplet { cations: ["NA", "NA"], anions: ["F", "F"], coordinations: [6.0, 6.0, 6.0, 6.0] }
+        ],
+        excess_terms: [
+            ferrocal.tdb.MqmqaExcessTerm {
+                mixing_code: "G",
+                cations: ["LI", "NA"],
+                anions: ["F", "F"],
+                exponents: [0, 0],
+                additional_constituents: [],
+                additional_exponent: 0,
+                expr_id: e_xs
+            }
+        ]
+    }
+
+    db.phases.push(ferrocal.tdb.PhaseDef {
+        name: "SALT_LIQ",
+        type_defs: "%",
+        model_hint: ferrocal.tdb.ModelHint.MqmqaSubq,
+        site_ratios: [1.0, 1.0],
+        constituents: [["LI", "NA"], ["F"]],
+        magnetic_afm: 0.0,
+        magnetic_p: 0.0,
+        has_magnetic: false,
+        disordered_part: .None,
+        never_disorder: false,
+        mqmqa: .Some(move mq)
+    })
+
+    let sys: CompiledSystem = compile_system(db, ["LI", "NA", "F"], .None)?
+    let .Some(s_idx) = sys.find_phase_idx("SALT_LIQ") else {
+        assert false
+        return ()
+    }
+    assert sys.phases[s_idx].dof == 3
+
+    let y: Vec<f64> = [0.25, 0.50, 0.25]
+    let t: f64 = 1100.0
+    let d: PhaseDerivs = eval_phase_derivs(sys, s_idx, t, P0_REF, y)
+    assert d.moles_fu > 0.0
+
+    let h: f64 = 1.0e-6
+    for i in 0..3 {
+        let yp: Vec<f64> = clone_vec(y)
+        let ym: Vec<f64> = clone_vec(y)
+        yp[i] += h
+        ym[i] -= h
+        let fd: f64 = (eval_g_fu(sys, s_idx, t, P0_REF, yp) - eval_g_fu(sys, s_idx, t, P0_REF, ym)) / (2.0 * h)
+        assert approx_rel(d.grad_y[i], fd, 1.0e-6, 1.0e-4)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. CustomEnergyExpr (add_phase_energy_expr + clear_phase_energy_exprs)
+// ---------------------------------------------------------------------------
+
+test "CustomEnergyExpr shifts energy and gradient exactly and clears cleanly" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT A    FCC_A1         10.0    0.0   0.0 !
+    ELEMENT B    FCC_A1         20.0    0.0   0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE LIQ % 1 1.0 !
+    CONSTITUENT LIQ :A,B: !
+    PARAMETER G(LIQ,A;0) 298.15 -1000.0 - 5.0*T; 3000 N !
+    PARAMETER G(LIQ,B;0) 298.15 -2000.0 - 6.0*T; 3000 N !
+    """
+
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: CompiledSystem = compile_system(db, ["A", "B"], .None)?
+    let .Some(idx) = sys.find_phase_idx("LIQ") else {
+        assert false
+        return ()
+    }
+
+    let y: Vec<f64> = [0.3, 0.7]
+    let t: f64 = 1000.0
+    let base: PhaseDerivs = eval_phase_derivs(sys, idx, t, P0_REF, y)
+
+    // Inject Delta G = 5000 * y0 * y[1] + 2.5 * T * y0^2
+    let _cid: u64 = sys.add_phase_energy_expr("LIQ", "5000 * y0 * y[1] + 2.5 * T * y0^2", "extra_mix")?
+    let shifted: PhaseDerivs = eval_phase_derivs(sys, idx, t, P0_REF, y)
+
+    let expected_dg: f64 = 5000.0 * 0.3 * 0.7 + 2.5 * t * 0.3 * 0.3
+    let expected_dgrad0: f64 = 5000.0 * 0.7 + 5.0 * t * 0.3
+    let expected_dgrad1: f64 = 5000.0 * 0.3
+
+    assert approx_rel(shifted.g_fu - base.g_fu, expected_dg, 1.0e-12, 1.0e-9)
+    assert approx_rel(shifted.grad_y[0] - base.grad_y[0], expected_dgrad0, 1.0e-12, 1.0e-9)
+    assert approx_rel(shifted.grad_y[1] - base.grad_y[1], expected_dgrad1, 1.0e-12, 1.0e-9)
+
+    sys.clear_phase_energy_exprs("LIQ")?
+    let restored: PhaseDerivs = eval_phase_derivs(sys, idx, t, P0_REF, y)
+    assert approx_eq(restored.g_fu, base.g_fu, 1.0e-12)
+}
+
+// ---------------------------------------------------------------------------
+// 8. DICTRA Atomic Mobility (MQ / MF) + Endmember Reference GM
+// ---------------------------------------------------------------------------
+
+test "DICTRA MQ and MF atomic mobility and endmember reference GM" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT VA   VACUUM         0.0     0.0   0.0 !
+    ELEMENT FE   BCC_A2         55.845  0.0   0.0 !
+    ELEMENT NI   FCC_A1         58.693  0.0   0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE FCC_A1 % 2 1 1 !
+    CONSTITUENT FCC_A1 :FE,NI:VA: !
+
+    PARAMETER G(FCC_A1,FE:VA;0) 298.15 -10000.0; 3000 N !
+    PARAMETER G(FCC_A1,NI:VA;0) 298.15 -20000.0; 3000 N !
+    PARAMETER L(FCC_A1,FE,NI:VA;0) 298.15 -8000.0; 3000 N !
+    PARAMETER MQ(FCC_A1&FE,FE:VA;0) 298.15 -286000.0; 3000 N !
+    PARAMETER MQ(FCC_A1&FE,NI:VA;0) 298.15 -270000.0; 3000 N !
+    PARAMETER MF(FCC_A1&FE,FE:VA;0) 298.15 -80.0*T; 3000 N !
+    PARAMETER MF(FCC_A1&FE,NI:VA;0) 298.15 -75.0*T; 3000 N !
+    """
+
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: CompiledSystem = compile_system(db, ["FE", "NI", "VA"], .None)?
+    let .Some(idx) = sys.find_phase_idx("FCC_A1") else {
+        assert false
+        return ()
+    }
+
+    let t: f64 = 1200.0
+    let y: Vec<f64> = [0.6, 0.4, 1.0]
+    let mob_opt: Option<f64> = eval_phase_mobility(sys, idx, "FE", t, P0_REF, y)
+    let .Some(mob) = mob_opt else {
+        assert false
+        return ()
+    }
+
+    let rt: f64 = ferrocal.R_GAS * t
+    let q_expected: f64 = 0.6 * (-286000.0 - 80.0 * t) + 0.4 * (-270000.0 - 75.0 * t)
+    let mob_expected: f64 = (1.0 / rt) * (q_expected / rt).exp()
+    assert approx_rel(mob, mob_expected, 1.0e-12, 1.0e-30)
+
+    // Endmember reference GM: 0.6 * (-10000) + 0.4 * (-20000) = -14000 (no ideal mixing, no L0).
+    let gm_ref: f64 = eval_endmember_ref_gm(sys, idx, t, P0_REF, y)
+    assert approx_eq(gm_ref, -14000.0, 1.0e-10)
+}

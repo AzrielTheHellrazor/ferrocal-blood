@@ -1,0 +1,1203 @@
+namespace ferrocal_cli
+
+/// Structured CLI error distinguishing usage, I/O, and calculation failures.
+pub enum CliError {
+    Usage(str)
+    Io(str)
+    Calc(str)
+}
+
+/// Returns the human-readable error message.
+pub fn CliError.message(e: CliError) -> str {
+    match e {
+        .Usage(m) => m.clone()
+        .Io(m) => m.clone()
+        .Calc(m) => m.clone()
+    }
+}
+
+/// Returns the process exit code corresponding to the error kind.
+pub fn CliError.exit_code(e: CliError) -> u8 {
+    match e {
+        .Usage(_) => 2
+        .Io(_) => 1
+        .Calc(_) => 1
+    }
+}
+
+/// Parsed optional CLI flags shared across subcommands.
+pub struct CliOptions {
+    pub pressure: f64
+    pub phases: Option<Vec<str>>
+    pub pdens: u64
+    pub iters: u64
+    pub model: str
+    pub alpha: f64
+}
+
+/// Returns default CLI optional flag values.
+pub fn CliOptions.default() -> CliOptions {
+    CliOptions {
+        pressure: ferrocal.P_STD,
+        phases: .None,
+        pdens: 40,
+        iters: 20,
+        model: "scheil",
+        alpha: 0.1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Numeric, Timing & String Formatting Helpers (Zero-Cap, Pure)
+// ---------------------------------------------------------------------------
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn pow10_u64(exp: u64) -> u64 {
+    let acc: u64 = 1
+    for _ in 0..exp {
+        acc *= 10
+    }
+    acc
+}
+
+/// Converts a nanosecond duration to milliseconds.
+pub fn ns_to_ms(ns: u64) -> f64 {
+    ns.to_f64() / 1000000.0
+}
+
+/// Returns elapsed wall-clock milliseconds between two `std.perf.now_ns()` ticks.
+pub fn elapsed_ms(start_ns: u64, end_ns: u64) -> f64 {
+    if end_ns >= start_ns {
+        ns_to_ms(end_ns - start_ns)
+    } else {
+        0.0
+    }
+}
+
+/// Formats a floating-point value in scientific notation with `decimals` fractional digits.
+pub fn fmt_sci(v: f64, decimals: u64) -> str {
+    if std.f64.is_nan(v) {
+        return "NaN"
+    }
+    if !v.is_finite() {
+        return if v < 0.0 { "-inf" } else { "inf" }
+    }
+    let d: u64 = min_u64(decimals, 9)
+    if v == 0.0 {
+        let bz: std.text.Builder = std.text.Builder.new()
+        bz.push_byte('0')
+        if d > 0 {
+            bz.push_byte('.')
+            for _ in 0..d {
+                bz.push_byte('0')
+            }
+        }
+        bz.push_str("e+0")
+        return bz.finish()
+    }
+    let neg: bool = v < 0.0
+    let av: f64 = v.abs()
+    let exp_f: f64 = std.f64.floor(std.f64.log10(av))
+    let exp_i: i64 = exp_f.to_i64()
+    let mant: f64 = av / std.f64.pow(10.0, exp_i.to_f64())
+    if mant >= 10.0 {
+        mant = mant / 10.0
+        exp_i += 1
+    } else if mant < 1.0 {
+        mant = mant * 10.0
+        exp_i -= 1
+    }
+    let scale_u: u64 = pow10_u64(d)
+    let rounded: u64 = (mant * scale_u.to_f64() + 0.5).floor().to_u64()
+    if rounded >= 10 * scale_u {
+        rounded = scale_u
+        exp_i += 1
+    }
+    let whole: u64 = rounded / scale_u
+    let frac: u64 = rounded % scale_u
+
+    let b: std.text.Builder = std.text.Builder.new()
+    if neg {
+        b.push_byte('-')
+    }
+    b.push_u64(whole)
+    if d > 0 {
+        b.push_byte('.')
+        let div: u64 = scale_u / 10
+        let rem: u64 = frac
+        while div > 0 {
+            let digit: u64 = rem / div
+            b.push_byte((48 + digit).to_u8())
+            rem = rem % div
+            div /= 10
+        }
+    }
+    b.push_byte('e')
+    if exp_i >= 0 {
+        b.push_byte('+')
+        b.push_u64(exp_i.to_u64())
+    } else {
+        b.push_byte('-')
+        b.push_u64((-exp_i).to_u64())
+    }
+    b.finish()
+}
+
+/// Formats a floating-point value in fixed-point notation, falling back to scientific notation for extreme magnitudes.
+pub fn fmt_fixed(v: f64, decimals: u64) -> str {
+    if std.f64.is_nan(v) {
+        return "NaN"
+    }
+    if !v.is_finite() {
+        return if v < 0.0 { "-inf" } else { "inf" }
+    }
+    let d: u64 = min_u64(decimals, 8)
+    let av: f64 = v.abs()
+    if av >= 1.0e15 / pow10_u64(d).to_f64() {
+        return fmt_sci(v, 3)
+    }
+    let scale_u: u64 = pow10_u64(d)
+    let scaled: u64 = (av * scale_u.to_f64() + 0.5).floor().to_u64()
+    let whole: u64 = scaled / scale_u
+    let frac: u64 = scaled % scale_u
+    let b: std.text.Builder = std.text.Builder.new()
+    if v < 0.0 && scaled > 0 {
+        b.push_byte('-')
+    }
+    b.push_u64(whole)
+    if d > 0 {
+        b.push_byte('.')
+        let div: u64 = scale_u / 10
+        let rem: u64 = frac
+        while div > 0 {
+            let digit: u64 = rem / div
+            b.push_byte((48 + digit).to_u8())
+            rem = rem % div
+            div /= 10
+        }
+    }
+    b.finish()
+}
+
+/// Formats a floating-point value automatically using fixed or scientific notation.
+pub fn fmt_auto(v: f64) -> str {
+    if std.f64.is_nan(v) || !v.is_finite() || v == 0.0 {
+        return fmt_fixed(v, 4)
+    }
+    let av: f64 = v.abs()
+    if av < 1.0e-3 || av >= 1.0e7 {
+        fmt_sci(v, 3)
+    } else if av >= 1000.0 {
+        fmt_fixed(v, 2)
+    } else {
+        fmt_fixed(v, 4)
+    }
+}
+
+/// Formats a slice/vector of floats as `[v0, v1, ...]`.
+pub fn format_f64_vec(vals: Vec<f64>, decimals: u64) -> str {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_byte('[')
+    for i in 0..vals.len() {
+        if i > 0 {
+            b.push_str(", ")
+        }
+        b.push_str(fmt_fixed(vals[i], decimals))
+    }
+    b.push_byte(']')
+    b.finish()
+}
+
+/// Returns a concise human-readable label for a database phase `ModelHint`.
+pub fn model_hint_label(hint: ferrocal.tdb.ModelHint) -> str {
+    match hint {
+        .Substitutional => "CEF"
+        .IonicLiquid2SL => "IonicLiquid2SL"
+        .IonicSolid => "IonicSolid"
+        .Gas => "Gas"
+        .Aqueous => "Aqueous"
+        .MqmqaSubg => "MQMQA-SUBG"
+        .MqmqaSubq => "MQMQA-SUBQ"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure CLI Argument & CSV Parsing Helpers (Zero-Cap)
+// ---------------------------------------------------------------------------
+
+/// Splits a comma-separated string into trimmed non-empty tokens.
+pub fn parse_csv_str(raw: str) -> Vec<str> {
+    let parts: Vec<str> = raw.split(",")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let tok: str = parts[i].trim()
+        if !tok.is_empty() {
+            out.push(tok)
+        }
+    }
+    out
+}
+
+/// Parses a single finite `f64` CLI argument with a descriptive error label.
+pub fn parse_f64_arg(label: str, raw: str) -> f64 fails { CliError } {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        fail .Usage("empty value for $label")
+    }
+    let val: f64 = match try std.num.parse_f64(trimmed) {
+        .Ok(v) => v
+        .Err(_) => fail .Usage("invalid float '$trimmed' for $label")
+    }
+    if !val.is_finite() {
+        fail .Usage("non-finite float '$trimmed' for $label")
+    }
+    val
+}
+
+/// Parses a single `u64` CLI argument with a descriptive error label.
+pub fn parse_u64_arg(label: str, raw: str) -> u64 fails { CliError } {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        fail .Usage("empty value for $label")
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(trimmed)
+    match parsed {
+        .Some(v) => v
+        .None => fail .Usage("invalid integer '$trimmed' for $label")
+    }
+}
+
+/// Parses a comma-separated list of finite `f64` values.
+pub fn parse_csv_f64(raw: str) -> Vec<f64> fails { CliError } {
+    let parts: Vec<str> = raw.split(",")
+    let out: Vec<f64> = []
+    for i in 0..parts.len() {
+        let tok: str = parts[i].trim()
+        if !tok.is_empty() {
+            let v: f64 = parse_f64_arg("csv float", tok)?
+            out.push(v)
+        }
+    }
+    if out.is_empty() {
+        fail .Usage("expected non-empty comma-separated float list")
+    }
+    out
+}
+
+/// Validates and normalizes a mole-fraction vector to sum to 1.0.
+pub fn normalize_comp_csv(raw_x: Vec<f64>, n_comps: u64) -> Vec<f64> fails { CliError } {
+    if raw_x.len() != n_comps {
+        fail .Usage("composition count (${raw_x.len()}) does not match component count ($n_comps)")
+    }
+    let sum: f64 = 0.0
+    for i in 0..raw_x.len() {
+        if raw_x[i] < 0.0 || !raw_x[i].is_finite() {
+            fail .Usage("composition entries must be finite and non-negative")
+        }
+        sum += raw_x[i]
+    }
+    if sum <= 1.0e-15 {
+        fail .Usage("composition must sum to a positive value")
+    }
+    let out: Vec<f64> = Vec.with_capacity(n_comps)
+    for i in 0..n_comps {
+        out.push(raw_x[i] / sum)
+    }
+    out
+}
+
+/// Parses optional `--P`, `--phases`, `--pdens`, `--iters`, `--model`, `--alpha` flags.
+pub fn parse_opt_flags(args: Vec<str>, start_idx: u64) -> CliOptions fails { CliError } {
+    let opts: CliOptions = CliOptions.default()
+    let i: u64 = start_idx
+    while i < args.len() {
+        let flag: str = args[i].clone()
+        if i + 1 >= args.len() {
+            fail .Usage("missing value for flag '$flag'")
+        }
+        let val: str = args[i + 1].clone()
+        if flag == "--P" || flag == "-P" || flag == "--pressure" {
+            let p_val: f64 = parse_f64_arg("--P", val)?
+            if p_val <= 0.0 {
+                fail .Usage("--P must be > 0 Pa")
+            }
+            opts.pressure = p_val
+        } else if flag == "--phases" {
+            let phs: Vec<str> = parse_csv_str(val)
+            if phs.is_empty() {
+                fail .Usage("--phases must contain at least one phase name")
+            }
+            opts.phases = .Some(phs)
+        } else if flag == "--pdens" {
+            let pd: u64 = parse_u64_arg("--pdens", val)?
+            if pd < 2 {
+                fail .Usage("--pdens must be >= 2")
+            }
+            opts.pdens = pd
+        } else if flag == "--iters" {
+            let it: u64 = parse_u64_arg("--iters", val)?
+            if it < 1 {
+                fail .Usage("--iters must be >= 1")
+            }
+            opts.iters = it
+        } else if flag == "--model" {
+            opts.model = std.text.ascii_lower_str(val.trim())
+        } else if flag == "--alpha" {
+            let a_val: f64 = parse_f64_arg("--alpha", val)?
+            if a_val < 0.0 {
+                fail .Usage("--alpha must be >= 0")
+            }
+            opts.alpha = a_val
+        } else {
+            fail .Usage("unknown flag '$flag'")
+        }
+        i += 2
+    }
+    opts
+}
+
+/// Converts CLI `--model` and `--alpha` into a `ferro_scheil.BackDiffusionModel`.
+pub fn parse_scheil_model(name: str, alpha: f64) -> ferro_scheil.BackDiffusionModel fails { CliError } {
+    let key: str = std.text.ascii_lower_str(name.trim())
+    if key == "scheil" || key == "gulliver" {
+        .GulliverScheil
+    } else if key == "lever" || key == "equilibrium" || key == "eq" {
+        .Equilibrium
+    } else if key == "ck" || key == "clyne-kurz" || key == "clyne_kurz" {
+        .ClyneKurz(alpha)
+    } else if key == "ohnaka" || key == "ohnaka-plate" || key == "ohnaka_plate" {
+        .OhnakaPlate(alpha)
+    } else if key == "ohnaka-columnar" || key == "ohnaka_columnar" {
+        .OhnakaColumnar(alpha)
+    } else if key == "bf" || key == "brody-flemings" || key == "brody_flemings" {
+        .BrodyFlemings(alpha)
+    } else {
+        fail .Usage("unknown solidification model '$name' (expected scheil|lever|ck|ohnaka)")
+    }
+}
+
+priv fn make_solver_opts(pdens: u64) -> ferrocal.solver.SolverOptions {
+    let base: ferrocal.solver.SolverOptions = ferrocal.solver.SolverOptions.default()
+    ferrocal.solver.SolverOptions { pdens: pdens, ..base }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Output Report Formatters (Zero-Cap)
+// ---------------------------------------------------------------------------
+
+/// Returns the CLI usage summary text.
+pub fn format_usage() -> str {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("ferrocal-blood 0.1.0 - Pure-Blood CALPHAD, Scheil, ESPEI, and KWN CLI\n\n")
+    b.push_str("Usage:\n")
+    b.push_str("  ferrocal-blood help | --help | -h | --version\n")
+    b.push_str("  ferrocal-blood info <tdb_or_dat_path>\n")
+    b.push_str("  ferrocal-blood eq <tdb_or_dat_path> <comps_csv> <T_K> <x_csv> [--P <Pa>] [--phases <csv>] [--pdens <n>]\n")
+    b.push_str("  ferrocal-blood liquidus <tdb_or_dat_path> <comps_csv> <liquid_phase> <x_csv> <t_min> <t_max> [--P <Pa>]\n")
+    b.push_str("  ferrocal-blood map <tdb_or_dat_path> <comps_csv> <t_min> <t_max> <n_t> <n_x> [--P <Pa>] [--phases <csv>]\n")
+    b.push_str("  ferrocal-blood scheil <tdb_or_dat_path> <comps_csv> <liquid_phase> <x_csv> <min_t> <step_t> [--model scheil|lever|ck|ohnaka] [--alpha <f>]\n")
+    b.push_str("  ferrocal-blood bench <tdb_or_dat_path> <comps_csv> <T_K> <x_csv> [--iters <n>] [--phases <csv>] [--pdens <n>]\n")
+    b.push_str("  ferrocal-blood selftest\n")
+    b.finish()
+}
+
+/// Formats the database summary for `info`.
+pub fn format_db_info(db: ferrocal.tdb.TdbDatabase, path: str, parse_ms: f64) -> str {
+    let b: std.text.Builder = std.text.Builder.new()
+    let el_names: Vec<str> = db.element_names()
+    b.push_str("Database: $path\n")
+    b.push_str("Parse time: ${fmt_fixed(parse_ms, 3)} ms\n")
+    b.push_str("Elements (${db.elements.len()}): ${std.text.join(el_names, ", ")}\n")
+    b.push_str("Species (${db.species.len()})\n")
+    b.push_str("Functions (${db.functions.len()})\n")
+    b.push_str("Parameters (${db.parameters.len()})\n")
+    b.push_str("Phases (${db.phases.len()}):\n")
+    for i in 0..db.phases.len() {
+        let label: str = model_hint_label(db.phases[i].model_hint)
+        b.push_str("  - ${db.phases[i].name} [$label]\n")
+    }
+    b.finish()
+}
+
+/// Formats a converged/unconverged equilibrium result for `eq`.
+pub fn format_equilibrium_report(
+    elements: Vec<str>,
+    eq: ferrocal.solver.EquilibriumResult,
+    elapsed_ms_val: f64
+) -> str {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("Equilibrium Result\n")
+    b.push_str("  T            : ${fmt_fixed(eq.temperature, 3)} K\n")
+    b.push_str("  P            : ${fmt_fixed(eq.pressure, 2)} Pa\n")
+    b.push_str("  GM           : ${fmt_fixed(eq.gm, 4)} J/mol\n")
+    b.push_str("  HM           : ${fmt_fixed(eq.hm, 4)} J/mol\n")
+    b.push_str("  SM           : ${fmt_fixed(eq.sm, 6)} J/(mol*K)\n")
+    b.push_str("  CPM          : ${fmt_fixed(eq.cpm, 6)} J/(mol*K)\n")
+    b.push_str("  VM           : ${fmt_auto(eq.vm)} m3/mol\n")
+    b.push_str("  kkt_residual : ${fmt_sci(eq.kkt_residual, 3)}\n")
+    b.push_str("  converged    : ${eq.converged}\n")
+    b.push_str("  iterations   : ${eq.iterations}\n")
+    b.push_str("  elapsed      : ${fmt_fixed(elapsed_ms_val, 3)} ms\n")
+    b.push_str("Chemical potentials (mu, J/mol):\n")
+    let n_mu: u64 = min_u64(elements.len(), eq.mu.len())
+    for i in 0..n_mu {
+        b.push_str("  mu(${elements[i]}) = ${fmt_fixed(eq.mu[i], 4)}\n")
+    }
+    b.push_str("Active phases (${eq.phases.len()}):\n")
+    for i in 0..eq.phases.len() {
+        let ph_name: str = eq.phases[i].phase_name.clone()
+        let comp_s: str = format_f64_vec(eq.phases[i].composition, 5)
+        b.push_str("  - $ph_name: frac=${fmt_fixed(eq.phases[i].fraction, 6)}, GM=${fmt_fixed(eq.phases[i].gm, 3)}, x=$comp_s\n")
+    }
+    b.finish()
+}
+
+/// Formats a liquidus temperature search report for `liquidus`.
+pub fn format_liquidus_report(liq: ferrocal.solver.LiquidusResult, elapsed_ms_val: f64) -> str {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("Liquidus Result\n")
+    b.push_str("  liquid_phase : ${liq.phase_name}\n")
+    b.push_str("  T_liquidus   : ${fmt_fixed(liq.temperature, 3)} K\n")
+    b.push_str("  converged    : ${liq.converged}\n")
+    b.push_str("  elapsed      : ${fmt_fixed(elapsed_ms_val, 3)} ms\n")
+    b.push_str("Active phases at liquidus (${liq.equilibrium.phases.len()}):\n")
+    for i in 0..liq.equilibrium.phases.len() {
+        let nm: str = liq.equilibrium.phases[i].phase_name.clone()
+        let fr: str = fmt_fixed(liq.equilibrium.phases[i].fraction, 6)
+        let cs: str = format_f64_vec(liq.equilibrium.phases[i].composition, 5)
+        b.push_str("  - $nm: frac=$fr, x=$cs\n")
+    }
+    b.finish()
+}
+
+/// Formats a binary or ternary phase-map summary for `map`.
+pub fn format_map_report(res: ferrocal.solver.MapResult, elapsed_ms_val: f64) -> str {
+    let total_pts: u64 = res.points.len()
+    let conv_pts: u64 = 0
+    for i in 0..total_pts {
+        if res.points[i].result.converged {
+            conv_pts += 1
+        }
+    }
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("Phase Map Result\n")
+    b.push_str("  kind             : ${res.kind}\n")
+    b.push_str("  total_points     : $total_pts\n")
+    b.push_str("  converged_points : $conv_pts\n")
+    b.push_str("  tie_lines        : ${res.tie_lines.len()}\n")
+    b.push_str("  zpf_segments     : ${res.zpf_segments.len()}\n")
+    b.push_str("  elapsed          : ${fmt_fixed(elapsed_ms_val, 3)} ms\n")
+    b.finish()
+}
+
+/// Formats a solidification simulation report for `scheil`.
+pub fn format_scheil_report(
+    res: ferro_scheil.ScheilResult,
+    crack: ferro_scheil.HotCrackingMetrics,
+    latent: ferro_scheil.LatentHeatCurve,
+    elapsed_ms_val: f64
+) -> str {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("Solidification Result\n")
+    b.push_str("  method            : ${res.method}\n")
+    b.push_str("  beta              : ${fmt_fixed(res.beta, 4)}\n")
+    b.push_str("  converged         : ${res.converged}\n")
+    b.push_str("  steps             : ${res.steps.len()}\n")
+    b.push_str("  T_liquidus        : ${fmt_fixed(res.t_liquidus, 3)} K\n")
+    b.push_str("  T_solidus         : ${fmt_fixed(res.t_solidus, 3)} K\n")
+    b.push_str("  freezing_range    : ${fmt_fixed(res.freezing_range, 3)} K\n")
+    b.push_str("  eutectic_fraction : ${fmt_fixed(res.eutectic_fraction, 6)}\n")
+    b.push_str("  kou_index         : ${fmt_fixed(crack.kou_index, 3)} K\n")
+    b.push_str("  clyne_davies_csc  : ${fmt_fixed(crack.clyne_davies_csc, 4)}\n")
+    b.push_str("  total_latent_heat : ${fmt_fixed(latent.total_latent_heat_j_mol, 2)} J/mol\n")
+    b.push_str("  elapsed           : ${fmt_fixed(elapsed_ms_val, 3)} ms\n")
+    b.push_str("Final solid phases:\n")
+    if !res.steps.is_empty() {
+        let last_idx: u64 = res.steps.len() - 1
+        let n_sol: u64 = res.steps[last_idx].solid_phases.len()
+        for i in 0..n_sol {
+            let nm: str = res.steps[last_idx].solid_phases[i].phase_name.clone()
+            let fr: str = fmt_fixed(res.steps[last_idx].solid_phases[i].fraction, 6)
+            let cs: str = format_f64_vec(res.steps[last_idx].solid_phases[i].composition, 5)
+            b.push_str("  - $nm: frac=$fr, x=$cs\n")
+        }
+    }
+    b.finish()
+}
+
+/// Builds a 21-point compositional sweep for isotherm benchmarking.
+pub fn build_bench_isotherm_grid(n_comps: u64) -> Vec<Vec<f64>> {
+    let grid: Vec<Vec<f64>> = []
+    let n_pts: u64 = 21
+    for k in 0..n_pts {
+        let s: f64 = k.to_f64() / (n_pts - 1).to_f64()
+        if n_comps <= 1 {
+            grid.push([1.0])
+        } else if n_comps == 2 {
+            grid.push([1.0 - s, s])
+        } else {
+            let x: Vec<f64> = Vec.filled(n_comps, 0.0)
+            x[0] = 1.0 - s
+            let share: f64 = s / (n_comps - 1).to_f64()
+            for c in 1..n_comps {
+                x[c] = share
+            }
+            grid.push(x)
+        }
+    }
+    grid
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Cap Built-in Selftest Showcase Across All 4 Libraries
+// ---------------------------------------------------------------------------
+
+priv fn selftest_eutectic_tdb() -> str {
+    """
+    ELEMENT /- ELECTRON_GAS 0.0 0.0 0.0 !
+    ELEMENT VA VACUUM       0.0 0.0 0.0 !
+    ELEMENT A  FCC_A1       26.981539 0.0 0.0 !
+    ELEMENT B  FCC_A1       63.546    0.0 0.0 !
+
+    FUNCTION GHSERA 298.15 -25.0*T*LN(T); 3000 N !
+    FUNCTION GHSERB 298.15 -25.0*T*LN(T); 3000 N !
+    FUNCTION GLIQA  298.15 +10000.0-10.0*T+GHSERA#; 3000 N !
+    FUNCTION GLIQB  298.15 +9000.0-10.0*T+GHSERB#;  3000 N !
+
+    PHASE LIQUID % 1 1.0 !
+      CONSTITUENT LIQUID :A,B: !
+      PARAMETER G(LIQUID,A;0) 298.15 +GLIQA#; 3000 N !
+      PARAMETER G(LIQUID,B;0) 298.15 +GLIQB#; 3000 N !
+
+    PHASE ALPHA % 1 1.0 !
+      CONSTITUENT ALPHA :A,B: !
+      PARAMETER G(ALPHA,A;0) 298.15 +GHSERA#;        3000 N !
+      PARAMETER G(ALPHA,B;0) 298.15 +4500.0+GHSERB#; 3000 N !
+
+    PHASE BETA % 1 1.0 !
+      CONSTITUENT BETA :A,B: !
+      PARAMETER G(BETA,A;0) 298.15 +4500.0+GHSERA#; 3000 N !
+      PARAMETER G(BETA,B;0) 298.15 +GHSERB#;        3000 N !
+    """
+}
+
+priv fn selftest_espei_tdb() -> str {
+    """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT A    FCC_A1         50.0    0.0   0.0 !
+    ELEMENT B    FCC_A1         60.0    0.0   0.0 !
+
+    FUNCTION VV0000 298.15 -10000; 6000 N !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE LIQUID % 1 1.0 !
+    CONSTITUENT LIQUID :A,B: !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :A,B: !
+
+    PARAMETER G(FCC_A1,A;0) 298.15 -25.0*T*LN(T); 6000 N !
+    PARAMETER G(FCC_A1,B;0) 298.15 -25.0*T*LN(T); 6000 N !
+    PARAMETER G(LIQUID,A;0) 298.15 +10000.0 - 10.0*T - 25.0*T*LN(T); 6000 N !
+    PARAMETER G(LIQUID,B;0) 298.15 +14000.0 - 10.0*T - 25.0*T*LN(T); 6000 N !
+    PARAMETER L(LIQUID,A,B;0) 298.15 VV0000; 6000 N !
+    """
+}
+
+priv fn selftest_kwn_tdb() -> str {
+    """
+    ELEMENT /-   ELECTRON_GAS 0.0     0.0 0.0 !
+    ELEMENT A    FCC_A1       26.9815 0.0 0.0 !
+    ELEMENT B    HCP_A3       65.38   0.0 0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :A,B: !
+    PARAMETER G(FCC_A1,A;0) 298.15 -20000.0; 3000 N !
+    PARAMETER G(FCC_A1,B;0) 298.15 -11000.0; 3000 N !
+    PARAMETER L(FCC_A1,A,B;0) 298.15 +11000.0; 3000 N !
+
+    PHASE HCP_A3 % 1 1.0 !
+    CONSTITUENT HCP_A3 :A,B: !
+    PARAMETER G(HCP_A3,A;0) 298.15 -11000.0; 3000 N !
+    PARAMETER G(HCP_A3,B;0) 298.15 -20500.0; 3000 N !
+    PARAMETER L(HCP_A3,A,B;0) 298.15 +10000.0; 3000 N !
+    """
+}
+
+priv fn selftest_diff_tdb() -> str {
+    """
+    ELEMENT /-   ELECTRON_GAS 0.0     0.0 0.0 !
+    ELEMENT A    FCC_A1       26.9815 0.0 0.0 !
+    ELEMENT B    FCC_A1       58.6934 0.0 0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :A,B: !
+    PARAMETER G(FCC_A1,A;0) 298.15 -10000.0; 3000 N !
+    PARAMETER G(FCC_A1,B;0) 298.15 -10000.0; 3000 N !
+    """
+}
+
+priv fn map_ferro_err(e: ferrocal.FerrocalError) -> CliError {
+    .Calc(e.message())
+}
+
+/// Runs a pure zero-capability end-to-end showcase across ferrocal, ferro_scheil, ferro_espei, and ferro_kawin.
+pub fn run_selftest_report() -> str fails { CliError } {
+    let total_t0: u64 = std.perf.now_ns()
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("ferrocal-blood selftest\n")
+    b.push_str("-----------------------\n")
+    let solver_opts: ferrocal.solver.SolverOptions = ferrocal.solver.SolverOptions.default()
+
+    // 1. ferrocal equilibrium + liquidus
+    let t0: u64 = std.perf.now_ns()
+    let db_eut = match try ferrocal.tdb.parse_tdb(selftest_eutectic_tdb()) {
+        .Ok(d) => d
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let sys_eut = match try ferrocal.model.compile_system(db_eut, ["A", "B"], .Some(["LIQUID", "ALPHA", "BETA"])) {
+        .Ok(s) => s
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let eq = match try ferrocal.solver.solve_equilibrium(sys_eut, 800.0, ferrocal.P_STD, [0.7, 0.3], solver_opts) {
+        .Ok(r) => r
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let liq = match try ferrocal.solver.find_liquidus_t(sys_eut, "LIQUID", ferrocal.P_STD, [0.7, 0.3], 400.0, 1400.0, solver_opts) {
+        .Ok(r) => r
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let fc_ms: f64 = elapsed_ms(t0, std.perf.now_ns())
+    b.push_str("[ferrocal]     eq GM=${fmt_fixed(eq.gm, 2)} J/mol, phases=${eq.phases.len()}, conv=${eq.converged}, T_liq=${fmt_fixed(liq.temperature, 2)} K  (${fmt_fixed(fc_ms, 2)} ms)\n")
+
+    // 2. ferro_scheil Gulliver-Scheil vs Lever + Kou hot-cracking index
+    let t1: u64 = std.perf.now_ns()
+    let res_scheil = match try ferro_scheil.simulate_scheil(sys_eut, [0.7, 0.3], "LIQUID", 450.0, 10.0) {
+        .Ok(r) => r
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let res_lever = match try ferro_scheil.simulate_equilibrium_solidification(sys_eut, [0.7, 0.3], "LIQUID", 450.0, 10.0) {
+        .Ok(r) => r
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let crack = ferro_scheil.compute_hot_cracking_metrics(res_scheil)
+    let sc_ms: f64 = elapsed_ms(t1, std.perf.now_ns())
+    b.push_str("[ferro_scheil] scheil_Tsol=${fmt_fixed(res_scheil.t_solidus, 2)} K (eut=${fmt_fixed(res_scheil.eutectic_fraction, 4)}), lever_Tsol=${fmt_fixed(res_lever.t_solidus, 2)} K, Kou=${fmt_fixed(crack.kou_index, 2)} K  (${fmt_fixed(sc_ms, 2)} ms)\n")
+
+    // 3. ferro_espei Stage-1 AICc + Stage-2 BFGS MAP
+    let t2: u64 = std.perf.now_ns()
+    let true_l0: f64 = -15000.0
+    let true_l1: f64 = 4500.0
+    let s1_data: Vec<ferro_espei.ThermochemicalDatum> = []
+    for idx in 1..16 {
+        let xa: f64 = idx.to_f64() / 16.0
+        let xb: f64 = 1.0 - xa
+        let noise: f64 = if (idx % 2) == 0 { 10.0 } else { -10.0 }
+        let hm_mix: f64 = xa * xb * (true_l0 + true_l1 * (xa - xb)) + noise
+        s1_data.push(ferro_espei.ThermochemicalDatum {
+            phase_name: "LIQUID",
+            property: "HM_MIX",
+            temperature: 1200.0,
+            pressure: ferrocal.P_STD,
+            site_fractions: [xa, xb],
+            value: hm_mix,
+            weight: 1.0
+        })
+    }
+    let gen_cfg: ferro_espei.GenerateConfig = ferro_espei.GenerateConfig {
+        max_rk_order: 2,
+        aicc_penalty: 1.0,
+        ridge_lambda: 1.0e-12,
+        t_min: 298.15,
+        t_max: 6000.0,
+        fit_ternary: false
+    }
+    let gen_res = match try ferro_espei.generate_parameters("LIQUID", ["A", "B"], s1_data, gen_cfg) {
+        .Ok(r) => r
+        .Err(e) => fail map_ferro_err(e)
+    }
+
+    let db_espei = match try ferrocal.tdb.parse_tdb(selftest_espei_tdb()) {
+        .Ok(d) => d
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let sys_espei = match try ferrocal.model.compile_system(db_espei, ["A", "B"], .None) {
+        .Ok(s) => s
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let map_l0_true: f64 = -12000.0
+    match try sys_espei.set_param("VV0000", map_l0_true) {
+        .Ok(_) => ()
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let map_ds: ferro_espei.EspeiDataset = ferro_espei.EspeiDataset.empty()
+    let .Some(liq_idx) = sys_espei.find_phase_idx("LIQUID") else {
+        fail .Calc("selftest missing LIQUID phase")
+    }
+    for idx in 1..5 {
+        let xa: f64 = idx.to_f64() / 5.0
+        let xb: f64 = 1.0 - xa
+        let mp = ferrocal.solver.compute_mixing_props(sys_espei, liq_idx, 1500.0, ferrocal.P_STD, [xa, xb])
+        map_ds.thermochemical.push(ferro_espei.ThermochemicalDatum {
+            phase_name: "LIQUID",
+            property: "HM_MIX",
+            temperature: 1500.0,
+            pressure: ferrocal.P_STD,
+            site_fractions: [xa, xb],
+            value: mp.hm_mix,
+            weight: 1.0
+        })
+    }
+    let p_specs: Vec<ferro_espei.ParameterSpec> = [
+        ferro_espei.ParameterSpec {
+            name: "VV0000",
+            initial: -9000.0,
+            prior: .Normal { mean: -12000.0, std: 50000.0 }
+        }
+    ]
+    let lik_cfg: ferro_espei.LikelihoodConfig = ferro_espei.LikelihoodConfig {
+        thermo_sigma: 100.0,
+        ..ferro_espei.LikelihoodConfig.default()
+    }
+    let map_res = match try ferro_espei.optimize_map(mut sys_espei, p_specs, map_ds, lik_cfg, ferro_espei.MapConfig.default()) {
+        .Ok(r) => r
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let es_ms: f64 = elapsed_ms(t2, std.perf.now_ns())
+    b.push_str("[ferro_espei]  AICc_order=${gen_res.selected_rk_order}, L0=${fmt_fixed(gen_res.parameters[0].coeffs[0], 1)}, MAP_L0=${fmt_fixed(map_res.params[0], 1)}, conv=${map_res.converged}  (${fmt_fixed(es_ms, 2)} ms)\n")
+
+    // 4. ferro_kawin KWN precipitation + 1D diffusion
+    let t3: u64 = std.perf.now_ns()
+    let db_kwn = match try ferrocal.tdb.parse_tdb(selftest_kwn_tdb()) {
+        .Ok(d) => d
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let sys_kwn = match try ferrocal.model.compile_system(db_kwn, ["A", "B"], .None) {
+        .Ok(s) => s
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let prec_spec: ferro_kawin.PrecipitatePhaseSpec = ferro_kawin.PrecipitatePhaseSpec {
+        phase_name: "HCP_A3",
+        gamma: .Constant(0.055),
+        molar_volume_m3_mol: 1.0e-5,
+        shape: .Sphere,
+        site: .Bulk,
+        strain: .None,
+        diffusivity: .Constant(2.0e-17),
+        r_min_m: 1.0e-10,
+        r_max_m: 2.0e-7,
+        n_bins: 40
+    }
+    let kwn_cfg: ferro_kawin.KwnConfig = ferro_kawin.KwnConfig {
+        matrix_phase_name: "FCC_A1",
+        precipitates: [prec_spec],
+        temperature_k: 450.0,
+        pressure_pa: ferrocal.P_STD,
+        initial_composition: [0.75, 0.25],
+        total_time_s: 1000.0,
+        initial_dt_s: 1.0e-3,
+        max_dt_s: 100.0,
+        cfl_factor: 0.4,
+        n_output_points: 25,
+        matrix_molar_volume_m3_mol: 1.0e-5,
+        solver_opts: solver_opts
+    }
+    let kwn_res = match try ferro_kawin.simulate_kwn(sys_kwn, kwn_cfg) {
+        .Ok(r) => r
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let kwn_last: u64 = kwn_res.times_s.len() - 1
+    let kwn_fv: f64 = kwn_res.precipitates[0].volume_fraction[kwn_last]
+
+    let db_diff = match try ferrocal.tdb.parse_tdb(selftest_diff_tdb()) {
+        .Ok(d) => d
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let sys_diff = match try ferrocal.model.compile_system(db_diff, ["A", "B"], .None) {
+        .Ok(s) => s
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let n_nodes: u64 = 11
+    let init_comp: Vec<Vec<f64>> = []
+    for i in 0..n_nodes {
+        let xb: f64 = if i < n_nodes / 2 { 0.2 } else { 0.8 }
+        init_comp.push([1.0 - xb, xb])
+    }
+    let diff_cfg: ferro_kawin.DiffusionConfig = ferro_kawin.DiffusionConfig {
+        mode: .SinglePhase("FCC_A1"),
+        temperature_k: 1000.0,
+        pressure_pa: ferrocal.P_STD,
+        length_m: 200.0e-6,
+        n_nodes: n_nodes,
+        total_time_s: 100.0,
+        initial_compositions: init_comp,
+        left_bc: .ZeroFlux,
+        right_bc: .ZeroFlux,
+        diffusivity: .ConstantMatrix([1.0e-12, 1.0e-12]),
+        cfl_factor: 0.35,
+        n_output_snapshots: 5,
+        solver_opts: solver_opts
+    }
+    let diff_res = match try ferro_kawin.simulate_diffusion(sys_diff, diff_cfg) {
+        .Ok(r) => r
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let kw_ms: f64 = elapsed_ms(t3, std.perf.now_ns())
+    b.push_str("[ferro_kawin]  KWN_fv=${fmt_fixed(kwn_fv, 5)} (err=${fmt_sci(kwn_res.mass_balance_max_err, 2)}), diff_steps=${diff_res.steps_taken} (err=${fmt_sci(diff_res.mass_balance_max_err, 2)})  (${fmt_fixed(kw_ms, 2)} ms)\n")
+
+    let tot_ms: f64 = elapsed_ms(total_t0, std.perf.now_ns())
+    b.push_str("-----------------------\n")
+    b.push_str("Total elapsed: ${fmt_fixed(tot_ms, 2)} ms\n")
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Host I/O Helpers & Subcommand Execution
+// ---------------------------------------------------------------------------
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let buf: std.text.Builder = std.text.Builder.from_str(text)
+    (try std.sys.Stdio.write_out(buf.view_of())).is_ok()
+}
+
+priv fn write_stderr_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn read_db_file(path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
+    match txt_opt {
+        .Some(text) => text
+        .None => match try std.sys.Fs.read(path) {
+            .Ok(bytes) => std.sys.decode_utf8_lossy(bytes)
+            .Err(io_err) => fail .Io("failed to read '$path': ${io_err.kind.message()}")
+        }
+    }
+}
+
+priv fn parse_db_timed(path: str) -> (ferrocal.tdb.TdbDatabase, f64) needs { std.sys.Fs } fails { CliError } {
+    let text: str = read_db_file(path)?
+    let t0: u64 = std.perf.now_ns()
+    let db = match try ferrocal.tdb.parse_auto(text) {
+        .Ok(d) => d
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let dt_ms: f64 = elapsed_ms(t0, std.perf.now_ns())
+    (db, dt_ms)
+}
+
+priv fn compile_timed(
+    db: ferrocal.tdb.TdbDatabase,
+    comps: Vec<str>,
+    phases: Option<Vec<str>>
+) -> (ferrocal.model.CompiledSystem, f64) fails { CliError } {
+    let t0: u64 = std.perf.now_ns()
+    let sys = match try ferrocal.model.compile_system(db, comps, phases) {
+        .Ok(s) => s
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let dt_ms: f64 = elapsed_ms(t0, std.perf.now_ns())
+    (sys, dt_ms)
+}
+
+priv fn run_info(args: Vec<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    if args.len() < 3 {
+        fail .Usage("usage: ferrocal-blood info <tdb_or_dat_path>")
+    }
+    let path: str = args[2].clone()
+    let (db, parse_ms) = parse_db_timed(path)?
+    format_db_info(db, path, parse_ms)
+}
+
+priv fn run_eq(args: Vec<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    if args.len() < 6 {
+        fail .Usage("usage: ferrocal-blood eq <tdb_or_dat_path> <comps_csv> <T_K> <x_csv> [--P <Pa>] [--phases <csv>] [--pdens <n>]")
+    }
+    let path: str = args[2].clone()
+    let comps: Vec<str> = parse_csv_str(args[3])
+    if comps.is_empty() {
+        fail .Usage("components list must not be empty")
+    }
+    let temp_k: f64 = parse_f64_arg("T_K", args[4])?
+    let raw_x: Vec<f64> = parse_csv_f64(args[5])?
+    let opts: CliOptions = parse_opt_flags(args, 6)?
+    let x_norm: Vec<f64> = normalize_comp_csv(raw_x, comps.len())?
+
+    let (db, _) = parse_db_timed(path)?
+    let (sys, _) = compile_timed(db, comps, opts.phases)?
+    let solver_opts: ferrocal.solver.SolverOptions = make_solver_opts(opts.pdens)
+
+    let t0: u64 = std.perf.now_ns()
+    let eq = match try ferrocal.solver.solve_equilibrium(sys, temp_k, opts.pressure, x_norm, solver_opts) {
+        .Ok(r) => r
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let dt_ms: f64 = elapsed_ms(t0, std.perf.now_ns())
+    format_equilibrium_report(sys.elements, eq, dt_ms)
+}
+
+priv fn run_liquidus(args: Vec<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    if args.len() < 8 {
+        fail .Usage("usage: ferrocal-blood liquidus <tdb_or_dat_path> <comps_csv> <liquid_phase> <x_csv> <t_min> <t_max> [--P <Pa>]")
+    }
+    let path: str = args[2].clone()
+    let comps: Vec<str> = parse_csv_str(args[3])
+    if comps.is_empty() {
+        fail .Usage("components list must not be empty")
+    }
+    let liq_phase: str = args[4].clone()
+    let raw_x: Vec<f64> = parse_csv_f64(args[5])?
+    let t_min: f64 = parse_f64_arg("t_min", args[6])?
+    let t_max: f64 = parse_f64_arg("t_max", args[7])?
+    let opts: CliOptions = parse_opt_flags(args, 8)?
+    let x_norm: Vec<f64> = normalize_comp_csv(raw_x, comps.len())?
+
+    let (db, _) = parse_db_timed(path)?
+    let (sys, _) = compile_timed(db, comps, opts.phases)?
+    let solver_opts: ferrocal.solver.SolverOptions = make_solver_opts(opts.pdens)
+
+    let t0: u64 = std.perf.now_ns()
+    let liq = match try ferrocal.solver.find_liquidus_t(sys, liq_phase, opts.pressure, x_norm, t_min, t_max, solver_opts) {
+        .Ok(r) => r
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let dt_ms: f64 = elapsed_ms(t0, std.perf.now_ns())
+    format_liquidus_report(liq, dt_ms)
+}
+
+priv fn run_map(args: Vec<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    if args.len() < 8 {
+        fail .Usage("usage: ferrocal-blood map <tdb_or_dat_path> <comps_csv> <t_min> <t_max> <n_t> <n_x> [--P <Pa>] [--phases <csv>]")
+    }
+    let path: str = args[2].clone()
+    let comps: Vec<str> = parse_csv_str(args[3])
+    if comps.len() != 2 && comps.len() != 3 {
+        fail .Usage("map supports 2-component (binary) or 3-component (ternary) systems")
+    }
+    let t_min: f64 = parse_f64_arg("t_min", args[4])?
+    let t_max: f64 = parse_f64_arg("t_max", args[5])?
+    let n_t: u64 = parse_u64_arg("n_t", args[6])?
+    let n_x: u64 = parse_u64_arg("n_x", args[7])?
+    let opts: CliOptions = parse_opt_flags(args, 8)?
+
+    let (db, _) = parse_db_timed(path)?
+    let (sys, _) = compile_timed(db, comps, opts.phases)?
+    let solver_opts: ferrocal.solver.SolverOptions = make_solver_opts(opts.pdens)
+
+    let t0: u64 = std.perf.now_ns()
+    let res = if sys.elements.len() == 2 {
+        match try ferrocal.solver.map_binary(sys, opts.pressure, t_min, t_max, n_t, n_x, solver_opts) {
+            .Ok(r) => r
+            .Err(e) => fail map_ferro_err(e)
+        }
+    } else {
+        match try ferrocal.solver.map_ternary(sys, t_min, opts.pressure, n_x, solver_opts) {
+            .Ok(r) => r
+            .Err(e) => fail map_ferro_err(e)
+        }
+    }
+    let dt_ms: f64 = elapsed_ms(t0, std.perf.now_ns())
+    format_map_report(res, dt_ms)
+}
+
+priv fn run_scheil(args: Vec<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    if args.len() < 8 {
+        fail .Usage("usage: ferrocal-blood scheil <tdb_or_dat_path> <comps_csv> <liquid_phase> <x_csv> <min_t> <step_t> [--model scheil|lever|ck|ohnaka] [--alpha <f>]")
+    }
+    let path: str = args[2].clone()
+    let comps: Vec<str> = parse_csv_str(args[3])
+    if comps.is_empty() {
+        fail .Usage("components list must not be empty")
+    }
+    let liq_phase: str = args[4].clone()
+    let raw_x: Vec<f64> = parse_csv_f64(args[5])?
+    let min_t: f64 = parse_f64_arg("min_t", args[6])?
+    let step_t: f64 = parse_f64_arg("step_t", args[7])?
+    let opts: CliOptions = parse_opt_flags(args, 8)?
+    let x_norm: Vec<f64> = normalize_comp_csv(raw_x, comps.len())?
+    let model: ferro_scheil.BackDiffusionModel = parse_scheil_model(opts.model, opts.alpha)?
+
+    let (db, _) = parse_db_timed(path)?
+    let (sys, _) = compile_timed(db, comps, opts.phases)?
+    let cfg: ferro_scheil.ScheilConfig = ferro_scheil.ScheilConfig {
+        liquid_phase: liq_phase,
+        start_t: .None,
+        min_t: min_t,
+        step_t: step_t,
+        pressure: opts.pressure,
+        stop_fraction_liquid: 1.0e-4,
+        invariant_tol_k: 1.0e-4,
+        model: model,
+        solver_opts: make_solver_opts(opts.pdens)
+    }
+
+    let t0: u64 = std.perf.now_ns()
+    let res = match try ferro_scheil.simulate_solidification(sys, x_norm, cfg) {
+        .Ok(r) => r
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let crack = ferro_scheil.compute_hot_cracking_metrics(res)
+    let latent = ferro_scheil.compute_latent_heat_curve(res)
+    let dt_ms: f64 = elapsed_ms(t0, std.perf.now_ns())
+    format_scheil_report(res, crack, latent, dt_ms)
+}
+
+priv fn run_bench(args: Vec<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    if args.len() < 6 {
+        fail .Usage("usage: ferrocal-blood bench <tdb_or_dat_path> <comps_csv> <T_K> <x_csv> [--iters <n>] [--phases <csv>] [--pdens <n>]")
+    }
+    let path: str = args[2].clone()
+    let comps: Vec<str> = parse_csv_str(args[3])
+    if comps.is_empty() {
+        fail .Usage("components list must not be empty")
+    }
+    let temp_k: f64 = parse_f64_arg("T_K", args[4])?
+    let raw_x: Vec<f64> = parse_csv_f64(args[5])?
+    let opts: CliOptions = parse_opt_flags(args, 6)?
+    let x_norm: Vec<f64> = normalize_comp_csv(raw_x, comps.len())?
+    let solver_opts: ferrocal.solver.SolverOptions = make_solver_opts(opts.pdens)
+
+    // (a) Parse time
+    let (db, parse_ms) = parse_db_timed(path)?
+    // (b) Compile time
+    let (sys, compile_ms) = compile_timed(db, comps, opts.phases)?
+
+    // (c) Cold single-point solve
+    let t_cold0: u64 = std.perf.now_ns()
+    let cold_eq = match try ferrocal.solver.solve_equilibrium(sys, temp_k, opts.pressure, x_norm, solver_opts) {
+        .Ok(r) => r
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let cold_ms: f64 = elapsed_ms(t_cold0, std.perf.now_ns())
+
+    // (d) Repeated warm-started solves
+    let warm: Option<ferrocal.solver.WarmStart> = if cold_eq.converged {
+        .Some(ferrocal.solver.WarmStart.from_result(cold_eq))
+    } else {
+        .None
+    }
+    let iters: u64 = opts.iters
+    let warm_total_ns: u64 = 0
+    let warm_min_ns: u64 = 0
+    let has_min: bool = false
+    for _ in 0..iters {
+        let tw0: u64 = std.perf.now_ns()
+        let w_eq = match try ferrocal.solver.solve_equilibrium_warm(sys, temp_k, opts.pressure, x_norm, solver_opts, warm) {
+            .Ok(r) => r
+            .Err(e) => fail map_ferro_err(e)
+        }
+        let dt_ns: u64 = std.perf.now_ns() - tw0
+        warm_total_ns += dt_ns
+        if !has_min || dt_ns < warm_min_ns {
+            warm_min_ns = dt_ns
+            has_min = true
+        }
+        if w_eq.converged {
+            warm = .Some(ferrocal.solver.WarmStart.from_result(w_eq))
+        }
+    }
+    let warm_total_ms: f64 = ns_to_ms(warm_total_ns)
+    let warm_avg_ms: f64 = warm_total_ms / iters.to_f64()
+    let warm_min_ms: f64 = ns_to_ms(warm_min_ns)
+    let warm_tps: f64 = if warm_total_ms > 0.0 {
+        iters.to_f64() / (warm_total_ms / 1000.0)
+    } else {
+        0.0
+    }
+
+    // (e) 21-point isotherm sweep
+    let iso_grid: Vec<Vec<f64>> = build_bench_isotherm_grid(sys.elements.len())
+    let t_iso0: u64 = std.perf.now_ns()
+    let iso_pts = match try ferrocal.solver.solve_isotherm(sys, temp_k, opts.pressure, iso_grid, solver_opts) {
+        .Ok(r) => r
+        .Err(e) => fail map_ferro_err(e)
+    }
+    let iso_total_ms: f64 = elapsed_ms(t_iso0, std.perf.now_ns())
+    let iso_conv: u64 = 0
+    for i in 0..iso_pts.len() {
+        if iso_pts[i].result.converged {
+            iso_conv += 1
+        }
+    }
+    let iso_ms_pt: f64 = if iso_pts.is_empty() { 0.0 } else { iso_total_ms / iso_pts.len().to_f64() }
+
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str("Benchmark Report\n")
+    b.push_str("  database         : $path\n")
+    b.push_str("  system           : ${std.text.join(sys.elements, "-")} (${sys.phases.len()} active phases)\n")
+    b.push_str("  condition        : T=${fmt_fixed(temp_k, 2)} K, P=${fmt_fixed(opts.pressure, 1)} Pa, pdens=${opts.pdens}\n")
+    b.push_str("  converged GM     : ${fmt_fixed(cold_eq.gm, 4)} J/mol (conv=${cold_eq.converged}, kkt=${fmt_sci(cold_eq.kkt_residual, 2)})\n")
+    b.push_str("  active phases    : ")
+    for i in 0..cold_eq.phases.len() {
+        if i > 0 {
+            b.push_str(", ")
+        }
+        b.push_str("${cold_eq.phases[i].phase_name}(${fmt_fixed(cold_eq.phases[i].fraction, 4)})")
+    }
+    b.push_byte('\n')
+    b.push_str("Timings:\n")
+    b.push_str("  (a) parse_auto      : ${fmt_fixed(parse_ms, 3)} ms\n")
+    b.push_str("  (b) compile_system  : ${fmt_fixed(compile_ms, 3)} ms\n")
+    b.push_str("  (c) cold_eq         : ${fmt_fixed(cold_ms, 3)} ms\n")
+    b.push_str("  (d) warm_eq x$iters    : total=${fmt_fixed(warm_total_ms, 3)} ms, avg=${fmt_fixed(warm_avg_ms, 4)} ms, min=${fmt_fixed(warm_min_ms, 4)} ms (${fmt_fixed(warm_tps, 1)} pts/s)\n")
+    b.push_str("  (e) isotherm x${iso_pts.len()}    : total=${fmt_fixed(iso_total_ms, 3)} ms, ${fmt_fixed(iso_ms_pt, 4)} ms/pt ($iso_conv/${iso_pts.len()} converged)\n")
+    b.finish()
+}
+
+/// Dispatches CLI arguments and returns exit code (0 success, 1 runtime/IO error, 2 usage error).
+pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        write_stderr_line(format_usage())
+        return 2
+    }
+    let cmd: str = args[1].clone()
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return if write_stdout(format_usage()) { 0 } else { 1 }
+    }
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        return if write_stdout("ferrocal-blood 0.1.0\n") { 0 } else { 1 }
+    }
+
+    let out_res = if cmd == "info" {
+        try run_info(args)
+    } else if cmd == "eq" {
+        try run_eq(args)
+    } else if cmd == "liquidus" {
+        try run_liquidus(args)
+    } else if cmd == "map" {
+        try run_map(args)
+    } else if cmd == "scheil" {
+        try run_scheil(args)
+    } else if cmd == "bench" {
+        try run_bench(args)
+    } else if cmd == "selftest" {
+        try run_selftest_report()
+    } else {
+        write_stderr_line("error: unknown subcommand '$cmd'\n")
+        write_stderr_line(format_usage())
+        return 2
+    }
+
+    match out_res {
+        .Ok(report) => if write_stdout(report) { 0 } else { 1 }
+        .Err(err) => {
+            write_stderr_line("error: ${err.message()}")
+            err.exit_code()
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw_args: Vec<str> = std.os.args()
+        let args: Vec<str> = ["ferrocal-blood"]
+        for i in 0..raw_args.len() {
+            args.push(raw_args[i].clone())
+        }
+        dispatch_cli(args)
+    }
+}

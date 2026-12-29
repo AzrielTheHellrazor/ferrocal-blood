@@ -1,0 +1,482 @@
+namespace ferrocal.math
+
+/// Row-major dense matrix of 64-bit floats.
+pub struct Matrix {
+    pub rows: u64
+    pub cols: u64
+    pub data: Vec<f64>
+}
+
+/// Eigendecomposition of a real symmetric matrix.
+/// `values` are sorted ascending and `vectors` stores orthonormal eigenvectors as columns.
+pub struct EigenSym {
+    pub values: Vec<f64>
+    pub vectors: Matrix
+}
+
+/// Creates a `rows x cols` zero matrix.
+pub fn Matrix.zeros(rows: u64, cols: u64) -> Matrix {
+    Matrix {
+        rows: rows,
+        cols: cols,
+        data: Vec.filled(rows * cols, 0.0),
+    }
+}
+
+/// Creates an `n x n` identity matrix.
+pub fn Matrix.identity(n: u64) -> Matrix {
+    let m: Matrix = Matrix.zeros(n, n)
+    for i in 0..n {
+        m.data[i * n + i] = 1.0
+    }
+    m
+}
+
+/// Reads element `(r, c)`.
+pub fn Matrix.get(m: Matrix, r: u64, c: u64) -> f64 {
+    m.data[r * m.cols + c]
+}
+
+/// Writes `val` to element `(r, c)`.
+pub fn Matrix.set(mut m: Matrix, r: u64, c: u64, val: f64) {
+    m.data[r * m.cols + c] = val
+}
+
+/// Returns the transpose `m^T`.
+pub fn Matrix.transpose(m: Matrix) -> Matrix {
+    let out: Matrix = Matrix.zeros(m.cols, m.rows)
+    for r in 0..m.rows {
+        for c in 0..m.cols {
+            out.data[c * m.rows + r] = m.data[r * m.cols + c]
+        }
+    }
+    out
+}
+
+/// Returns the matrix product `a * b`.
+pub fn Matrix.mul(a: Matrix, b: Matrix) -> Matrix {
+    let out: Matrix = Matrix.zeros(a.rows, b.cols)
+    let k_len: u64 = if a.cols < b.rows { a.cols } else { b.rows }
+    for i in 0..a.rows {
+        for k in 0..k_len {
+            let aik: f64 = a.data[i * a.cols + k]
+            if aik != 0.0 {
+                for j in 0..b.cols {
+                    out.data[i * b.cols + j] += aik * b.data[k * b.cols + j]
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns the matrix-vector product `a * x`.
+pub fn Matrix.mul_vec(a: Matrix, x: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(a.rows, 0.0)
+    let k_len: u64 = if a.cols < x.len() { a.cols } else { x.len() }
+    for i in 0..a.rows {
+        let sum: f64 = 0.0
+        for j in 0..k_len {
+            sum += a.data[i * a.cols + j] * x[j]
+        }
+        out[i] = sum
+    }
+    out
+}
+
+/// Inner product of two vectors.
+pub fn dot(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let sum: f64 = 0.0
+    for i in 0..n {
+        sum += a[i] * b[i]
+    }
+    sum
+}
+
+/// Euclidean 2-norm of a vector.
+pub fn norm2(a: Vec<f64>) -> f64 {
+    dot(a, a).sqrt()
+}
+
+/// Infinity norm (maximum absolute value) of a vector.
+pub fn norm_inf(a: Vec<f64>) -> f64 {
+    let best: f64 = 0.0
+    for i in 0..a.len() {
+        let v: f64 = a[i].abs()
+        if v > best {
+            best = v
+        }
+    }
+    best
+}
+
+/// Solves `a * x = b` via Gaussian elimination with partial pivoting and pivot-ratio conditioning check.
+pub fn solve_lu(a: Matrix, b: Vec<f64>) -> Vec<f64> fails { ferrocal.FerrocalError } {
+    if a.rows != a.cols {
+        fail .InvalidInput { message: "solve_lu requires a square matrix" }
+    }
+    let n: u64 = a.rows
+    if a.data.len() != n * n || b.len() != n {
+        fail .InvalidInput { message: "solve_lu dimension mismatch" }
+    }
+    if n == 0 {
+        let empty: Vec<f64> = []
+        return empty
+    }
+
+    let u: Vec<f64> = a.data.clone()
+    let rhs: Vec<f64> = b.clone()
+    let max_piv: f64 = 0.0
+    let min_piv: f64 = 0.0
+
+    for k in 0..n {
+        let piv_row: u64 = k
+        let piv_abs: f64 = u[k * n + k].abs()
+        for r in (k + 1)..n {
+            let v: f64 = u[r * n + k].abs()
+            if v > piv_abs {
+                piv_abs = v
+                piv_row = r
+            }
+        }
+        if piv_abs == 0.0 || !piv_abs.is_finite() {
+            fail .Numerical { message: "singular matrix in LU factorization" }
+        }
+        if k == 0 {
+            max_piv = piv_abs
+            min_piv = piv_abs
+        } else {
+            if piv_abs > max_piv {
+                max_piv = piv_abs
+            }
+            if piv_abs < min_piv {
+                min_piv = piv_abs
+            }
+        }
+
+        if piv_row != k {
+            for j in k..n {
+                let tmp: f64 = u[k * n + j]
+                u[k * n + j] = u[piv_row * n + j]
+                u[piv_row * n + j] = tmp
+            }
+            let tmp_b: f64 = rhs[k]
+            rhs[k] = rhs[piv_row]
+            rhs[piv_row] = tmp_b
+        }
+
+        let diag: f64 = u[k * n + k]
+        for i in (k + 1)..n {
+            let factor: f64 = u[i * n + k] / diag
+            u[i * n + k] = 0.0
+            for j in (k + 1)..n {
+                u[i * n + j] -= factor * u[k * n + j]
+            }
+            rhs[i] -= factor * rhs[k]
+        }
+    }
+
+    if min_piv <= 1.0e-10 * max_piv {
+        fail .Numerical { message: "ill-conditioned matrix in LU factorization" }
+    }
+
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    for step in 0..n {
+        let i: u64 = n - 1 - step
+        let sum: f64 = rhs[i]
+        for j in (i + 1)..n {
+            sum -= u[i * n + j] * x[j]
+        }
+        let xi: f64 = sum / u[i * n + i]
+        if !xi.is_finite() {
+            fail .Numerical { message: "non-finite solution in LU back-substitution" }
+        }
+        x[i] = xi
+    }
+    x
+}
+
+/// Solves `a * x = b` via Cholesky factorization for symmetric positive definite matrices.
+pub fn cholesky_solve(a: Matrix, b: Vec<f64>) -> Vec<f64> fails { ferrocal.FerrocalError } {
+    if a.rows != a.cols {
+        fail .InvalidInput { message: "cholesky_solve requires a square matrix" }
+    }
+    let n: u64 = a.rows
+    if a.data.len() != n * n || b.len() != n {
+        fail .InvalidInput { message: "cholesky_solve dimension mismatch" }
+    }
+    if n == 0 {
+        let empty: Vec<f64> = []
+        return empty
+    }
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let aij: f64 = a.data[i * n + j]
+            let aji: f64 = a.data[j * n + i]
+            let scale: f64 = 1.0 + aij.abs() + aji.abs()
+            if (aij - aji).abs() > 1.0e-8 * scale {
+                fail .Numerical { message: "matrix is not symmetric in cholesky_solve" }
+            }
+        }
+    }
+
+    let l: Vec<f64> = Vec.filled(n * n, 0.0)
+    for i in 0..n {
+        for j in 0..i {
+            let sum: f64 = 0.0
+            for k in 0..j {
+                sum += l[i * n + k] * l[j * n + k]
+            }
+            let aij: f64 = 0.5 * (a.data[i * n + j] + a.data[j * n + i])
+            l[i * n + j] = (aij - sum) / l[j * n + j]
+        }
+        let diag_sum: f64 = 0.0
+        for k in 0..i {
+            let lik: f64 = l[i * n + k]
+            diag_sum += lik * lik
+        }
+        let diag: f64 = a.data[i * n + i] - diag_sum
+        if diag <= 1.0e-14 || !diag.is_finite() {
+            fail .Numerical { message: "matrix is not positive definite in cholesky_solve" }
+        }
+        l[i * n + i] = diag.sqrt()
+    }
+
+    // Forward substitution: L * y = b
+    let y: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let sum: f64 = b[i]
+        for j in 0..i {
+            sum -= l[i * n + j] * y[j]
+        }
+        y[i] = sum / l[i * n + i]
+    }
+
+    // Back substitution: L^T * x = y
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    for step in 0..n {
+        let i: u64 = n - 1 - step
+        let sum: f64 = y[i]
+        for j in (i + 1)..n {
+            sum -= l[j * n + i] * x[j]
+        }
+        let xi: f64 = sum / l[i * n + i]
+        if !xi.is_finite() {
+            fail .Numerical { message: "non-finite solution in cholesky_solve" }
+        }
+        x[i] = xi
+    }
+    x
+}
+
+/// Cyclic Jacobi eigensolver for real symmetric `n x n` matrices.
+/// Returns eigenvalues sorted ascending and orthonormal eigenvector columns.
+pub fn jacobi_eigen_sym(a: Matrix, max_sweeps: u64) -> EigenSym {
+    let n: u64 = if a.rows < a.cols { a.rows } else { a.cols }
+    if n == 0 {
+        let empty: Vec<f64> = []
+        return EigenSym {
+            values: empty,
+            vectors: Matrix.zeros(0, 0),
+        }
+    }
+
+    let w: Vec<f64> = Vec.filled(n * n, 0.0)
+    for i in 0..n {
+        for j in 0..n {
+            w[i * n + j] = 0.5 * (a.data[i * a.cols + j] + a.data[j * a.cols + i])
+        }
+    }
+
+    let v: Matrix = Matrix.identity(n)
+
+    for _sweep in 0..max_sweeps {
+        let max_off: f64 = 0.0
+        let diag_scale: f64 = 0.0
+        for i in 0..n {
+            let d: f64 = w[i * n + i].abs()
+            if d > diag_scale {
+                diag_scale = d
+            }
+            for j in (i + 1)..n {
+                let off: f64 = w[i * n + j].abs()
+                if off > max_off {
+                    max_off = off
+                }
+            }
+        }
+        if max_off <= 1.0e-14 * (1.0 + diag_scale) {
+            break
+        }
+
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq: f64 = w[p * n + q]
+                let app: f64 = w[p * n + p]
+                let aqq: f64 = w[q * n + q]
+                if apq.abs() <= 1.0e-15 * (app.abs() + aqq.abs() + 1.0) {
+                    continue
+                }
+
+                let tau: f64 = (aqq - app) / (2.0 * apq)
+                let t: f64 = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                }
+                let c: f64 = 1.0 / (1.0 + t * t).sqrt()
+                let s: f64 = t * c
+
+                w[p * n + p] = app - t * apq
+                w[q * n + q] = aqq + t * apq
+                w[p * n + q] = 0.0
+                w[q * n + p] = 0.0
+
+                for r in 0..n {
+                    if r != p && r != q {
+                        let arp: f64 = w[r * n + p]
+                        let arq: f64 = w[r * n + q]
+                        let new_rp: f64 = c * arp - s * arq
+                        let new_rq: f64 = s * arp + c * arq
+                        w[r * n + p] = new_rp
+                        w[p * n + r] = new_rp
+                        w[r * n + q] = new_rq
+                        w[q * n + r] = new_rq
+                    }
+                }
+
+                for r in 0..n {
+                    let vrp: f64 = v.data[r * n + p]
+                    let vrq: f64 = v.data[r * n + q]
+                    v.data[r * n + p] = c * vrp - s * vrq
+                    v.data[r * n + q] = s * vrp + c * vrq
+                }
+            }
+        }
+    }
+
+    let values: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        values[i] = w[i * n + i]
+    }
+
+    // Sort eigenvalues ascending and permute eigenvector columns accordingly.
+    for i in 0..n {
+        let min_idx: u64 = i
+        for j in (i + 1)..n {
+            if values[j] < values[min_idx] {
+                min_idx = j
+            }
+        }
+        if min_idx != i {
+            let tmp_val: f64 = values[i]
+            values[i] = values[min_idx]
+            values[min_idx] = tmp_val
+            for r in 0..n {
+                let tmp_v: f64 = v.data[r * n + i]
+                v.data[r * n + i] = v.data[r * n + min_idx]
+                v.data[r * n + min_idx] = tmp_v
+            }
+        }
+    }
+
+    EigenSym {
+        values: values,
+        vectors: v,
+    }
+}
+
+/// Minimum-norm least-squares solver using SVD pseudoinverse via Jacobi eigendecomposition of `A^T A`.
+pub fn solve_svd_pinv(a: Matrix, b: Vec<f64>, rel_tol: f64) -> Vec<f64> {
+    let n: u64 = a.cols
+    if n == 0 || a.rows == 0 {
+        return Vec.filled(n, 0.0)
+    }
+
+    let at: Matrix = Matrix.transpose(a)
+    let ata: Matrix = Matrix.mul(at, a)
+    let atb: Vec<f64> = Matrix.mul_vec(at, b)
+    let eig: EigenSym = jacobi_eigen_sym(ata, 100)
+
+    let max_eig: f64 = eig.values[n - 1]
+    if max_eig <= 0.0 || !max_eig.is_finite() {
+        return Vec.filled(n, 0.0)
+    }
+
+    let rel_sq: f64 = (rel_tol * rel_tol).max(1.0e-15)
+    let tol_sq: f64 = rel_sq * max_eig
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+
+    for k in 0..n {
+        let lam: f64 = eig.values[k]
+        if lam > tol_sq {
+            let proj: f64 = 0.0
+            for j in 0..n {
+                proj += eig.vectors.data[j * n + k] * atb[j]
+            }
+            let coeff: f64 = proj / lam
+            for j in 0..n {
+                x[j] += coeff * eig.vectors.data[j * n + k]
+            }
+        }
+    }
+    x
+}
+
+/// Solves `a * x = b` using LU with partial pivoting, falling back to SVD pseudoinverse if ill-conditioned.
+pub fn solve_linear_safe(a: Matrix, b: Vec<f64>) -> Vec<f64> fails { ferrocal.FerrocalError } {
+    if a.data.len() != a.rows * a.cols || b.len() != a.rows {
+        fail .InvalidInput { message: "solve_linear_safe dimension mismatch" }
+    }
+    if a.rows != a.cols {
+        return solve_svd_pinv(a, b, 1.0e-10)
+    }
+    solve_lu(a, b) catch {
+        err => if err is .Numerical { .. } || err is .NotConverged { .. } {
+            solve_svd_pinv(a, b, 1.0e-10)
+        } else {
+            fail err
+        }
+    }
+}
+
+/// Computes an orthonormal basis `Z` for `ker(constraints)` via Jacobi eigendecomposition of `B^T B`.
+/// Guarantees `Z^T Z = I` and `constraints * Z = 0`.
+pub fn nullspace_basis(constraints: Matrix, tol: f64) -> Matrix {
+    let n: u64 = constraints.cols
+    if n == 0 {
+        return Matrix.zeros(0, 0)
+    }
+    if constraints.rows == 0 {
+        return Matrix.identity(n)
+    }
+
+    let bt: Matrix = Matrix.transpose(constraints)
+    let btb: Matrix = Matrix.mul(bt, constraints)
+    let eig: EigenSym = jacobi_eigen_sym(btb, 100)
+
+    let max_eig: f64 = eig.values[n - 1]
+    if max_eig <= 0.0 || !max_eig.is_finite() {
+        return Matrix.identity(n)
+    }
+
+    let cutoff: f64 = tol * max_eig
+    let null_cols: Vec<u64> = []
+    for k in 0..n {
+        if eig.values[k] < cutoff {
+            null_cols.push(k)
+        }
+    }
+
+    let d: u64 = null_cols.len()
+    let z: Matrix = Matrix.zeros(n, d)
+    for col_idx in 0..d {
+        let src_col: u64 = null_cols[col_idx]
+        for r in 0..n {
+            z.data[r * d + col_idx] = eig.vectors.data[r * n + src_col]
+        }
+    }
+    z
+}

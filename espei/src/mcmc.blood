@@ -1,0 +1,968 @@
+namespace ferro_espei
+
+// ============================================================================
+// Deterministic Zero-Capability PRNG (SplitMix64 + Xoshiro256**)
+// ============================================================================
+
+priv fn splitmix64_next(mut state: u64) -> u64 {
+    state = std.u64.wrapping_add(state, 0x9e3779b97f4a7c15)
+    let z: u64 = state
+    z = std.u64.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9)
+    z = std.u64.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+/// Deterministic zero-capability Xoshiro256** PRNG with Box-Muller Gaussian and Stretch samplers.
+@derive(Copy)
+pub struct Xoshiro256 {
+    pub s0: u64
+    pub s1: u64
+    pub s2: u64
+    pub s3: u64
+    pub has_spare: bool
+    pub spare: f64
+}
+
+pub fn Xoshiro256.from_seed(seed: u64) -> Xoshiro256 {
+    let st: u64 = seed
+    let a: u64 = splitmix64_next(mut st)
+    let b: u64 = splitmix64_next(mut st)
+    let c: u64 = splitmix64_next(mut st)
+    let d: u64 = splitmix64_next(mut st)
+    Xoshiro256 {
+        s0: a,
+        s1: b,
+        s2: c,
+        s3: d,
+        has_spare: false,
+        spare: 0.0
+    }
+}
+
+pub fn Xoshiro256.next_u64(mut rng: Xoshiro256) -> u64 {
+    let res: u64 = std.u64.wrapping_mul(
+        std.u64.rotate_left(std.u64.wrapping_mul(rng.s1, 5), 7),
+        9
+    )
+    let t: u64 = rng.s1 << 17
+    rng.s2 = rng.s2 ^ rng.s0
+    rng.s3 = rng.s3 ^ rng.s1
+    rng.s1 = rng.s1 ^ rng.s2
+    rng.s0 = rng.s0 ^ rng.s3
+    rng.s2 = rng.s2 ^ t
+    rng.s3 = std.u64.rotate_left(rng.s3, 45)
+    res
+}
+
+/// Uniform draw in `[0, 1)`.
+pub fn Xoshiro256.next_f64(mut rng: Xoshiro256) -> f64 {
+    let bits: u64 = rng.next_u64() >> 11
+    bits.to_f64() * (1.0 / 9007199254740992.0)
+}
+
+/// Uniform draw strictly inside `(0, 1)`.
+pub fn Xoshiro256.next_f64_open(mut rng: Xoshiro256) -> f64 {
+    let bits: u64 = rng.next_u64() >> 11
+    let u: f64 = (bits.to_f64() + 0.5) * (1.0 / 9007199254740992.0)
+    u.clamp(1.0e-300, 1.0 - 1.0e-15)
+}
+
+/// Unbiased uniform integer in `[0, upper)`.
+pub fn Xoshiro256.gen_range(mut rng: Xoshiro256, upper: u64) -> u64 {
+    if upper <= 1 {
+        return 0
+    }
+    let threshold: u64 = std.u64.wrapping_neg(upper) % upper
+    loop {
+        let r: u64 = rng.next_u64()
+        if r >= threshold {
+            return r % upper
+        }
+    }
+}
+
+/// Standard normal `N(0, 1)` draw via Box-Muller transform.
+pub fn Xoshiro256.next_normal(mut rng: Xoshiro256) -> f64 {
+    if rng.has_spare {
+        rng.has_spare = false
+        return rng.spare
+    }
+    let u1: f64 = rng.next_f64_open()
+    let u2: f64 = rng.next_f64()
+    let r: f64 = (-2.0 * u1.ln()).sqrt()
+    let theta: f64 = std.f64.TAU * u2
+    rng.spare = r * theta.sin()
+    rng.has_spare = true
+    r * theta.cos()
+}
+
+/// Goodman-Weare stretch factor `z ~ g(z) proportional to 1 / sqrt(z)` on `[1/a, a]`.
+pub fn Xoshiro256.next_stretch_z(mut rng: Xoshiro256, a: f64) -> f64 {
+    let u: f64 = rng.next_f64()
+    let root_z: f64 = (a - 1.0) * u + 1.0
+    (root_z * root_z) / a
+}
+
+// ============================================================================
+// Priors, Parameter Specs, Move Kinds & Likelihood Configuration
+// ============================================================================
+
+/// Prior probability distribution for a single CALPHAD parameter.
+@derive(Copy)
+pub enum PriorSpec {
+    Uniform { lo: f64, hi: f64 }
+    Normal { mean: f64, std: f64 }
+    Triangular { lo: f64, mode: f64, hi: f64 }
+    ZeroCentered { std: f64 }
+}
+
+/// Specification of a sampled parameter (TDB symbol name, starting value, and prior).
+pub struct ParameterSpec {
+    pub name: str
+    pub initial: f64
+    pub prior: PriorSpec
+}
+
+/// Ensemble MCMC proposal move strategy.
+@derive(Copy)
+pub enum MoveKind {
+    Stretch(f64)
+    DifferentialEvolution(f64)
+    Hybrid { stretch_prob: f64, stretch_a: f64, de_gamma: f64 }
+}
+
+/// Noise standard deviations and solver options for the joint Bayesian log-posterior.
+pub struct LikelihoodConfig {
+    pub thermo_sigma: f64
+    pub activity_sigma: f64
+    pub zpf_sigma: f64
+    pub eq_gm_sigma: f64
+    pub solver_opts: ferrocal.solver.SolverOptions
+}
+
+pub fn LikelihoodConfig.default() -> LikelihoodConfig {
+    LikelihoodConfig {
+        thermo_sigma: 500.0,
+        activity_sigma: 0.05,
+        zpf_sigma: 500.0,
+        eq_gm_sigma: 500.0,
+        solver_opts: ferrocal.solver.SolverOptions.default()
+    }
+}
+
+/// Configuration for the BFGS MAP optimizer.
+@derive(Copy)
+pub struct MapConfig {
+    pub max_iters: u64
+    pub grad_tol: f64
+    pub step_tol: f64
+    pub fd_eps: f64
+}
+
+pub fn MapConfig.default() -> MapConfig {
+    MapConfig {
+        max_iters: 80,
+        grad_tol: 1.0e-5,
+        step_tol: 1.0e-8,
+        fd_eps: 1.0e-4
+    }
+}
+
+/// Output of BFGS Maximum A Posteriori (`optimize_map`) optimization.
+pub struct MapResult {
+    pub params: Vec<f64>
+    pub log_prob: f64
+    pub grad_norm: f64
+    pub iterations: u64
+    pub converged: bool
+}
+
+/// Configuration for Goodman-Weare / Differential Evolution ensemble MCMC (`run_mcmc`).
+pub struct McmcConfig {
+    pub n_walkers: u64
+    pub n_steps: u64
+    pub burn_in: u64
+    pub seed: u64
+    pub init_spread: f64
+    pub move_kind: MoveKind
+}
+
+pub fn McmcConfig.default() -> McmcConfig {
+    McmcConfig {
+        n_walkers: 0,
+        n_steps: 200,
+        burn_in: 50,
+        seed: 42,
+        init_spread: 1.0e-2,
+        move_kind: .Hybrid { stretch_prob: 0.5, stretch_a: 2.0, de_gamma: 0.0 }
+    }
+}
+
+/// Complete output of `run_mcmc`, including full 3D chain and Vehtari convergence diagnostics.
+pub struct McmcResult {
+    pub param_names: Vec<str>
+    pub chain: Vec<Vec<Vec<f64>>>
+    pub log_prob_chain: Vec<Vec<f64>>
+    pub best_params: Vec<f64>
+    pub best_log_prob: f64
+    pub acceptance_rate: f64
+    pub diagnostics: ConvergenceDiagnostics
+}
+
+// ============================================================================
+// Prior & Gaussian Likelihood Helpers
+// ============================================================================
+
+priv const HALF_LOG_2PI: f64 = 0.91893853320467274178
+
+priv fn gaussian_log_lik(residual: f64, sigma: f64) -> f64 {
+    if !residual.is_finite() || !sigma.is_finite() || sigma <= 0.0 {
+        return -std.f64.INFINITY
+    }
+    let z: f64 = residual / sigma
+    -0.5 * z * z - sigma.ln() - HALF_LOG_2PI
+}
+
+/// Evaluates the log prior density for a single parameter value `x`.
+pub fn eval_prior_log_prob(prior: PriorSpec, x: f64) -> f64 {
+    if !x.is_finite() {
+        return -std.f64.INFINITY
+    }
+    match prior {
+        .Uniform { lo, hi } => {
+            if x > lo && x < hi && hi > lo {
+                -(hi - lo).ln()
+            } else {
+                -std.f64.INFINITY
+            }
+        }
+        .Normal { mean, std } => gaussian_log_lik(x - mean, std)
+        .ZeroCentered { std } => gaussian_log_lik(x, std)
+        .Triangular { lo, mode, hi } => {
+            if !(lo < hi && mode >= lo && mode <= hi) || x <= lo || x >= hi {
+                return -std.f64.INFINITY
+            }
+            let span: f64 = hi - lo
+            let density: f64 = if x <= mode {
+                if mode <= lo {
+                    0.0
+                } else {
+                    2.0 * (x - lo) / (span * (mode - lo))
+                }
+            } else {
+                if hi <= mode {
+                    0.0
+                } else {
+                    2.0 * (hi - x) / (span * (hi - mode))
+                }
+            }
+            if density > 0.0 { density.ln() } else { -std.f64.INFINITY }
+        }
+    }
+}
+
+priv fn prior_in_support(prior: PriorSpec, x: f64) -> bool {
+    eval_prior_log_prob(prior, x).is_finite()
+}
+
+// ============================================================================
+// Joint Log-Posterior Evaluator
+// ============================================================================
+
+priv fn restore_sys_params(mut sys: ferrocal.model.CompiledSystem, saved: Vec<f64>) {
+    let n: u64 = if sys.param_values.len() < saved.len() {
+        sys.param_values.len()
+    } else {
+        saved.len()
+    }
+    for i in 0..n {
+        sys.param_values[i] = saved[i]
+    }
+}
+
+priv fn eval_single_phase_gm_at_comp(
+    sys: ferrocal.model.CompiledSystem,
+    phase_idx: u64,
+    t: f64,
+    p: f64,
+    comp: Vec<f64>
+) -> f64 {
+    let phase_opt = sys.phases.get_view(phase_idx)
+    let .Some(phase) = phase_opt else {
+        return std.f64.NAN
+    }
+    if phase.dof == comp.len() {
+        return ferrocal.model.eval_gm(sys, phase_idx, t, p, comp)
+    }
+    // Build site fractions by matching species names to element names for multi-sublattice phases.
+    let y: Vec<f64> = Vec.filled(phase.dof, 0.0)
+    for s in 0..phase.subl_offsets.len() {
+        let off: u64 = phase.subl_offsets[s]
+        let cnt: u64 = phase.subl_counts[s]
+        if cnt == 1 {
+            y[off] = 1.0
+        } else {
+            let sum_s: f64 = 0.0
+            for j in 0..cnt {
+                let sp_name: str = phase.site_species[off + j]
+                let matched_val: f64 = 0.0
+                for e in 0..sys.elements.len() {
+                    if sys.elements[e] == sp_name && e < comp.len() {
+                        matched_val = comp[e]
+                        break
+                    }
+                }
+                y[off + j] = matched_val
+                sum_s += matched_val
+            }
+            if sum_s > 1.0e-15 {
+                for j in 0..cnt {
+                    y[off + j] /= sum_s
+                }
+            } else {
+                let inv: f64 = 1.0 / cnt.to_f64()
+                for j in 0..cnt {
+                    y[off + j] = inv
+                }
+            }
+        }
+    }
+    ferrocal.model.eval_gm(sys, phase_idx, t, p, y)
+}
+
+/// Evaluates the joint Bayesian log-posterior `log p(theta) + log p(data | theta)`
+/// across Thermochemical, Activity, ZPF tie-line/tie-triangle, and EquilibriumGm data.
+/// Temporarily updates `sys.param_values` via `set_param` and always restores them cleanly.
+pub fn eval_log_posterior(
+    mut sys: ferrocal.model.CompiledSystem,
+    params: Vec<ParameterSpec>,
+    theta: Vec<f64>,
+    dataset: EspeiDataset,
+    config: LikelihoodConfig
+) -> f64 fails { ferrocal.FerrocalError } {
+    if params.len() != theta.len() {
+        fail .InvalidInput { message: "eval_log_posterior: params and theta lengths must match" }
+    }
+
+    // 1. Evaluate prior log-density first (short-circuit outside support).
+    let log_prior: f64 = 0.0
+    for i in 0..params.len() {
+        let lp: f64 = eval_prior_log_prob(params[i].prior, theta[i])
+        if !lp.is_finite() {
+            return -std.f64.INFINITY
+        }
+        log_prior += lp
+    }
+
+    // 2. Save original parameter values and apply candidate theta.
+    let saved_params: Vec<f64> = sys.param_values.clone()
+    for i in 0..params.len() {
+        match try sys.set_param(params[i].name, theta[i]) {
+            .Ok(_) => ()
+            .Err(err) => {
+                restore_sys_params(mut sys, saved_params)
+                fail err
+            }
+        }
+    }
+
+    let log_lik: f64 = 0.0
+    let failed_eval: bool = false
+
+    // 3. Thermochemical likelihood (`HM`, `HM_MIX`, `SM`, `SM_MIX`, `CPM`, `CPM_MIX`, `GM`, `GM_MIX`).
+    for i in 0..dataset.thermochemical.len() {
+        if failed_eval {
+            break
+        }
+        let d: ThermochemicalDatum = dataset.thermochemical[i]
+        let .Some(p_idx) = sys.find_phase_idx(d.phase_name) else {
+            failed_eval = true
+            break
+        }
+        let prop_up: str = std.text.ascii_upper_str(d.property)
+        let pred: f64 = if prop_up == "HM_MIX" || prop_up == "SM_MIX" || prop_up == "CPM_MIX" || prop_up == "GM_MIX" {
+            let mp: ferrocal.solver.MixingProps = ferrocal.solver.compute_mixing_props(
+                sys,
+                p_idx,
+                d.temperature,
+                d.pressure,
+                d.site_fractions
+            )
+            if prop_up == "HM_MIX" {
+                mp.hm_mix
+            } else if prop_up == "SM_MIX" {
+                mp.sm_mix
+            } else if prop_up == "CPM_MIX" {
+                mp.cpm_mix
+            } else {
+                mp.gm_mix
+            }
+        } else {
+            let tp: ferrocal.model.ThermalProps = ferrocal.model.eval_thermal_props(
+                sys,
+                p_idx,
+                d.temperature,
+                d.pressure,
+                d.site_fractions
+            )
+            if prop_up == "HM" || prop_up == "HM_FORM" {
+                tp.hm
+            } else if prop_up == "SM" || prop_up == "SM_FORM" {
+                tp.sm
+            } else if prop_up == "CPM" || prop_up == "CPM_FORM" {
+                tp.cpm
+            } else {
+                tp.gm
+            }
+        }
+
+        if !pred.is_finite() {
+            failed_eval = true
+            break
+        }
+        let w: f64 = if d.weight > 0.0 { d.weight } else { 1.0 }
+        let sigma: f64 = config.thermo_sigma / w.sqrt()
+        log_lik += gaussian_log_lik(pred - d.value, sigma)
+    }
+
+    // 4. Activity (`ACR` / `LNA`) likelihood.
+    for i in 0..dataset.activities.len() {
+        if failed_eval {
+            break
+        }
+        let d: ActivityDatum = dataset.activities[i]
+        let eq_res = match try ferrocal.solver.solve_equilibrium(
+            sys,
+            d.temperature,
+            d.pressure,
+            d.composition,
+            config.solver_opts
+        ) {
+            .Ok(eq) => eq
+            .Err(_) => {
+                failed_eval = true
+                break
+            }
+        }
+        if !eq_res.converged || d.comp_idx >= eq_res.mu.len() {
+            failed_eval = true
+            break
+        }
+        let mu_ref: f64 = match try ferrocal.solver.eval_reference_chemical_potential(
+            sys,
+            d.comp_idx,
+            d.ref_phase,
+            d.temperature,
+            d.pressure,
+            d.ref_comp,
+            config.solver_opts
+        ) {
+            .Ok(v) => v
+            .Err(_) => {
+                failed_eval = true
+                break
+            }
+        }
+        let ln_a: f64 = (eq_res.mu[d.comp_idx] - mu_ref) / (ferrocal.R_GAS * d.temperature)
+        let pred: f64 = if d.is_log_activity { ln_a } else { ln_a.exp() }
+        if !pred.is_finite() {
+            failed_eval = true
+            break
+        }
+        let w: f64 = if d.weight > 0.0 { d.weight } else { 1.0 }
+        let sigma: f64 = config.activity_sigma / w.sqrt()
+        log_lik += gaussian_log_lik(pred - d.activity, sigma)
+    }
+
+    // 5. ZPF tie-line / tie-triangle driving-force likelihood (`gm(phase_k) - mu_target . x_k`).
+    for i in 0..dataset.zpf.len() {
+        if failed_eval {
+            break
+        }
+        let d: ZpfTieLineDatum = dataset.zpf[i]
+        let m_phases: u64 = d.phase_names.len()
+        if m_phases < 2 || d.phase_compositions.len() != m_phases {
+            continue
+        }
+        let n_comp: u64 = sys.elements.len()
+        let x_mid: Vec<f64> = Vec.filled(n_comp, 0.0)
+        for k in 0..m_phases {
+            for c in 0..n_comp {
+                if c < d.phase_compositions[k].len() {
+                    x_mid[c] += d.phase_compositions[k][c]
+                }
+            }
+        }
+        let sum_mid: f64 = 0.0
+        for c in 0..n_comp {
+            x_mid[c] /= m_phases.to_f64()
+            sum_mid += x_mid[c]
+        }
+        if sum_mid <= 0.0 {
+            failed_eval = true
+            break
+        }
+        for c in 0..n_comp {
+            x_mid[c] /= sum_mid
+        }
+
+        let eq_mid = match try ferrocal.solver.solve_equilibrium(
+            sys,
+            d.temperature,
+            d.pressure,
+            x_mid,
+            config.solver_opts
+        ) {
+            .Ok(eq) => eq
+            .Err(_) => {
+                failed_eval = true
+                break
+            }
+        }
+        if !eq_mid.converged {
+            failed_eval = true
+            break
+        }
+
+        let w: f64 = if d.weight > 0.0 { d.weight } else { 1.0 }
+        let sigma: f64 = config.zpf_sigma / w.sqrt()
+        for k in 0..m_phases {
+            let .Some(p_idx) = sys.find_phase_idx(d.phase_names[k]) else {
+                failed_eval = true
+                break
+            }
+            let gm_k: f64 = eval_single_phase_gm_at_comp(
+                sys,
+                p_idx,
+                d.temperature,
+                d.pressure,
+                d.phase_compositions[k]
+            )
+            let mu_dot_x: f64 = ferrocal.math.dot(eq_mid.mu, d.phase_compositions[k])
+            let df_k: f64 = gm_k - mu_dot_x
+            if !df_k.is_finite() {
+                failed_eval = true
+                break
+            }
+            log_lik += gaussian_log_lik(df_k, sigma)
+        }
+    }
+
+    // 6. EquilibriumGm likelihood.
+    for i in 0..dataset.equilibrium_gm.len() {
+        if failed_eval {
+            break
+        }
+        let d: EquilibriumGmDatum = dataset.equilibrium_gm[i]
+        let eq_res = match try ferrocal.solver.solve_equilibrium(
+            sys,
+            d.temperature,
+            d.pressure,
+            d.composition,
+            config.solver_opts
+        ) {
+            .Ok(eq) => eq
+            .Err(_) => {
+                failed_eval = true
+                break
+            }
+        }
+        if !eq_res.converged || !eq_res.gm.is_finite() {
+            failed_eval = true
+            break
+        }
+        let w: f64 = if d.weight > 0.0 { d.weight } else { 1.0 }
+        let sigma: f64 = config.eq_gm_sigma / w.sqrt()
+        log_lik += gaussian_log_lik(eq_res.gm - d.value, sigma)
+    }
+
+    restore_sys_params(mut sys, saved_params)
+
+    if failed_eval || !log_lik.is_finite() {
+        return -std.f64.INFINITY
+    }
+    log_prior + log_lik
+}
+
+// ============================================================================
+// BFGS MAP Optimizer
+// ============================================================================
+
+priv fn eval_neg_log_post_grad(
+    mut sys: ferrocal.model.CompiledSystem,
+    params: Vec<ParameterSpec>,
+    theta: Vec<f64>,
+    dataset: EspeiDataset,
+    lik_config: LikelihoodConfig,
+    fd_eps: f64
+) -> Vec<f64> fails { ferrocal.FerrocalError } {
+    let n: u64 = theta.len()
+    let grad: Vec<f64> = Vec.filled(n, 0.0)
+    let work: Vec<f64> = theta.clone()
+    for i in 0..n {
+        let h: f64 = fd_eps * theta[i].abs().max(1.0)
+        work[i] = theta[i] + h
+        let lp_plus: f64 = eval_log_posterior(mut sys, params, work, dataset, lik_config)?
+        work[i] = theta[i] - h
+        let lp_minus: f64 = eval_log_posterior(mut sys, params, work, dataset, lik_config)?
+        work[i] = theta[i]
+
+        if lp_plus.is_finite() && lp_minus.is_finite() {
+            // Gradient of f(theta) = -log_posterior(theta).
+            grad[i] = -(lp_plus - lp_minus) / (2.0 * h)
+        } else if lp_plus.is_finite() {
+            let lp_0: f64 = eval_log_posterior(mut sys, params, theta, dataset, lik_config)?
+            grad[i] = -(lp_plus - lp_0) / h
+        } else if lp_minus.is_finite() {
+            let lp_0: f64 = eval_log_posterior(mut sys, params, theta, dataset, lik_config)?
+            grad[i] = -(lp_0 - lp_minus) / h
+        } else {
+            grad[i] = 0.0
+        }
+    }
+    grad
+}
+
+/// Finds Maximum A Posteriori (MAP) parameters using BFGS with central finite-difference
+/// gradients and Armijo backtracking line search.
+pub fn optimize_map(
+    mut sys: ferrocal.model.CompiledSystem,
+    params: Vec<ParameterSpec>,
+    dataset: EspeiDataset,
+    lik_config: LikelihoodConfig,
+    map_config: MapConfig
+) -> MapResult fails { ferrocal.FerrocalError } {
+    let n: u64 = params.len()
+    if n == 0 {
+        fail .InvalidInput { message: "optimize_map requires at least one parameter" }
+    }
+
+    let theta: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        theta.push(params[i].initial)
+    }
+
+    let lp: f64 = eval_log_posterior(mut sys, params, theta, dataset, lik_config)?
+    if !lp.is_finite() {
+        fail .InvalidInput { message: "initial parameters have non-finite log-posterior in optimize_map" }
+    }
+    let f_val: f64 = -lp
+    let g: Vec<f64> = eval_neg_log_post_grad(mut sys, params, theta, dataset, lik_config, map_config.fd_eps)?
+    let g_norm: f64 = ferrocal.math.norm2(g)
+
+    let h_inv: ferrocal.math.Matrix = ferrocal.math.Matrix.identity(n)
+    let converged: bool = g_norm <= map_config.grad_tol
+    let iters: u64 = 0
+
+    for iter in 0..map_config.max_iters {
+        if converged {
+            break
+        }
+        iters = iter + 1
+
+        // Compute search direction p = -H * g.
+        let hg: Vec<f64> = h_inv.mul_vec(g)
+        let p_dir: Vec<f64> = Vec.with_capacity(n)
+        for i in 0..n {
+            p_dir.push(-hg[i])
+        }
+        let g_dot_p: f64 = ferrocal.math.dot(g, p_dir)
+        if !g_dot_p.is_finite() || g_dot_p >= 0.0 {
+            h_inv = ferrocal.math.Matrix.identity(n)
+            for i in 0..n {
+                p_dir[i] = -g[i]
+            }
+            g_dot_p = ferrocal.math.dot(g, p_dir)
+        }
+
+        // Armijo backtracking line search.
+        let alpha: f64 = 1.0
+        let c1: f64 = 1.0e-4
+        let accepted: bool = false
+        let next_theta: Vec<f64> = Vec.filled(n, 0.0)
+        let next_f: f64 = f_val
+
+        for _ls in 0..25 {
+            for i in 0..n {
+                next_theta[i] = theta[i] + alpha * p_dir[i]
+            }
+            let cand_lp: f64 = eval_log_posterior(mut sys, params, next_theta, dataset, lik_config)?
+            if cand_lp.is_finite() {
+                let cand_f: f64 = -cand_lp
+                if cand_f <= f_val + c1 * alpha * g_dot_p {
+                    next_f = cand_f
+                    accepted = true
+                    break
+                }
+            }
+            alpha *= 0.5
+        }
+
+        if !accepted {
+            break
+        }
+
+        let s_vec: Vec<f64> = Vec.with_capacity(n)
+        for i in 0..n {
+            s_vec.push(next_theta[i] - theta[i])
+        }
+        let step_norm: f64 = ferrocal.math.norm2(s_vec)
+
+        let next_g: Vec<f64> = eval_neg_log_post_grad(mut sys, params, next_theta, dataset, lik_config, map_config.fd_eps)?
+        let y_vec: Vec<f64> = Vec.with_capacity(n)
+        for i in 0..n {
+            y_vec.push(next_g[i] - g[i])
+        }
+
+        // Curvature-guarded BFGS inverse-Hessian update.
+        let ys: f64 = ferrocal.math.dot(y_vec, s_vec)
+        let y_norm: f64 = ferrocal.math.norm2(y_vec)
+        if ys > 1.0e-14 * y_norm * step_norm {
+            let rho: f64 = 1.0 / ys
+            let hy: Vec<f64> = h_inv.mul_vec(y_vec)
+            let yhy: f64 = ferrocal.math.dot(y_vec, hy)
+            let scale_ss: f64 = (1.0 + rho * yhy) * rho
+            for r in 0..n {
+                for c in 0..n {
+                    let old_v: f64 = h_inv.get(r, c)
+                    let upd: f64 = scale_ss * s_vec[r] * s_vec[c] - rho * (s_vec[r] * hy[c] + hy[r] * s_vec[c])
+                    h_inv.set(r, c, old_v + upd)
+                }
+            }
+        }
+
+        theta = move next_theta
+        f_val = next_f
+        g = move next_g
+        g_norm = ferrocal.math.norm2(g)
+
+        if g_norm <= map_config.grad_tol || step_norm <= map_config.step_tol * (1.0 + ferrocal.math.norm2(theta)) {
+            converged = true
+            break
+        }
+    }
+
+    MapResult {
+        params: move theta,
+        log_prob: -f_val,
+        grad_norm: g_norm,
+        iterations: iters,
+        converged: converged
+    }
+}
+
+// ============================================================================
+// Goodman-Weare Affine-Invariant & Differential Evolution Ensemble MCMC
+// ============================================================================
+
+/// Runs red-black split ensemble MCMC (`Stretch`, `DifferentialEvolution`, or `Hybrid` moves),
+/// tracks full 3D chain and MAP state, and computes Vehtari et al. (2021) diagnostics.
+pub fn run_mcmc(
+    mut sys: ferrocal.model.CompiledSystem,
+    params: Vec<ParameterSpec>,
+    dataset: EspeiDataset,
+    lik_config: LikelihoodConfig,
+    mcmc_config: McmcConfig
+) -> McmcResult fails { ferrocal.FerrocalError } {
+    let n_dim: u64 = params.len()
+    if n_dim == 0 {
+        fail .InvalidInput { message: "run_mcmc requires at least one parameter" }
+    }
+    if mcmc_config.n_steps == 0 {
+        fail .InvalidInput { message: "mcmc_config.n_steps must be >= 1" }
+    }
+    if !mcmc_config.init_spread.is_finite() || mcmc_config.init_spread < 0.0 {
+        fail .InvalidInput { message: "mcmc_config.init_spread must be finite and >= 0.0" }
+    }
+
+    let needs_de: bool = match mcmc_config.move_kind {
+        .Stretch(_) => false
+        .DifferentialEvolution(_) => true
+        .Hybrid { .. } => true
+    }
+    let min_walkers: u64 = if needs_de { 4 } else { 2 }
+    let auto_walkers: u64 = if 2 * n_dim > 8 { 2 * n_dim } else { 8 }
+    let n_walkers: u64 = if mcmc_config.n_walkers == 0 {
+        auto_walkers
+    } else {
+        if mcmc_config.n_walkers < min_walkers || (mcmc_config.n_walkers % 2) != 0 {
+            fail .InvalidInput { message: "mcmc_config.n_walkers must be an even integer >= $min_walkers" }
+        }
+        mcmc_config.n_walkers
+    }
+    let half: u64 = n_walkers / 2
+
+    let param_names: Vec<str> = Vec.with_capacity(n_dim)
+    let theta0: Vec<f64> = Vec.with_capacity(n_dim)
+    for d in 0..n_dim {
+        param_names.push(params[d].name.clone())
+        theta0.push(params[d].initial)
+    }
+
+    let rng: Xoshiro256 = Xoshiro256.from_seed(mcmc_config.seed)
+
+    // Initialize walker ensemble around `theta0` within prior support.
+    let walkers: Vec<Vec<f64>> = Vec.with_capacity(n_walkers)
+    for _ in 0..n_walkers {
+        let pos: Vec<f64> = theta0.clone()
+        for d in 0..n_dim {
+            let scale: f64 = theta0[d].abs().max(1.0) * mcmc_config.init_spread
+            if scale == 0.0 {
+                continue
+            }
+            let cand: f64 = theta0[d] + scale * rng.next_normal()
+            if !prior_in_support(params[d].prior, cand) {
+                let found: f64 = theta0[d]
+                let shrunk: f64 = scale * 0.5
+                for _ in 0..32 {
+                    let trial: f64 = theta0[d] + shrunk * rng.next_normal()
+                    if prior_in_support(params[d].prior, trial) {
+                        found = trial
+                        break
+                    }
+                    shrunk *= 0.5
+                }
+                cand = found
+            }
+            pos[d] = cand
+        }
+        walkers.push(move pos)
+    }
+
+    // Evaluate initial log-posterior for every walker.
+    let lnp: Vec<f64> = Vec.with_capacity(n_walkers)
+    let best_log_prob: f64 = -std.f64.INFINITY
+    let best_params: Vec<f64> = theta0.clone()
+    for w in 0..n_walkers {
+        let lp: f64 = eval_log_posterior(mut sys, params, walkers[w], dataset, lik_config)?
+        lnp.push(lp)
+        if lp > best_log_prob {
+            best_log_prob = lp
+            best_params = walkers[w].clone()
+        }
+    }
+
+    let chain: Vec<Vec<Vec<f64>>> = Vec.with_capacity(mcmc_config.n_steps)
+    let log_prob_chain: Vec<Vec<f64>> = Vec.with_capacity(mcmc_config.n_steps)
+    let accepted_count: u64 = 0
+    let total_proposals: u64 = 0
+
+    let dim_minus_one: f64 = n_dim.to_f64() - 1.0
+    let default_de_gamma: f64 = 2.38 / (2.0 * n_dim.to_f64()).sqrt()
+
+    for _step in 0..mcmc_config.n_steps {
+        for half_idx in 0..2 {
+            let active_start: u64 = if half_idx == 0 { 0 } else { half }
+            let comp_start: u64 = if half_idx == 0 { half } else { 0 }
+
+            let use_stretch: bool = match mcmc_config.move_kind {
+                .Stretch(_) => true
+                .DifferentialEvolution(_) => false
+                .Hybrid { stretch_prob, .. } => rng.next_f64() < stretch_prob
+            }
+
+            let proposals: Vec<Vec<f64>> = Vec.with_capacity(half)
+            let log_factors: Vec<f64> = Vec.with_capacity(half)
+            let u_accs: Vec<f64> = Vec.with_capacity(half)
+
+            if use_stretch {
+                let a: f64 = match mcmc_config.move_kind {
+                    .Stretch(av) => av
+                    .Hybrid { stretch_a, .. } => stretch_a
+                    _ => 2.0
+                }
+                for i in 0..half {
+                    let partner_idx: u64 = comp_start + rng.gen_range(half)
+                    let z: f64 = rng.next_stretch_z(a)
+                    log_factors.push(dim_minus_one * z.ln())
+                    u_accs.push(rng.next_f64_open())
+
+                    let prop: Vec<f64> = Vec.with_capacity(n_dim)
+                    for d in 0..n_dim {
+                        let pv: f64 = walkers[partner_idx][d] + z * (walkers[active_start + i][d] - walkers[partner_idx][d])
+                        prop.push(pv)
+                    }
+                    proposals.push(move prop)
+                }
+            } else {
+                let raw_gamma: f64 = match mcmc_config.move_kind {
+                    .DifferentialEvolution(gv) => gv
+                    .Hybrid { de_gamma, .. } => de_gamma
+                    _ => 0.0
+                }
+                let base_gamma: f64 = if raw_gamma > 0.0 { raw_gamma } else { default_de_gamma }
+                for i in 0..half {
+                    let r1_local: u64 = rng.gen_range(half)
+                    let r2_local: u64 = rng.gen_range(half - 1)
+                    if r2_local >= r1_local {
+                        r2_local += 1
+                    }
+                    let r1: u64 = comp_start + r1_local
+                    let r2: u64 = comp_start + r2_local
+                    let gamma: f64 = if rng.next_f64() < 0.1 { 1.0 } else { base_gamma }
+                    log_factors.push(0.0)
+                    u_accs.push(rng.next_f64_open())
+
+                    let prop: Vec<f64> = Vec.with_capacity(n_dim)
+                    for d in 0..n_dim {
+                        let eps: f64 = 1.0e-5 * rng.next_normal()
+                        let pv: f64 = walkers[active_start + i][d] + gamma * (walkers[r1][d] - walkers[r2][d]) + eps
+                        prop.push(pv)
+                    }
+                    proposals.push(move prop)
+                }
+            }
+
+            for i in 0..half {
+                let w_idx: u64 = active_start + i
+                let lnp_prop: f64 = eval_log_posterior(mut sys, params, proposals[i], dataset, lik_config)?
+                let lnp_cur: f64 = lnp[w_idx]
+                let accept: bool = if !lnp_prop.is_finite() {
+                    false
+                } else if !lnp_cur.is_finite() {
+                    true
+                } else {
+                    let log_ratio: f64 = log_factors[i] + lnp_prop - lnp_cur
+                    u_accs[i].ln() < log_ratio
+                }
+
+                total_proposals += 1
+                if accept {
+                    accepted_count += 1
+                    walkers[w_idx] = proposals[i].clone()
+                    lnp[w_idx] = lnp_prop
+                    if lnp_prop > best_log_prob {
+                        best_log_prob = lnp_prop
+                        best_params = proposals[i].clone()
+                    }
+                }
+            }
+        }
+
+        // Record step snapshot across all walkers.
+        let step_walkers: Vec<Vec<f64>> = Vec.with_capacity(n_walkers)
+        for w in 0..n_walkers {
+            step_walkers.push(walkers[w].clone())
+        }
+        chain.push(move step_walkers)
+        log_prob_chain.push(lnp.clone())
+    }
+
+    let acceptance_rate: f64 = if total_proposals > 0 {
+        accepted_count.to_f64() / total_proposals.to_f64()
+    } else {
+        0.0
+    }
+
+    let diagnostics: ConvergenceDiagnostics = compute_diagnostics(chain, param_names, mcmc_config.burn_in)
+
+    McmcResult {
+        param_names: move param_names,
+        chain: move chain,
+        log_prob_chain: move log_prob_chain,
+        best_params: move best_params,
+        best_log_prob: best_log_prob,
+        acceptance_rate: acceptance_rate,
+        diagnostics: move diagnostics
+    }
+}

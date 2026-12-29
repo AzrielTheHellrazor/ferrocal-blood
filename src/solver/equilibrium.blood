@@ -1,0 +1,2801 @@
+namespace ferrocal.solver
+
+priv const ABSENT_ELEM_TOL: f64 = 1.0e-14
+priv const MIN_PHASE_FRACTION: f64 = 1.0e-10
+priv const LP_PREFILTER_LIMIT: u64 = 500
+
+/// Active internal phase instance during local KKT minimization.
+priv struct ActivePhase {
+    phase_idx: u64
+    n_fu: f64
+    y: Vec<f64>
+}
+
+/// Active-element projection of a phase's sublattice and charge constraints.
+priv struct PhaseMask {
+    active_y: Vec<u64>
+    subl_active_pos: Vec<Vec<u64>>
+    has_charge: bool
+    charge_act: Vec<f64>
+    feasible: bool
+}
+
+/// Global lower convex hull starting point.
+priv struct HullStart {
+    active_indices: Vec<u64>
+    weights: Vec<f64>
+    mu: Vec<f64>
+    gm_hull: f64
+}
+
+/// Candidate phase configuration discovered by driving-force scan.
+priv struct DormantCandidate {
+    phase_idx: u64
+    y: Vec<f64>
+    x: Vec<f64>
+    moles_fu: f64
+    driving_force: f64
+}
+
+// ---------------------------------------------------------------------------
+// Input Validation & Helper Utilities
+// ---------------------------------------------------------------------------
+
+priv fn validate_tp(t: f64, p: f64) fails { ferrocal.FerrocalError } {
+    if !t.is_finite() || t <= 0.0 {
+        fail .InvalidInput { message: "temperature must be finite and > 0 K" }
+    }
+    if !p.is_finite() || p <= 0.0 {
+        fail .InvalidInput { message: "pressure must be finite and > 0 Pa" }
+    }
+}
+
+priv fn validate_and_normalize_x(target_x: Vec<f64>, n_el: u64) -> Vec<f64> fails { ferrocal.FerrocalError } {
+    if target_x.len() != n_el {
+        fail .InvalidInput { message: "target_x length does not match system element count" }
+    }
+    let sum: f64 = 0.0
+    for i in 0..n_el {
+        let v: f64 = target_x[i]
+        if !v.is_finite() || v < -1.0e-12 {
+            fail .InvalidInput { message: "target_x contains invalid mole fraction" }
+        }
+        sum += v.max(0.0)
+    }
+    if sum <= 0.0 || (sum - 1.0).abs() > 1.0e-4 {
+        fail .InvalidInput { message: "target_x must sum to 1.0" }
+    }
+    let out: Vec<f64> = Vec.filled(n_el, 0.0)
+    let inv: f64 = 1.0 / sum
+    for i in 0..n_el {
+        out[i] = target_x[i].max(0.0) * inv
+    }
+    out
+}
+
+priv fn vec_inf_diff(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let best: f64 = 0.0
+    for i in 0..n {
+        let d: f64 = (a[i] - b[i]).abs()
+        if d > best {
+            best = d
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// PhaseMask & Constrained Projection
+// ---------------------------------------------------------------------------
+
+priv fn build_phase_mask(
+    sys: ferrocal.model.CompiledSystem,
+    phase: ferrocal.model.CompiledPhase,
+    is_present: Vec<bool>
+) -> PhaseMask {
+    let dof: u64 = phase.dof
+    let n_el: u64 = sys.elements.len()
+    let n_subl: u64 = phase.subl_counts.len()
+
+    let active_y: Vec<u64> = []
+    let subl_active_pos: Vec<Vec<u64>> = []
+    let feasible: bool = true
+
+    for s in 0..n_subl {
+        let start: u64 = phase.subl_offsets[s]
+        let sz: u64 = phase.subl_counts[s]
+        let pos_list: Vec<u64> = []
+        for c in 0..sz {
+            let j: u64 = start + c
+            let has_absent: bool = for k in 0..n_el {
+                if !is_present[k] {
+                    let coeff: f64 = if phase.ionic_liquid is .Some(il) {
+                        il.species_stoich_matrix[k * dof + j]
+                    } else {
+                        phase.stoich_matrix[k * dof + j]
+                    }
+                    if coeff > 0.0 {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+            if !has_absent {
+                let pos: u64 = active_y.len()
+                active_y.push(j)
+                pos_list.push(pos)
+            }
+        }
+        if pos_list.is_empty() {
+            feasible = false
+        }
+        subl_active_pos.push(move pos_list)
+    }
+
+    // Ensure at least one non-vacancy active constituent exists.
+    let has_real: bool = for a in 0..active_y.len() {
+        if !phase.is_vacancy[active_y[a]] {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_real {
+        feasible = false
+    }
+
+    let has_charge: bool = false
+    let charge_act: Vec<f64> = []
+    if feasible {
+        if phase.ionic_solid is .Some(iso) {
+            for a in 0..active_y.len() {
+                charge_act.push(iso.weighted_charges[active_y[a]])
+            }
+            let all_uniform: bool = true
+            let uniform_net: f64 = 0.0
+            let min_q: f64 = 0.0
+            let max_q: f64 = 0.0
+            for s in 0..subl_active_pos.len() {
+                let q0: f64 = charge_act[subl_active_pos[s][0]]
+                let s_min: f64 = q0
+                let s_max: f64 = q0
+                for idx in 1..subl_active_pos[s].len() {
+                    let qp: f64 = charge_act[subl_active_pos[s][idx]]
+                    if (qp - q0).abs() > 1.0e-12 {
+                        all_uniform = false
+                    }
+                    if qp < s_min { s_min = qp }
+                    if qp > s_max { s_max = qp }
+                }
+                uniform_net += q0
+                min_q += s_min
+                max_q += s_max
+            }
+            if all_uniform {
+                if uniform_net.abs() > 1.0e-10 {
+                    feasible = false
+                }
+            } else if min_q > 1.0e-10 || max_q < -1.0e-10 {
+                feasible = false
+            } else {
+                has_charge = true
+            }
+        }
+    }
+
+    PhaseMask {
+        active_y: move active_y,
+        subl_active_pos: move subl_active_pos,
+        has_charge: has_charge,
+        charge_act: move charge_act,
+        feasible: feasible
+    }
+}
+
+priv fn project_masked_charge_inplace(mask: PhaseMask, mut y: Vec<f64>, eps: f64) {
+    let n_a: u64 = mask.active_y.len()
+    for _iter in 0..20 {
+        let q: f64 = 0.0
+        for pos in 0..n_a {
+            q += mask.charge_act[pos] * y[mask.active_y[pos]]
+        }
+        if q.abs() <= 1.0e-13 {
+            return ()
+        }
+
+        let g: Vec<f64> = Vec.filled(n_a, 0.0)
+        let is_free: Vec<bool> = Vec.filled(n_a, false)
+        for s in 0..mask.subl_active_pos.len() {
+            let sz: u64 = mask.subl_active_pos[s].len()
+            if sz <= 1 {
+                continue
+            }
+            let free_list: Vec<u64> = mask.subl_active_pos[s].clone()
+            for _inner in 0..sz {
+                if free_list.len() <= 1 {
+                    break
+                }
+                let sum_c: f64 = 0.0
+                for idx in 0..free_list.len() {
+                    sum_c += mask.charge_act[free_list[idx]]
+                }
+                let mean_c: f64 = sum_c / free_list.len().to_f64()
+                let blocked: bool = false
+                let next_free: Vec<u64> = []
+                for idx in 0..free_list.len() {
+                    let pos: u64 = free_list[idx]
+                    let gp: f64 = mask.charge_act[pos] - mean_c
+                    let dir: f64 = -q * gp
+                    if y[mask.active_y[pos]] <= eps + 1.0e-15 && dir < 0.0 {
+                        blocked = true
+                    } else {
+                        next_free.push(pos)
+                    }
+                }
+                if !blocked {
+                    for idx in 0..free_list.len() {
+                        let pos: u64 = free_list[idx]
+                        g[pos] = mask.charge_act[pos] - mean_c
+                        is_free[pos] = true
+                    }
+                    break
+                }
+                free_list = move next_free
+            }
+        }
+
+        let denom: f64 = 0.0
+        for pos in 0..n_a {
+            if is_free[pos] {
+                denom += g[pos] * g[pos]
+            }
+        }
+        if denom <= 1.0e-30 {
+            break
+        }
+        let raw_step: f64 = -q / denom
+        let alpha: f64 = 1.0
+        for pos in 0..n_a {
+            if is_free[pos] {
+                let delta: f64 = raw_step * g[pos]
+                let yj: f64 = y[mask.active_y[pos]]
+                if delta < 0.0 && yj + delta < eps {
+                    let max_a: f64 = ((yj - eps) / (-delta)).max(0.0)
+                    if max_a < alpha {
+                        alpha = max_a
+                    }
+                }
+            }
+        }
+        if alpha <= 0.0 {
+            break
+        }
+        for pos in 0..n_a {
+            if is_free[pos] {
+                let j: u64 = mask.active_y[pos]
+                y[j] = (y[j] + alpha * raw_step * g[pos]).max(eps)
+            }
+        }
+    }
+
+    let q_rem: f64 = 0.0
+    for pos in 0..n_a {
+        q_rem += mask.charge_act[pos] * y[mask.active_y[pos]]
+    }
+    if q_rem.abs() <= 1.0e-12 {
+        return ()
+    }
+    let maximize: bool = q_rem < 0.0
+    let y_ext: Vec<f64> = y.clone()
+    let q_ext: f64 = 0.0
+    for s in 0..mask.subl_active_pos.len() {
+        let m: u64 = mask.subl_active_pos[s].len()
+        if m == 0 {
+            continue
+        }
+        if m == 1 {
+            let p0: u64 = mask.subl_active_pos[s][0]
+            y_ext[mask.active_y[p0]] = 1.0
+            q_ext += mask.charge_act[p0]
+            continue
+        }
+        let best_p: u64 = mask.subl_active_pos[s][0]
+        for idx in 1..m {
+            let p_cur: u64 = mask.subl_active_pos[s][idx]
+            if (maximize && mask.charge_act[p_cur] > mask.charge_act[best_p])
+                || (!maximize && mask.charge_act[p_cur] < mask.charge_act[best_p])
+            {
+                best_p = p_cur
+            }
+        }
+        let hi: f64 = 1.0 - (m - 1).to_f64() * eps
+        for idx in 0..m {
+            let p_cur: u64 = mask.subl_active_pos[s][idx]
+            let val: f64 = if p_cur == best_p { hi } else { eps }
+            y_ext[mask.active_y[p_cur]] = val
+            q_ext += mask.charge_act[p_cur] * val
+        }
+    }
+    if (q_rem > 0.0 && q_ext < 0.0) || (q_rem < 0.0 && q_ext > 0.0) {
+        let lam: f64 = (q_rem / (q_rem - q_ext)).max(0.0).min(1.0)
+        let oml: f64 = 1.0 - lam
+        for pos in 0..n_a {
+            let j: u64 = mask.active_y[pos]
+            y[j] = (oml * y[j] + lam * y_ext[j]).max(eps)
+        }
+    }
+}
+
+priv fn normalize_masked_y(mask: PhaseMask, mut y: Vec<f64>, min_y: f64) {
+    let eps: f64 = if min_y > 0.0 { min_y } else { 1.0e-12 }
+    let is_act: Vec<bool> = Vec.filled(y.len(), false)
+    for pos in 0..mask.active_y.len() {
+        is_act[mask.active_y[pos]] = true
+    }
+    for j in 0..y.len() {
+        if !is_act[j] {
+            y[j] = 0.0
+        }
+    }
+    for s in 0..mask.subl_active_pos.len() {
+        let m: u64 = mask.subl_active_pos[s].len()
+        if m == 0 {
+            continue
+        }
+        if m == 1 {
+            y[mask.active_y[mask.subl_active_pos[s][0]]] = 1.0
+            continue
+        }
+        let sum: f64 = 0.0
+        for idx in 0..m {
+            let j: u64 = mask.active_y[mask.subl_active_pos[s][idx]]
+            let v: f64 = if y[j].is_finite() { y[j].max(eps) } else { eps }
+            y[j] = v
+            sum += v
+        }
+        let inv: f64 = 1.0 / sum
+        for idx in 0..m {
+            let j: u64 = mask.active_y[mask.subl_active_pos[s][idx]]
+            y[j] *= inv
+        }
+    }
+    if mask.has_charge {
+        project_masked_charge_inplace(mask, mut y, eps)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global Convex Hull LP
+// ---------------------------------------------------------------------------
+
+priv fn prefilter_hull_candidates(
+    all_points: Vec<SamplePoint>,
+    candidates: Vec<u64>,
+    present_elems: Vec<u64>
+) -> Vec<u64> {
+    let n_p: u64 = present_elems.len()
+    let bins: f64 = if n_p <= 3 { 36.0 } else { 14.0 }
+    let n_buckets: u64 = 1024
+    let bucket_keys_phase: Vec<Vec<u64>> = []
+    let bucket_keys_comp: Vec<Vec<Vec<i64>>> = []
+    let bucket_best_idx: Vec<Vec<u64>> = []
+    let bucket_best_gm: Vec<Vec<f64>> = []
+    for _b in 0..n_buckets {
+        bucket_keys_phase.push([])
+        bucket_keys_comp.push([])
+        bucket_best_idx.push([])
+        bucket_best_gm.push([])
+    }
+
+    let keep_extreme: Vec<u64> = []
+    for pi in 0..n_p {
+        let ei: u64 = present_elems[pi]
+        let best_k: u64 = candidates[0]
+        let best_x: f64 = all_points[best_k].x[ei]
+        let best_g: f64 = all_points[best_k].gm
+        for ci in 1..candidates.len() {
+            let k: u64 = candidates[ci]
+            let xk: f64 = all_points[k].x[ei]
+            let gk: f64 = all_points[k].gm
+            if xk > best_x + 1.0e-12 || ((xk - best_x).abs() <= 1.0e-12 && gk < best_g) {
+                best_k = k
+                best_x = xk
+                best_g = gk
+            }
+        }
+        keep_extreme.push(best_k)
+    }
+
+    for ci in 0..candidates.len() {
+        let k: u64 = candidates[ci]
+        let p_idx: u64 = all_points[k].phase_idx
+        let key: Vec<i64> = []
+        let h: u64 = (p_idx * 131 + 17) % n_buckets
+        for pi in 0..n_p {
+            let ei: u64 = present_elems[pi]
+            let q: i64 = (all_points[k].x[ei] * bins + 0.5).to_i64()
+            let qu: u64 = if q < 0 { 0 } else { q.to_u64() }
+            key.push(q)
+            h = (h * 31 + (qu % n_buckets)) % n_buckets
+        }
+        let matched: u64 = bucket_keys_phase[h].len()
+        for bi in 0..bucket_keys_phase[h].len() {
+            if bucket_keys_phase[h][bi] == p_idx {
+                let same: bool = for pi in 0..n_p {
+                    if bucket_keys_comp[h][bi][pi] != key[pi] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if same {
+                    matched = bi
+                    break
+                }
+            }
+        }
+        if matched < bucket_keys_phase[h].len() {
+            if all_points[k].gm < bucket_best_gm[h][matched] {
+                bucket_best_idx[h][matched] = k
+                bucket_best_gm[h][matched] = all_points[k].gm
+            }
+        } else {
+            bucket_keys_phase[h].push(p_idx)
+            bucket_keys_comp[h].push(move key)
+            bucket_best_idx[h].push(k)
+            bucket_best_gm[h].push(all_points[k].gm)
+        }
+    }
+
+    let kept_flag: Vec<bool> = Vec.filled(all_points.len(), false)
+    let out: Vec<u64> = []
+    for i in 0..keep_extreme.len() {
+        let k: u64 = keep_extreme[i]
+        if !kept_flag[k] {
+            kept_flag[k] = true
+            out.push(k)
+        }
+    }
+    for b in 0..n_buckets {
+        for bi in 0..bucket_best_idx[b].len() {
+            let k: u64 = bucket_best_idx[b][bi]
+            if !kept_flag[k] {
+                kept_flag[k] = true
+                out.push(k)
+            }
+        }
+    }
+    out
+}
+
+priv fn tangent_plane_err(
+    all_points: Vec<SamplePoint>,
+    active_indices: Vec<u64>,
+    present_elems: Vec<u64>,
+    mu_p: Vec<f64>
+) -> f64 {
+    let best: f64 = 0.0
+    for i in 0..active_indices.len() {
+        let k: u64 = active_indices[i]
+        let dot_v: f64 = 0.0
+        for pi in 0..present_elems.len() {
+            dot_v += all_points[k].x[present_elems[pi]] * mu_p[pi]
+        }
+        let err: f64 = (dot_v - all_points[k].gm).abs()
+        if err > best {
+            best = err
+        }
+    }
+    best
+}
+
+priv fn solve_global_hull_lp(
+    all_points: Vec<SamplePoint>,
+    target_x: Vec<f64>,
+    present_elems: Vec<u64>,
+    is_present: Vec<bool>
+) -> HullStart fails { ferrocal.FerrocalError } {
+    let n_el: u64 = target_x.len()
+    let n_p: u64 = present_elems.len()
+    if all_points.is_empty() {
+        fail .Numerical { message: "no valid sampled phase points for global hull LP" }
+    }
+
+    let candidates: Vec<u64> = []
+    for k in 0..all_points.len() {
+        let valid: bool = for ei in 0..n_el {
+            if !is_present[ei] && all_points[k].x[ei] > 1.0e-10 {
+                break false
+            }
+        } else {
+            true
+        }
+        if valid {
+            candidates.push(k)
+        }
+    }
+    if candidates.is_empty() {
+        for k in 0..all_points.len() {
+            let valid: bool = for ei in 0..n_el {
+                if !is_present[ei] && all_points[k].x[ei] > 1.0e-6 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if valid {
+                candidates.push(k)
+            }
+        }
+    }
+    if candidates.is_empty() {
+        fail .Numerical { message: "no sampled configuration compatible with target composition" }
+    }
+
+    // Pure component fast path.
+    if n_p == 1 {
+        let best_k: u64 = candidates[0]
+        let best_gm: f64 = all_points[best_k].gm
+        for i in 1..candidates.len() {
+            let k: u64 = candidates[i]
+            if all_points[k].gm < best_gm {
+                best_gm = all_points[k].gm
+                best_k = k
+            }
+        }
+        let mu: Vec<f64> = Vec.filled(n_el, -std.f64.INFINITY)
+        mu[present_elems[0]] = best_gm
+        return HullStart {
+            active_indices: [best_k],
+            weights: [1.0],
+            mu: move mu,
+            gm_hull: best_gm
+        }
+    }
+
+    let lp_cands: Vec<u64> = if candidates.len() > LP_PREFILTER_LIMIT {
+        prefilter_hull_candidates(all_points, candidates, present_elems)
+    } else {
+        candidates
+    }
+
+    let target_p: Vec<f64> = Vec.filled(n_p, 0.0)
+    let sum_p: f64 = 0.0
+    for pi in 0..n_p {
+        let v: f64 = target_x[present_elems[pi]]
+        target_p[pi] = v
+        sum_p += v
+    }
+    for pi in 0..n_p {
+        target_p[pi] /= sum_p
+    }
+
+    let gm_min: f64 = all_points[lp_cands[0]].gm
+    let gm_max: f64 = gm_min
+    for i in 1..lp_cands.len() {
+        let g: f64 = all_points[lp_cands[i]].gm
+        if g < gm_min { gm_min = g }
+        if g > gm_max { gm_max = g }
+    }
+    let gm_scale: f64 = (gm_max - gm_min).max(1.0)
+
+    let n_cand: u64 = lp_cands.len()
+    let energies: Vec<f64> = Vec.filled(n_cand, 0.0)
+    let comp_mat: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(n_p, n_cand)
+    for j in 0..n_cand {
+        let k: u64 = lp_cands[j]
+        energies[j] = (all_points[k].gm - gm_min) / gm_scale
+        for pi in 0..n_p {
+            let x_val: f64 = all_points[k].x[present_elems[pi]]
+            let floor_v: f64 = if target_p[pi] > 1.0e-6 { 1.0e-9 } else { 0.0 }
+            if x_val > floor_v {
+                comp_mat.set(pi, j, x_val)
+            }
+        }
+    }
+
+    let lp_sol: ferrocal.math.LpSolution = ferrocal.math.solve_hull_lp(energies, comp_mat, target_p)?
+    if !lp_sol.feasible {
+        fail .Numerical { message: "global convex-hull LP is infeasible" }
+    }
+
+    let active_indices: Vec<u64> = []
+    let weights: Vec<f64> = []
+    let w_sum: f64 = 0.0
+    for j in 0..n_cand {
+        let w: f64 = lp_sol.x[j]
+        if w > 1.0e-11 {
+            active_indices.push(lp_cands[j])
+            weights.push(w)
+            w_sum += w
+        }
+    }
+    if active_indices.is_empty() || w_sum <= 0.0 {
+        fail .Numerical { message: "global convex-hull LP returned zero active phase weights" }
+    }
+    let gm_hull: f64 = 0.0
+    for i in 0..weights.len() {
+        weights[i] /= w_sum
+        gm_hull += weights[i] * all_points[active_indices[i]].gm
+    }
+
+    // Recover tangent-plane chemical potentials over present_elems.
+    let p_cnt: u64 = active_indices.len()
+    let x_mat: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(p_cnt, n_p)
+    let g_vec: Vec<f64> = Vec.filled(p_cnt, 0.0)
+    for row in 0..p_cnt {
+        let k: u64 = active_indices[row]
+        for col in 0..n_p {
+            x_mat.set(row, col, all_points[k].x[present_elems[col]])
+        }
+        g_vec[row] = all_points[k].gm
+    }
+
+    let mu_p: Vec<f64> = Vec.filled(n_p, gm_hull)
+    let got_mu: bool = false
+
+    if p_cnt == n_p {
+        let sol_res: Option<Vec<f64>> = match try ferrocal.math.solve_lu(x_mat, g_vec) {
+            .Ok(v) => .Some(v)
+            .Err(_) => .None
+        }
+        if sol_res is .Some(sol) {
+            let finite_ok: bool = for i in 0..n_p {
+                if !sol[i].is_finite() { break false }
+            } else {
+                true
+            }
+            if finite_ok {
+                for i in 0..n_p { mu_p[i] = sol[i] }
+                got_mu = true
+            }
+        }
+    }
+
+    if !got_mu && lp_sol.duals.len() == n_p {
+        let pos: Vec<f64> = Vec.filled(n_p, 0.0)
+        let neg: Vec<f64> = Vec.filled(n_p, 0.0)
+        for i in 0..n_p {
+            pos[i] = gm_min + lp_sol.duals[i] * gm_scale
+            neg[i] = gm_min - lp_sol.duals[i] * gm_scale
+        }
+        let err_p: f64 = tangent_plane_err(all_points, active_indices, present_elems, pos)
+        let err_n: f64 = tangent_plane_err(all_points, active_indices, present_elems, neg)
+        if err_p <= err_n && err_p < 1.0e-3 * gm_scale {
+            for i in 0..n_p { mu_p[i] = pos[i] }
+            got_mu = true
+        } else if err_n < 1.0e-3 * gm_scale {
+            for i in 0..n_p { mu_p[i] = neg[i] }
+            got_mu = true
+        }
+    }
+
+    if !got_mu {
+        let svd_mu: Vec<f64> = ferrocal.math.solve_svd_pinv(x_mat, g_vec, 1.0e-11)
+        let finite_ok: bool = for i in 0..n_p {
+            if !svd_mu[i].is_finite() { break false }
+        } else {
+            true
+        }
+        if finite_ok {
+            for i in 0..n_p { mu_p[i] = svd_mu[i] }
+        }
+    }
+
+    let mu: Vec<f64> = Vec.filled(n_el, -std.f64.INFINITY)
+    for pi in 0..n_p {
+        mu[present_elems[pi]] = mu_p[pi]
+    }
+
+    HullStart {
+        active_indices: move active_indices,
+        weights: move weights,
+        mu: move mu,
+        gm_hull: gm_hull
+    }
+}
+
+/// Initializes deduplicated active phases from `HullStart`, preserving miscibility-gap instances
+/// separated by `> merge_tol`.
+priv fn init_active_from_hull(
+    sys: ferrocal.model.CompiledSystem,
+    masks: Vec<PhaseMask>,
+    all_points: Vec<SamplePoint>,
+    hull: HullStart,
+    opts: SolverOptions
+) -> Vec<ActivePhase> {
+    let cl_phase: Vec<u64> = []
+    let cl_weight: Vec<f64> = []
+    let cl_y_w: Vec<Vec<f64>> = []
+    let cl_y_rep: Vec<Vec<f64>> = []
+
+    for i in 0..hull.active_indices.len() {
+        let w: f64 = hull.weights[i]
+        if w <= 1.0e-12 {
+            continue
+        }
+        let k: u64 = hull.active_indices[i]
+        let p_idx: u64 = all_points[k].phase_idx
+        if !masks[p_idx].feasible {
+            continue
+        }
+        let merged_idx: u64 = cl_phase.len()
+        for ci in 0..cl_phase.len() {
+            if cl_phase[ci] == p_idx && vec_inf_diff(cl_y_rep[ci], all_points[k].y) <= opts.merge_tol {
+                merged_idx = ci
+                break
+            }
+        }
+        if merged_idx < cl_phase.len() {
+            for j in 0..cl_y_w[merged_idx].len() {
+                cl_y_w[merged_idx][j] += w * all_points[k].y[j]
+            }
+            cl_weight[merged_idx] += w
+        } else {
+            let y_w: Vec<f64> = Vec.filled(all_points[k].y.len(), 0.0)
+            for j in 0..y_w.len() {
+                y_w[j] = w * all_points[k].y[j]
+            }
+            cl_phase.push(p_idx)
+            cl_weight.push(w)
+            cl_y_w.push(move y_w)
+            cl_y_rep.push(all_points[k].y.clone())
+        }
+    }
+
+    let active: Vec<ActivePhase> = []
+    for ci in 0..cl_phase.len() {
+        let p_idx: u64 = cl_phase[ci]
+        let y: Vec<f64> = Vec.filled(cl_y_w[ci].len(), 0.0)
+        for j in 0..y.len() {
+            y[j] = cl_y_w[ci][j] / cl_weight[ci]
+        }
+        normalize_masked_y(masks[p_idx], mut y, opts.min_site_fraction)
+        let phase_opt = sys.phases.get_view(p_idx)
+        let moles: f64 = if phase_opt is .Some(phase) {
+            let (_, m) = compute_phase_stoich_and_moles(sys, phase, y)
+            m.max(1.0e-12)
+        } else {
+            1.0
+        }
+        active.push(ActivePhase {
+            phase_idx: p_idx,
+            n_fu: cl_weight[ci] / moles,
+            y: move y
+        })
+    }
+    active
+}
+
+// ---------------------------------------------------------------------------
+// Helmert / Nullspace Tangent-Space KKT Newton Minimizer
+// ---------------------------------------------------------------------------
+
+priv fn estimate_phase_multipliers(
+    mask: PhaseMask,
+    y: Vec<f64>,
+    g_red: Vec<f64>
+) -> (Vec<f64>, f64) {
+    let n_subl: u64 = mask.subl_active_pos.len()
+    let g_bar: Vec<f64> = Vec.filled(n_subl, 0.0)
+    let q_bar: Vec<f64> = Vec.filled(n_subl, 0.0)
+
+    for s in 0..n_subl {
+        let m: u64 = mask.subl_active_pos[s].len()
+        if m == 0 {
+            continue
+        }
+        let w_sum: f64 = 0.0
+        let wg_sum: f64 = 0.0
+        let wq_sum: f64 = 0.0
+        for idx in 0..m {
+            let pos: u64 = mask.subl_active_pos[s][idx]
+            let yv: f64 = y[mask.active_y[pos]]
+            if yv > 1.0e-11 {
+                w_sum += yv
+                wg_sum += yv * g_red[pos]
+                if mask.has_charge {
+                    wq_sum += yv * mask.charge_act[pos]
+                }
+            }
+        }
+        if w_sum > 1.0e-12 {
+            g_bar[s] = wg_sum / w_sum
+            q_bar[s] = wq_sum / w_sum
+        } else {
+            let best_pos: u64 = mask.subl_active_pos[s][0]
+            for idx in 1..m {
+                let pos: u64 = mask.subl_active_pos[s][idx]
+                if g_red[pos] < g_red[best_pos] {
+                    best_pos = pos
+                }
+            }
+            g_bar[s] = g_red[best_pos]
+            if mask.has_charge {
+                q_bar[s] = mask.charge_act[best_pos]
+            }
+        }
+    }
+
+    if !mask.has_charge {
+        return (move g_bar, 0.0)
+    }
+
+    let cov_qg: f64 = 0.0
+    let var_q: f64 = 0.0
+    for s in 0..n_subl {
+        for idx in 0..mask.subl_active_pos[s].len() {
+            let pos: u64 = mask.subl_active_pos[s][idx]
+            let yv: f64 = y[mask.active_y[pos]]
+            if yv > 1.0e-11 {
+                let dq: f64 = mask.charge_act[pos] - q_bar[s]
+                let dg: f64 = g_red[pos] - g_bar[s]
+                cov_qg += yv * dq * dg
+                var_q += yv * dq * dq
+            }
+        }
+    }
+
+    let lam_q: f64 = if var_q > 1.0e-14 { cov_qg / var_q } else { 0.0 }
+    let lam_subl: Vec<f64> = Vec.filled(n_subl, 0.0)
+    for s in 0..n_subl {
+        lam_subl[s] = g_bar[s] - lam_q * q_bar[s]
+    }
+    (move lam_subl, lam_q)
+}
+
+/// Builds orthonormal tangent basis `Z` (size `n_a x d_tan`) via `ferrocal.math.nullspace_basis`
+/// for sublattice sums, optional `:I` charge balance, and optional bound-pinned trace species.
+priv fn build_tangent_basis(
+    mask: PhaseMask,
+    y: Vec<f64>,
+    g_red: Vec<f64>,
+    rt: f64,
+    pin_bounds: bool
+) -> ferrocal.math.Matrix {
+    let n_a: u64 = mask.active_y.len()
+    let n_subl: u64 = mask.subl_active_pos.len()
+    if n_a == 0 {
+        return ferrocal.math.Matrix.zeros(0, 0)
+    }
+
+    let (lam_subl, lam_q) = estimate_phase_multipliers(mask, y, g_red)
+    let pinned: Vec<u64> = []
+    if pin_bounds {
+        for s in 0..n_subl {
+            let m: u64 = mask.subl_active_pos[s].len()
+            if m <= 1 {
+                continue
+            }
+            let lam_s: f64 = lam_subl[s]
+            let subl_pinned: Vec<u64> = []
+            for idx in 0..m {
+                let pos: u64 = mask.subl_active_pos[s][idx]
+                let c_term: f64 = if mask.has_charge { lam_q * mask.charge_act[pos] } else { 0.0 }
+                if y[mask.active_y[pos]] <= 1.0e-11 && g_red[pos] - c_term > lam_s + 0.1 * rt {
+                    subl_pinned.push(pos)
+                }
+            }
+            // Keep at least one unpinned constituent per sublattice.
+            let max_pin: u64 = if m > 1 { m - 1 } else { 0 }
+            let count: u64 = if subl_pinned.len() < max_pin { subl_pinned.len() } else { max_pin }
+            for i in 0..count {
+                pinned.push(subl_pinned[i])
+            }
+        }
+    }
+
+    let n_rows: u64 = n_subl + (if mask.has_charge { 1 } else { 0 }) + pinned.len()
+    let b_mat: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(n_rows, n_a)
+    let row: u64 = 0
+    for s in 0..n_subl {
+        for idx in 0..mask.subl_active_pos[s].len() {
+            b_mat.set(row, mask.subl_active_pos[s][idx], 1.0)
+        }
+        row += 1
+    }
+    if mask.has_charge {
+        for pos in 0..n_a {
+            b_mat.set(row, pos, mask.charge_act[pos])
+        }
+        row += 1
+    }
+    for i in 0..pinned.len() {
+        b_mat.set(row, pinned[i], 1.0)
+        row += 1
+    }
+
+    ferrocal.math.nullspace_basis(b_mat, 1.0e-12)
+}
+
+/// Solves a symmetric system `H_tan * X = R` (multi-RHS) using Cholesky if SPD,
+/// falling back to diagonally-scaled Jacobi eigendecomposition with spectral regularization.
+priv fn solve_spd_or_regularized_multi(
+    h_tan: ferrocal.math.Matrix,
+    rhs_cols: Vec<Vec<f64>>,
+    rt: f64
+) -> Vec<Vec<f64>> {
+    let d: u64 = h_tan.rows
+    let n_rhs: u64 = rhs_cols.len()
+    if d == 0 {
+        let empty_out: Vec<Vec<f64>> = []
+        for _c in 0..n_rhs {
+            empty_out.push([])
+        }
+        return empty_out
+    }
+
+    // Try exact Cholesky first on each RHS.
+    let chol_out: Vec<Vec<f64>> = []
+    let chol_ok: bool = for c in 0..n_rhs {
+        let sol_opt: Option<Vec<f64>> = match try ferrocal.math.cholesky_solve(h_tan, rhs_cols[c]) {
+            .Ok(v) => .Some(v)
+            .Err(_) => .None
+        }
+        if sol_opt is .Some(sol) {
+            chol_out.push(move sol)
+        } else {
+            break false
+        }
+    } else {
+        true
+    }
+    if chol_ok {
+        return chol_out
+    }
+
+    // Indefinite or near-singular tangent Hessian: diagonal scaling + spectral flip.
+    let scale_d: Vec<f64> = Vec.filled(d, 1.0)
+    for i in 0..d {
+        scale_d[i] = h_tan.get(i, i).abs().max(rt).sqrt()
+    }
+    let h_sc: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(d, d)
+    for i in 0..d {
+        let inv_i: f64 = 1.0 / scale_d[i]
+        for j in 0..d {
+            h_sc.set(i, j, h_tan.get(i, j) * inv_i / scale_d[j])
+        }
+    }
+
+    let eig: ferrocal.math.EigenSym = ferrocal.math.jacobi_eigen_sym(h_sc, 80)
+    let ev_floor: f64 = 1.0e-5
+    let inv_eigs: Vec<f64> = Vec.filled(d, 0.0)
+    for i in 0..d {
+        let ev: f64 = eig.values[i]
+        let reg_ev: f64 = if ev < ev_floor { ev.abs().max(ev_floor) } else { ev }
+        inv_eigs[i] = 1.0 / reg_ev
+    }
+
+    let out: Vec<Vec<f64>> = []
+    for c in 0..n_rhs {
+        let r_sc: Vec<f64> = Vec.filled(d, 0.0)
+        for i in 0..d {
+            r_sc[i] = rhs_cols[c][i] / scale_d[i]
+        }
+        let proj: Vec<f64> = Vec.filled(d, 0.0)
+        for k in 0..d {
+            let dot_k: f64 = 0.0
+            for i in 0..d {
+                dot_k += eig.vectors.get(i, k) * r_sc[i]
+            }
+            proj[k] = dot_k * inv_eigs[k]
+        }
+        let sol: Vec<f64> = Vec.filled(d, 0.0)
+        for i in 0..d {
+            let sum_i: f64 = 0.0
+            for k in 0..d {
+                sum_i += eig.vectors.get(i, k) * proj[k]
+            }
+            sol[i] = sum_i / scale_d[i]
+        }
+        out.push(move sol)
+    }
+    out
+}
+
+/// Computes `(r_b_inf, r_g_inf, r_y_inf)` normalized KKT residuals.
+priv fn compute_kkt_residuals(
+    masks: Vec<PhaseMask>,
+    present_elems: Vec<u64>,
+    b: Vec<f64>,
+    active: Vec<ActivePhase>,
+    derivs: Vec<ferrocal.model.PhaseDerivs>,
+    mu: Vec<f64>,
+    rt: f64
+) -> (f64, f64, f64) {
+    let n_p: u64 = present_elems.len()
+    let mass: Vec<f64> = Vec.filled(n_p, 0.0)
+    let r_g_inf: f64 = 0.0
+    let r_y_inf: f64 = 0.0
+
+    for a in 0..active.len() {
+        let p_idx: u64 = active[a].phase_idx
+        let .Some(mask) = masks.get_view(p_idx) else { continue }
+        let n_a: u64 = mask.active_y.len()
+
+        let mu_dot_n: f64 = 0.0
+        for pi in 0..n_p {
+            let ei: u64 = present_elems[pi]
+            let ni: f64 = derivs[a].stoich_n[ei]
+            mass[pi] += active[a].n_fu * ni
+            mu_dot_n += mu[pi] * ni
+        }
+        let dg: f64 = (derivs[a].g_fu - mu_dot_n).abs() / (rt * derivs[a].moles_fu.max(1.0e-12))
+        if dg > r_g_inf {
+            r_g_inf = dg
+        }
+
+        let g_red: Vec<f64> = Vec.filled(n_a, 0.0)
+        for aj in 0..n_a {
+            let j: u64 = mask.active_y[aj]
+            let ct_mu: f64 = 0.0
+            for pi in 0..n_p {
+                ct_mu += derivs[a].dstoich_dy.get(present_elems[pi], j) * mu[pi]
+            }
+            g_red[aj] = derivs[a].grad_y[j] - ct_mu
+        }
+
+        let (lam_subl, lam_q) = estimate_phase_multipliers(mask, active[a].y, g_red)
+        for s in 0..mask.subl_active_pos.len() {
+            if mask.subl_active_pos[s].len() <= 1 {
+                continue
+            }
+            let lam_s: f64 = lam_subl[s]
+            for idx in 0..mask.subl_active_pos[s].len() {
+                let pos: u64 = mask.subl_active_pos[s][idx]
+                let yv: f64 = active[a].y[mask.active_y[pos]]
+                let c_term: f64 = if mask.has_charge { lam_q * mask.charge_act[pos] } else { 0.0 }
+                let diff: f64 = g_red[pos] - lam_s - c_term
+                let err: f64 = if diff < 0.0 {
+                    (-diff) / rt
+                } else if yv <= 1.0e-11 {
+                    0.0
+                } else {
+                    (yv * diff) / rt
+                }
+                if err > r_y_inf {
+                    r_y_inf = err
+                }
+            }
+        }
+    }
+
+    let r_b_inf: f64 = 0.0
+    for pi in 0..n_p {
+        let e: f64 = (mass[pi] - b[pi]).abs()
+        if e > r_b_inf {
+            r_b_inf = e
+        }
+    }
+    (r_b_inf, r_g_inf, r_y_inf)
+}
+
+/// Applies site-fraction Newton step with Boltzmann exponential mapping for trace species
+/// (or damped linear step for `:I` ionic solids), followed by constraint projection.
+priv fn apply_y_step(
+    mask: PhaseMask,
+    y_base: Vec<f64>,
+    dy_act: Vec<f64>,
+    step: f64,
+    min_y: f64
+) -> Vec<f64> {
+    let out: Vec<f64> = y_base.clone()
+    let n_a: u64 = mask.active_y.len()
+    if mask.has_charge {
+        let eff_step: f64 = step
+        for pos in 0..n_a {
+            let j: u64 = mask.active_y[pos]
+            let d: f64 = eff_step * dy_act[pos]
+            if d < 0.0 && y_base[j] + d < min_y {
+                let lim: f64 = ((y_base[j] - min_y) / (-dy_act[pos])).max(0.0)
+                if lim < eff_step {
+                    eff_step = lim
+                }
+            }
+        }
+        for pos in 0..n_a {
+            let j: u64 = mask.active_y[pos]
+            out[j] = (y_base[j] + eff_step * dy_act[pos]).max(min_y)
+        }
+    } else {
+        for pos in 0..n_a {
+            let j: u64 = mask.active_y[pos]
+            let y0: f64 = y_base[j].max(min_y)
+            let d: f64 = step * dy_act[pos]
+            if y0 + d <= 0.1 * y0 || (y0 < 1.0e-4 && d > 2.0 * y0) {
+                let ratio: f64 = (d / y0).max(-8.0).min(8.0)
+                out[j] = (y0 * ratio.exp()).max(min_y)
+            } else {
+                out[j] = (y0 + d).max(min_y)
+            }
+        }
+    }
+    normalize_masked_y(mask, mut out, min_y)
+    out
+}
+
+/// Runs the local Helmert/nullspace tangent-space Schur-complement KKT Newton solver.
+/// Returns `(converged, kkt_residual, iterations)`.
+priv fn run_local_kkt(
+    sys: ferrocal.model.CompiledSystem,
+    masks: Vec<PhaseMask>,
+    t: f64,
+    p: f64,
+    present_elems: Vec<u64>,
+    b: Vec<f64>,
+    mut active: Vec<ActivePhase>,
+    mut mu: Vec<f64>,
+    opts: SolverOptions
+) -> (bool, f64, u64) {
+    let n_p: u64 = present_elems.len()
+    let rt: f64 = (ferrocal.R_GAS * t).max(1.0)
+    let max_iters: u64 = if opts.max_newton_iters > 0 { opts.max_newton_iters } else { 1 }
+    if active.is_empty() {
+        return (false, 1.0e9, 0)
+    }
+
+    let derivs: Vec<ferrocal.model.PhaseDerivs> = []
+    for a in 0..active.len() {
+        derivs.push(ferrocal.model.eval_phase_derivs(sys, active[a].phase_idx, t, p, active[a].y))
+    }
+
+    let last_res: f64 = 1.0e9
+    let iters_done: u64 = 0
+
+    for iter in 0..max_iters {
+        iters_done = iter + 1
+        let p_cnt: u64 = active.len()
+        if p_cnt == 0 {
+            return (false, 1.0e9, iters_done)
+        }
+
+        let (r_b, r_g, r_y) = compute_kkt_residuals(masks, present_elems, b, active, derivs, mu, rt)
+        let cur_merit: f64 = r_b + r_g + 0.1 * r_y
+        last_res = r_b.max(r_g).max(r_y)
+        let y_tol: f64 = (opts.kkt_tol * 1.0e3).max(1.0e-6)
+        if r_b < opts.kkt_tol && r_g < opts.kkt_tol && r_y < y_tol {
+            return (true, last_res, iters_done)
+        }
+
+        // Per-phase tangent-space KKT block: dy_a = u_a + U_a * dmu.
+        let u_vecs: Vec<Vec<f64>> = []
+        let u_mats: Vec<ferrocal.math.Matrix> = []
+        let g_red_vecs: Vec<Vec<f64>> = []
+        let c_mats: Vec<ferrocal.math.Matrix> = []
+        let cy_vecs: Vec<Vec<f64>> = []
+
+        for a in 0..p_cnt {
+            let p_idx: u64 = active[a].phase_idx
+            let .Some(mask) = masks.get_view(p_idx) else { continue }
+            let n_a: u64 = mask.active_y.len()
+
+            let cy: Vec<f64> = Vec.filled(n_p, 0.0)
+            let c_mat: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(n_p, n_a)
+            for pi in 0..n_p {
+                let ei: u64 = present_elems[pi]
+                cy[pi] = derivs[a].stoich_n[ei]
+                for aj in 0..n_a {
+                    c_mat.set(pi, aj, derivs[a].dstoich_dy.get(ei, mask.active_y[aj]))
+                }
+            }
+
+            let g_red: Vec<f64> = Vec.filled(n_a, 0.0)
+            for aj in 0..n_a {
+                let j: u64 = mask.active_y[aj]
+                let ct_mu: f64 = 0.0
+                for pi in 0..n_p {
+                    ct_mu += c_mat.get(pi, aj) * mu[pi]
+                }
+                g_red[aj] = derivs[a].grad_y[j] - ct_mu
+            }
+
+            let z: ferrocal.math.Matrix = build_tangent_basis(mask, active[a].y, g_red, rt, true)
+            let d_tan: u64 = z.cols
+
+            if d_tan == 0 {
+                u_vecs.push(Vec.filled(n_a, 0.0))
+                u_mats.push(ferrocal.math.Matrix.zeros(n_a, n_p))
+                g_red_vecs.push(move g_red)
+                c_mats.push(move c_mat)
+                cy_vecs.push(move cy)
+                continue
+            }
+
+            // Active Hessian H_act (n_a x n_a).
+            let h_act: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(n_a, n_a)
+            for ra in 0..n_a {
+                let rj: u64 = mask.active_y[ra]
+                for ca in 0..n_a {
+                    let cj: u64 = mask.active_y[ca]
+                    let v: f64 = 0.5 * (derivs[a].hess_yy.get(rj, cj) + derivs[a].hess_yy.get(cj, rj))
+                    h_act.set(ra, ca, if v.is_finite() { v } else { 0.0 })
+                }
+            }
+
+            let zt: ferrocal.math.Matrix = ferrocal.math.Matrix.transpose(z)
+            let h_tan: ferrocal.math.Matrix = ferrocal.math.Matrix.mul(ferrocal.math.Matrix.mul(zt, h_act), z)
+            for i in 0..d_tan {
+                for j in (i + 1)..d_tan {
+                    let avg: f64 = 0.5 * (h_tan.get(i, j) + h_tan.get(j, i))
+                    h_tan.set(i, j, avg)
+                    h_tan.set(j, i, avg)
+                }
+            }
+
+            let rhs_cols: Vec<Vec<f64>> = []
+            let zt_g: Vec<f64> = ferrocal.math.Matrix.mul_vec(zt, g_red)
+            let r0: Vec<f64> = Vec.filled(d_tan, 0.0)
+            for i in 0..d_tan {
+                r0[i] = -zt_g[i]
+            }
+            rhs_cols.push(move r0)
+
+            let ct: ferrocal.math.Matrix = ferrocal.math.Matrix.transpose(c_mat)
+            let zt_ct: ferrocal.math.Matrix = ferrocal.math.Matrix.mul(zt, ct)
+            for pi in 0..n_p {
+                let rp: Vec<f64> = Vec.filled(d_tan, 0.0)
+                for i in 0..d_tan {
+                    rp[i] = zt_ct.get(i, pi)
+                }
+                rhs_cols.push(move rp)
+            }
+
+            let dz_cols: Vec<Vec<f64>> = solve_spd_or_regularized_multi(h_tan, rhs_cols, rt)
+            let u_a: Vec<f64> = ferrocal.math.Matrix.mul_vec(z, dz_cols[0])
+            let u_mat: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(n_a, n_p)
+            for pi in 0..n_p {
+                let col_y: Vec<f64> = ferrocal.math.Matrix.mul_vec(z, dz_cols[1 + pi])
+                for aj in 0..n_a {
+                    u_mat.set(aj, pi, col_y[aj])
+                }
+            }
+
+            u_vecs.push(move u_a)
+            u_mats.push(move u_mat)
+            g_red_vecs.push(move g_red)
+            c_mats.push(move c_mat)
+            cy_vecs.push(move cy)
+        }
+
+        // Assemble RT-scaled global Schur-complement system (n_p + P) x (n_p + P).
+        let dim: u64 = n_p + p_cnt
+        let g_mat: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(dim, dim)
+        let g_rhs: Vec<f64> = Vec.filled(dim, 0.0)
+        for pi in 0..n_p {
+            g_rhs[pi] = b[pi]
+        }
+
+        for a in 0..p_cnt {
+            let cu: ferrocal.math.Matrix = ferrocal.math.Matrix.mul(c_mats[a], u_mats[a])
+            let scale_n: f64 = active[a].n_fu * rt
+            for r in 0..n_p {
+                for c in 0..n_p {
+                    g_mat.set(r, c, g_mat.get(r, c) + scale_n * cu.get(r, c))
+                }
+                g_mat.set(r, n_p + a, cy_vecs[a][r])
+            }
+
+            for c in 0..n_p {
+                let g_u: f64 = 0.0
+                for aj in 0..g_red_vecs[a].len() {
+                    g_u += g_red_vecs[a][aj] * u_mats[a].get(aj, c)
+                }
+                g_mat.set(n_p + a, c, cy_vecs[a][c] - g_u)
+            }
+
+            let c_u: Vec<f64> = ferrocal.math.Matrix.mul_vec(c_mats[a], u_vecs[a])
+            for r in 0..n_p {
+                g_rhs[r] -= active[a].n_fu * (cy_vecs[a][r] + c_u[r])
+            }
+
+            let mu_dot_cy: f64 = ferrocal.math.dot(mu, cy_vecs[a])
+            let gred_dot_u: f64 = ferrocal.math.dot(g_red_vecs[a], u_vecs[a])
+            g_rhs[n_p + a] = (derivs[a].g_fu - mu_dot_cy + gred_dot_u) / rt
+        }
+
+        let sol_opt: Option<Vec<f64>> = match try ferrocal.math.solve_linear_safe(g_mat, g_rhs) {
+            .Ok(v) => .Some(v)
+            .Err(_) => .None
+        }
+        let .Some(sol) = sol_opt else {
+            return (false, last_res, iters_done)
+        }
+
+        let delta_mu: Vec<f64> = Vec.filled(n_p, 0.0)
+        for pi in 0..n_p {
+            delta_mu[pi] = sol[pi] * rt
+        }
+        let delta_n_fu: Vec<f64> = Vec.filled(p_cnt, 0.0)
+        for a in 0..p_cnt {
+            delta_n_fu[a] = sol[n_p + a]
+        }
+
+        let delta_ys: Vec<Vec<f64>> = []
+        for a in 0..p_cnt {
+            let u_dmu: Vec<f64> = ferrocal.math.Matrix.mul_vec(u_mats[a], delta_mu)
+            let dy: Vec<f64> = Vec.filled(u_vecs[a].len(), 0.0)
+            for aj in 0..dy.len() {
+                dy[aj] = u_vecs[a][aj] + u_dmu[aj]
+            }
+            delta_ys.push(move dy)
+        }
+
+        // Uniform step damping for stability.
+        let max_dmu: f64 = ferrocal.math.norm_inf(delta_mu)
+        let max_dnp: f64 = 0.0
+        for a in 0..p_cnt {
+            let dnp: f64 = (delta_n_fu[a] * derivs[a].moles_fu).abs()
+            if dnp > max_dnp {
+                max_dnp = dnp
+            }
+        }
+        let step_damp: f64 = 1.0
+        if max_dmu > 15.0 * rt {
+            step_damp = step_damp.min((15.0 * rt) / max_dmu)
+        }
+        if max_dnp > 1.5 {
+            step_damp = step_damp.min(1.5 / max_dnp)
+        }
+        if step_damp < 1.0 {
+            for pi in 0..n_p { delta_mu[pi] *= step_damp }
+            for a in 0..p_cnt {
+                delta_n_fu[a] *= step_damp
+                for aj in 0..delta_ys[a].len() {
+                    delta_ys[a][aj] *= step_damp
+                }
+            }
+        }
+
+        // Check if any phase hits zero amount.
+        let drop_alpha: f64 = 1.0
+        let drop_idx: Option<u64> = .None
+        if p_cnt > 1 {
+            for a in 0..p_cnt {
+                if delta_n_fu[a] < 0.0 {
+                    let s_zero: f64 = -active[a].n_fu / delta_n_fu[a]
+                    if s_zero < drop_alpha {
+                        drop_alpha = s_zero.max(0.0)
+                        drop_idx = .Some(a)
+                    }
+                }
+            }
+        }
+
+        // Armijo backtracking line search on KKT merit.
+        let alphas: Vec<f64> = [1.0, 0.5, 0.25, 0.125, 0.0625]
+        let best_alpha_merit: f64 = 1.0e30
+        let best_active_trial: Vec<ActivePhase> = []
+        let best_mu_trial: Vec<f64> = []
+        let best_derivs_trial: Vec<ferrocal.model.PhaseDerivs> = []
+
+        let accepted: bool = for ai in 0..alphas.len() {
+            let alpha: f64 = alphas[ai] * drop_alpha
+            if alpha <= 1.0e-12 && drop_idx is .None {
+                continue
+            }
+            let trial_mu: Vec<f64> = Vec.filled(n_p, 0.0)
+            for pi in 0..n_p {
+                trial_mu[pi] = mu[pi] + alpha * delta_mu[pi]
+            }
+            let trial_active: Vec<ActivePhase> = []
+            let trial_derivs: Vec<ferrocal.model.PhaseDerivs> = []
+            let trial_ok: bool = for a in 0..p_cnt {
+                let new_n: f64 = (active[a].n_fu + alpha * delta_n_fu[a]).max(1.0e-14)
+                let new_y: Vec<f64> = apply_y_step(
+                    masks[active[a].phase_idx],
+                    active[a].y,
+                    delta_ys[a],
+                    alpha,
+                    opts.min_site_fraction
+                )
+                let d_new: ferrocal.model.PhaseDerivs = ferrocal.model.eval_phase_derivs(
+                    sys,
+                    active[a].phase_idx,
+                    t,
+                    p,
+                    new_y
+                )
+                if !d_new.gm.is_finite() || d_new.moles_fu <= 1.0e-12 {
+                    break false
+                }
+                trial_active.push(ActivePhase {
+                    phase_idx: active[a].phase_idx,
+                    n_fu: new_n,
+                    y: move new_y
+                })
+                trial_derivs.push(move d_new)
+            } else {
+                true
+            }
+            if !trial_ok {
+                continue
+            }
+            let (tb, tg, ty) = compute_kkt_residuals(
+                masks,
+                present_elems,
+                b,
+                trial_active,
+                trial_derivs,
+                trial_mu,
+                rt
+            )
+            let t_merit: f64 = tb + tg + 0.1 * ty
+            if t_merit < best_alpha_merit {
+                best_alpha_merit = t_merit
+                best_active_trial = move trial_active
+                best_mu_trial = move trial_mu
+                best_derivs_trial = move trial_derivs
+            }
+            if t_merit <= 0.99 * cur_merit || t_merit < 1.0e-8 {
+                break true
+            }
+        } else {
+            false
+        }
+
+        if best_active_trial.is_empty() {
+            return (false, last_res, iters_done)
+        }
+
+        active = move best_active_trial
+        mu = move best_mu_trial
+        derivs = move best_derivs_trial
+
+        if drop_idx is .Some(di) && drop_alpha < 1.0 && active.len() > 1 {
+            let next_act: Vec<ActivePhase> = []
+            let next_der: Vec<ferrocal.model.PhaseDerivs> = []
+            for a in 0..active.len() {
+                if a != di {
+                    next_act.push(ActivePhase {
+                        phase_idx: active[a].phase_idx,
+                        n_fu: active[a].n_fu,
+                        y: active[a].y.clone()
+                    })
+                    next_der.push(ferrocal.model.eval_phase_derivs(sys, active[a].phase_idx, t, p, active[a].y))
+                }
+            }
+            active = move next_act
+            derivs = move next_der
+        } else if !accepted && best_alpha_merit > 5.0 * cur_merit + 1.0 {
+            return (false, last_res, iters_done)
+        }
+    }
+
+    let (rb_f, rg_f, ry_f) = compute_kkt_residuals(masks, present_elems, b, active, derivs, mu, rt)
+    let final_res: f64 = rb_f.max(rg_f).max(ry_f)
+    let y_tol_f: f64 = (opts.kkt_tol * 1.0e3).max(1.0e-6)
+    let ok: bool = rb_f < opts.kkt_tol && rg_f < opts.kkt_tol && ry_f < y_tol_f
+    (ok, final_res, iters_done)
+}
+
+// ---------------------------------------------------------------------------
+// Active-Set Pruning, Merging, Saddle Escape & Driving-Force Refinement
+// ---------------------------------------------------------------------------
+
+priv fn prune_and_merge_active(
+    sys: ferrocal.model.CompiledSystem,
+    masks: Vec<PhaseMask>,
+    mut active: Vec<ActivePhase>,
+    opts: SolverOptions
+) {
+    if active.len() <= 1 {
+        return ()
+    }
+
+    // Compute molar phase fraction for each active instance.
+    let nps: Vec<f64> = Vec.filled(active.len(), 0.0)
+    for a in 0..active.len() {
+        let phase_opt = sys.phases.get_view(active[a].phase_idx)
+        let moles: f64 = if phase_opt is .Some(phase) {
+            let (_, m) = compute_phase_stoich_and_moles(sys, phase, active[a].y)
+            m
+        } else {
+            1.0
+        }
+        nps[a] = active[a].n_fu * moles
+    }
+
+    let kept: Vec<ActivePhase> = []
+    let kept_cnt: u64 = active.len()
+    for a in 0..active.len() {
+        if nps[a] <= MIN_PHASE_FRACTION && kept_cnt > 1 {
+            kept_cnt -= 1
+            continue
+        }
+        kept.push(ActivePhase {
+            phase_idx: active[a].phase_idx,
+            n_fu: active[a].n_fu,
+            y: active[a].y.clone()
+        })
+    }
+
+    // Merge duplicate instances of the same phase with ||y_a - y_b||_inf <= merge_tol.
+    let merged: Vec<ActivePhase> = []
+    for i in 0..kept.len() {
+        let match_idx: u64 = merged.len()
+        for m in 0..merged.len() {
+            if merged[m].phase_idx == kept[i].phase_idx
+                && vec_inf_diff(merged[m].y, kept[i].y) <= opts.merge_tol
+            {
+                match_idx = m
+                break
+            }
+        }
+        if match_idx < merged.len() {
+            let tot_n: f64 = merged[match_idx].n_fu + kept[i].n_fu
+            if tot_n > 0.0 {
+                for j in 0..merged[match_idx].y.len() {
+                    merged[match_idx].y[j] = (merged[match_idx].n_fu * merged[match_idx].y[j]
+                        + kept[i].n_fu * kept[i].y[j]) / tot_n
+                }
+                normalize_masked_y(masks[merged[match_idx].phase_idx], mut merged[match_idx].y, opts.min_site_fraction)
+            }
+            merged[match_idx].n_fu = tot_n
+        } else {
+            merged.push(ActivePhase {
+                phase_idx: kept[i].phase_idx,
+                n_fu: kept[i].n_fu,
+                y: kept[i].y.clone()
+            })
+        }
+    }
+
+    active = move merged
+}
+
+/// Checks each active phase's reduced tangent Hessian via `jacobi_eigen_sym`.
+/// If `lambda_min < -1e-6`, either splits the phase into two miscibility-gap instances
+/// (`+- v_min`) when `active.len() < n_p` and composition shifts, or perturbs in-place.
+/// Returns `true` if `active` was modified.
+priv fn check_and_escape_saddle(
+    sys: ferrocal.model.CompiledSystem,
+    masks: Vec<PhaseMask>,
+    t: f64,
+    p: f64,
+    present_elems: Vec<u64>,
+    mu: Vec<f64>,
+    mut active: Vec<ActivePhase>,
+    opts: SolverOptions
+) -> bool {
+    let n_p: u64 = present_elems.len()
+    let rt: f64 = (ferrocal.R_GAS * t).max(1.0)
+    let can_split: bool = active.len() < n_p
+
+    for a in 0..active.len() {
+        let p_idx: u64 = active[a].phase_idx
+        let .Some(mask) = masks.get_view(p_idx) else { continue }
+        let n_a: u64 = mask.active_y.len()
+        if n_a <= 1 {
+            continue
+        }
+
+        let d: ferrocal.model.PhaseDerivs = ferrocal.model.eval_phase_derivs(sys, p_idx, t, p, active[a].y)
+        let g_red: Vec<f64> = Vec.filled(n_a, 0.0)
+        for aj in 0..n_a {
+            let j: u64 = mask.active_y[aj]
+            let ct_mu: f64 = 0.0
+            for pi in 0..n_p {
+                ct_mu += d.dstoich_dy.get(present_elems[pi], j) * mu[pi]
+            }
+            g_red[aj] = d.grad_y[j] - ct_mu
+        }
+
+        let z: ferrocal.math.Matrix = build_tangent_basis(mask, active[a].y, g_red, rt, false)
+        let d_tan: u64 = z.cols
+        if d_tan == 0 {
+            continue
+        }
+
+        let h_act: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(n_a, n_a)
+        for ra in 0..n_a {
+            let rj: u64 = mask.active_y[ra]
+            for ca in 0..n_a {
+                let cj: u64 = mask.active_y[ca]
+                let v: f64 = 0.5 * (d.hess_yy.get(rj, cj) + d.hess_yy.get(cj, rj))
+                h_act.set(ra, ca, if v.is_finite() { v } else { 0.0 })
+            }
+        }
+        let zt: ferrocal.math.Matrix = ferrocal.math.Matrix.transpose(z)
+        let h_tan: ferrocal.math.Matrix = ferrocal.math.Matrix.mul(ferrocal.math.Matrix.mul(zt, h_act), z)
+        let eig: ferrocal.math.EigenSym = ferrocal.math.jacobi_eigen_sym(h_tan, 80)
+
+        if eig.values[0] >= -1.0e-6 {
+            continue
+        }
+
+        let v_min: Vec<f64> = Vec.filled(d_tan, 0.0)
+        for i in 0..d_tan {
+            v_min[i] = eig.vectors.get(i, 0)
+        }
+        let dv_act: Vec<f64> = ferrocal.math.Matrix.mul_vec(z, v_min)
+        let dv_inf: f64 = ferrocal.math.norm_inf(dv_act)
+        if dv_inf <= 1.0e-12 {
+            continue
+        }
+
+        let step: f64 = 0.05 / dv_inf
+        let y_plus: Vec<f64> = active[a].y.clone()
+        let y_minus: Vec<f64> = active[a].y.clone()
+        for aj in 0..n_a {
+            let j: u64 = mask.active_y[aj]
+            y_plus[j] = (y_plus[j] + step * dv_act[aj]).max(opts.min_site_fraction)
+            y_minus[j] = (y_minus[j] - step * dv_act[aj]).max(opts.min_site_fraction)
+        }
+        normalize_masked_y(mask, mut y_plus, opts.min_site_fraction)
+        normalize_masked_y(mask, mut y_minus, opts.min_site_fraction)
+
+        if vec_inf_diff(y_plus, y_minus) <= 2.0 * opts.merge_tol {
+            continue
+        }
+
+        // Check if eigenvector induces a real composition split (spinodal miscibility gap).
+        let dx_inf: f64 = 0.0
+        for pi in 0..n_p {
+            let ei: u64 = present_elems[pi]
+            let s_dx: f64 = 0.0
+            for aj in 0..n_a {
+                s_dx += d.dstoich_dy.get(ei, mask.active_y[aj]) * dv_act[aj]
+            }
+            if s_dx.abs() > dx_inf {
+                dx_inf = s_dx.abs()
+            }
+        }
+
+        if can_split && dx_inf > 1.0e-6 {
+            let half_np: f64 = 0.5 * active[a].n_fu * d.moles_fu.max(1.0e-12)
+            let phase_opt = sys.phases.get_view(p_idx)
+            let m_p: f64 = if phase_opt is .Some(phase) {
+                let (_, m) = compute_phase_stoich_and_moles(sys, phase, y_plus)
+                m.max(1.0e-12)
+            } else { 1.0 }
+            let m_m: f64 = if phase_opt is .Some(phase) {
+                let (_, m) = compute_phase_stoich_and_moles(sys, phase, y_minus)
+                m.max(1.0e-12)
+            } else { 1.0 }
+
+            active[a].y = move y_plus
+            active[a].n_fu = half_np / m_p
+            active.push(ActivePhase {
+                phase_idx: p_idx,
+                n_fu: half_np / m_m,
+                y: move y_minus
+            })
+            return true
+        }
+
+        // Internal order-disorder saddle: perturb in-place toward lower tangent-plane energy.
+        let dp: ferrocal.model.PhaseDerivs = ferrocal.model.eval_phase_derivs(sys, p_idx, t, p, y_plus)
+        let dm: ferrocal.model.PhaseDerivs = ferrocal.model.eval_phase_derivs(sys, p_idx, t, p, y_minus)
+        let mu_n_base: f64 = 0.0
+        let mu_n_p: f64 = 0.0
+        let mu_n_m: f64 = 0.0
+        for pi in 0..n_p {
+            let ei: u64 = present_elems[pi]
+            mu_n_base += mu[pi] * d.stoich_n[ei]
+            mu_n_p += mu[pi] * dp.stoich_n[ei]
+            mu_n_m += mu[pi] * dm.stoich_n[ei]
+        }
+        let f_base: f64 = (d.g_fu - mu_n_base) / d.moles_fu.max(1.0e-12)
+        let f_p: f64 = (dp.g_fu - mu_n_p) / dp.moles_fu.max(1.0e-12)
+        let f_m: f64 = (dm.g_fu - mu_n_m) / dm.moles_fu.max(1.0e-12)
+        if f_p < f_base - 1.0e-8 && f_p <= f_m {
+            active[a].y = move y_plus
+            return true
+        } else if f_m < f_base - 1.0e-8 {
+            active[a].y = move y_minus
+            return true
+        }
+    }
+    false
+}
+
+priv fn eval_derivs_df(
+    der: ferrocal.model.PhaseDerivs,
+    present_elems: Vec<u64>,
+    mu_present: Vec<f64>
+) -> f64 {
+    if der.moles_fu <= 1.0e-12 || !der.gm.is_finite() {
+        return 1.0e30
+    }
+    let mu_dot_n: f64 = 0.0
+    for pi in 0..present_elems.len() {
+        mu_dot_n += mu_present[pi] * der.stoich_n[present_elems[pi]]
+    }
+    (der.g_fu - mu_dot_n) / der.moles_fu
+}
+
+/// Locally refines `y` for `phase_idx` by minimizing `f(y) = gm(y) - mu . x(y)` via
+/// projected tangent-space Newton with Armijo backtracking.
+/// Returns `(best_df, best_y, best_x, moles_fu)`.
+priv fn refine_phase_driving_force(
+    sys: ferrocal.model.CompiledSystem,
+    phase_idx: u64,
+    mask: PhaseMask,
+    t: f64,
+    p: f64,
+    present_elems: Vec<u64>,
+    mu_present: Vec<f64>,
+    y_init: Vec<f64>,
+    min_y: f64
+) -> (f64, Vec<f64>, Vec<f64>, f64) {
+    let n_el: u64 = sys.elements.len()
+    let n_p: u64 = present_elems.len()
+    let n_a: u64 = mask.active_y.len()
+    let rt: f64 = (ferrocal.R_GAS * t).max(1.0)
+
+    let y: Vec<f64> = y_init.clone()
+    normalize_masked_y(mask, mut y, min_y)
+
+    let d: ferrocal.model.PhaseDerivs = ferrocal.model.eval_phase_derivs(sys, phase_idx, t, p, y)
+    let cur_df: f64 = eval_derivs_df(d, present_elems, mu_present)
+    if n_a <= 1 || !cur_df.is_finite() {
+        let x_out: Vec<f64> = eval_phase_composition(sys, phase_idx, y)
+        return (cur_df, move y, move x_out, d.moles_fu)
+    }
+
+    for _iter in 0..15 {
+        let inv_m: f64 = 1.0 / d.moles_fu.max(1.0e-12)
+        // Quotient rule gradient of f(y) = (g_fu - mu . n) / moles_fu:
+        // df/dy_j = ((grad_y_j - mu . dn/dy_j) - cur_df * dmoles_dy_j) / moles_fu
+        let g_red: Vec<f64> = Vec.filled(n_a, 0.0)
+        for aj in 0..n_a {
+            let j: u64 = mask.active_y[aj]
+            let ct_mu: f64 = 0.0
+            for pi in 0..n_p {
+                ct_mu += d.dstoich_dy.get(present_elems[pi], j) * mu_present[pi]
+            }
+            g_red[aj] = (d.grad_y[j] - ct_mu - cur_df * d.dmoles_dy[j]) * inv_m
+        }
+
+        let z: ferrocal.math.Matrix = build_tangent_basis(mask, y, g_red, rt * inv_m, true)
+        let d_tan: u64 = z.cols
+        if d_tan == 0 {
+            break
+        }
+        let zt: ferrocal.math.Matrix = ferrocal.math.Matrix.transpose(z)
+        let zt_g: Vec<f64> = ferrocal.math.Matrix.mul_vec(zt, g_red)
+        if ferrocal.math.norm_inf(zt_g) < 1.0e-8 * rt {
+            break
+        }
+
+        let h_act: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(n_a, n_a)
+        for ra in 0..n_a {
+            let rj: u64 = mask.active_y[ra]
+            for ca in 0..n_a {
+                let cj: u64 = mask.active_y[ca]
+                let v: f64 = 0.5 * (d.hess_yy.get(rj, cj) + d.hess_yy.get(cj, rj)) * inv_m
+                h_act.set(ra, ca, if v.is_finite() { v } else { 0.0 })
+            }
+        }
+        let h_tan: ferrocal.math.Matrix = ferrocal.math.Matrix.mul(ferrocal.math.Matrix.mul(zt, h_act), z)
+        let neg_g: Vec<f64> = Vec.filled(d_tan, 0.0)
+        for i in 0..d_tan {
+            neg_g[i] = -zt_g[i]
+        }
+        let dz_list: Vec<Vec<f64>> = solve_spd_or_regularized_multi(h_tan, [move neg_g], rt * inv_m)
+        let dy_act: Vec<f64> = ferrocal.math.Matrix.mul_vec(z, dz_list[0])
+        if ferrocal.math.norm_inf(dy_act) < 1.0e-11 {
+            break
+        }
+
+        let alphas: Vec<f64> = [1.0, 0.5, 0.25, 0.1, 0.02]
+        let improved: bool = for ai in 0..alphas.len() {
+            let y_try: Vec<f64> = apply_y_step(mask, y, dy_act, alphas[ai], min_y)
+            let d_try: ferrocal.model.PhaseDerivs = ferrocal.model.eval_phase_derivs(sys, phase_idx, t, p, y_try)
+            let df_try: f64 = eval_derivs_df(d_try, present_elems, mu_present)
+            if df_try < cur_df - 1.0e-9 {
+                y = move y_try
+                d = move d_try
+                cur_df = df_try
+                break true
+            }
+        } else {
+            false
+        }
+        if !improved {
+            break
+        }
+    }
+
+    let x_out: Vec<f64> = Vec.filled(n_el, 0.0)
+    if d.moles_fu > 1.0e-12 {
+        let inv_m: f64 = 1.0 / d.moles_fu
+        for k in 0..n_el {
+            x_out[k] = d.stoich_n[k] * inv_m
+        }
+    }
+    (cur_df, move y, move x_out, d.moles_fu)
+}
+
+/// Scans all phases on `all_points` and refines the most negative driving-force candidate
+/// (including distinct miscibility-gap candidates for active phases).
+priv fn find_best_dormant_candidate(
+    sys: ferrocal.model.CompiledSystem,
+    masks: Vec<PhaseMask>,
+    t: f64,
+    p: f64,
+    present_elems: Vec<u64>,
+    is_present: Vec<bool>,
+    mu_present: Vec<f64>,
+    active: Vec<ActivePhase>,
+    all_points: Vec<SamplePoint>,
+    opts: SolverOptions
+) -> Option<DormantCandidate> {
+    let n_phases: u64 = sys.phases.len()
+    let n_el: u64 = sys.elements.len()
+    let n_p: u64 = present_elems.len()
+
+    let best_pt_idx: Vec<Option<u64>> = Vec.filled(n_phases, .None)
+    let best_pt_df: Vec<f64> = Vec.filled(n_phases, 1.0e30)
+
+    for k in 0..all_points.len() {
+        let p_idx: u64 = all_points[k].phase_idx
+        if !masks[p_idx].feasible {
+            continue
+        }
+        let valid: bool = for ei in 0..n_el {
+            if !is_present[ei] && all_points[k].x[ei] > 1.0e-10 {
+                break false
+            }
+        } else {
+            true
+        }
+        if !valid {
+            continue
+        }
+        let is_dup: bool = for a in 0..active.len() {
+            if active[a].phase_idx == p_idx
+                && vec_inf_diff(active[a].y, all_points[k].y) <= 2.0 * opts.merge_tol
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if is_dup {
+            continue
+        }
+        let mu_dot_x: f64 = 0.0
+        for pi in 0..n_p {
+            mu_dot_x += mu_present[pi] * all_points[k].x[present_elems[pi]]
+        }
+        let df: f64 = all_points[k].gm - mu_dot_x
+        if df.is_finite() && df < best_pt_df[p_idx] {
+            best_pt_df[p_idx] = df
+            best_pt_idx[p_idx] = .Some(k)
+        }
+    }
+
+    let best_cand: Option<DormantCandidate> = .None
+    let best_df: f64 = 1.0e30
+
+    for p_idx in 0..n_phases {
+        let .Some(k) = best_pt_idx[p_idx] else { continue }
+        // Only refine phases that are close to or below the tangent plane.
+        if best_pt_df[p_idx] > 2.0e3 {
+            continue
+        }
+        let (ref_df, ref_y, ref_x, ref_moles) = refine_phase_driving_force(
+            sys,
+            p_idx,
+            masks[p_idx],
+            t,
+            p,
+            present_elems,
+            mu_present,
+            all_points[k].y,
+            opts.min_site_fraction
+        )
+        let dup_after: bool = for a in 0..active.len() {
+            if active[a].phase_idx == p_idx
+                && vec_inf_diff(active[a].y, ref_y) <= opts.merge_tol
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup_after {
+            continue
+        }
+        if ref_df.is_finite() && ref_df < best_df {
+            best_df = ref_df
+            best_cand = .Some(DormantCandidate {
+                phase_idx: p_idx,
+                y: move ref_y,
+                x: move ref_x,
+                moles_fu: ref_moles,
+                driving_force: ref_df
+            })
+        }
+    }
+
+    best_cand
+}
+
+// ---------------------------------------------------------------------------
+// Result Assembly (with ThermalProps & Mass Balance)
+// ---------------------------------------------------------------------------
+
+priv fn build_equilibrium_result(
+    sys: ferrocal.model.CompiledSystem,
+    t: f64,
+    p: f64,
+    target_x: Vec<f64>,
+    present_elems: Vec<u64>,
+    active: Vec<ActivePhase>,
+    mu_present: Vec<f64>,
+    converged: bool,
+    kkt_residual: f64,
+    iterations: u64,
+    compute_thermal: bool
+) -> EquilibriumResult {
+    let n_el: u64 = sys.elements.len()
+    let mu_full: Vec<f64> = Vec.filled(n_el, -std.f64.INFINITY)
+    for pi in 0..present_elems.len() {
+        mu_full[present_elems[pi]] = mu_present[pi]
+    }
+
+    let raw_np: Vec<f64> = Vec.filled(active.len(), 0.0)
+    let total_np: f64 = 0.0
+    for a in 0..active.len() {
+        let phase_opt = sys.phases.get_view(active[a].phase_idx)
+        let moles: f64 = if phase_opt is .Some(phase) {
+            let (_, m) = compute_phase_stoich_and_moles(sys, phase, active[a].y)
+            m.max(1.0e-12)
+        } else {
+            1.0
+        }
+        let np: f64 = (active[a].n_fu * moles).max(0.0)
+        raw_np[a] = np
+        total_np += np
+    }
+
+    let inv_tot: f64 = if total_np > 1.0e-15 { 1.0 / total_np } else { 1.0 }
+    let phases_out: Vec<PhaseAmount> = []
+    let gm_tot: f64 = 0.0
+    let hm_tot: f64 = 0.0
+    let sm_tot: f64 = 0.0
+    let cpm_tot: f64 = 0.0
+    let vm_tot: f64 = 0.0
+
+    for a in 0..active.len() {
+        let p_idx: u64 = active[a].phase_idx
+        let frac: f64 = raw_np[a] * inv_tot
+        let pname: str = match sys.phases.get_view(p_idx) {
+            .Some(ph) => ph.name.clone()
+            .None => ""
+        }
+        let comp_x: Vec<f64> = eval_phase_composition(sys, p_idx, active[a].y)
+        let gm_p: f64 = 0.0
+        let hm_p: f64 = 0.0
+        let sm_p: f64 = 0.0
+        let cpm_p: f64 = 0.0
+        let vm_p: f64 = 0.0
+        if compute_thermal {
+            let tp: ferrocal.model.ThermalProps = ferrocal.model.eval_thermal_props(sys, p_idx, t, p, active[a].y)
+            gm_p = tp.gm
+            hm_p = tp.hm
+            sm_p = tp.sm
+            cpm_p = tp.cpm
+            vm_p = tp.vm
+        } else {
+            gm_p = ferrocal.model.eval_gm(sys, p_idx, t, p, active[a].y)
+        }
+        gm_tot += frac * gm_p
+        hm_tot += frac * hm_p
+        sm_tot += frac * sm_p
+        cpm_tot += frac * cpm_p
+        vm_tot += frac * vm_p
+
+        phases_out.push(PhaseAmount {
+            phase_idx: p_idx,
+            phase_name: move pname,
+            fraction: frac,
+            site_fractions: active[a].y.clone(),
+            composition: move comp_x,
+            gm: gm_p,
+            hm: hm_p,
+            sm: sm_p,
+            cpm: cpm_p,
+            vm: vm_p
+        })
+    }
+
+    EquilibriumResult {
+        temperature: t,
+        pressure: p,
+        overall_x: target_x.clone(),
+        gm: gm_tot,
+        hm: hm_tot,
+        sm: sm_tot,
+        cpm: cpm_tot,
+        vm: vm_tot,
+        mu: move mu_full,
+        phases: move phases_out,
+        converged: converged,
+        kkt_residual: kkt_residual,
+        iterations: iterations
+    }
+}
+
+/// Core equilibrium solver taking pre-sampled `all_points` so `solve_isotherm` can reuse them.
+priv fn solve_with_samples(
+    sys: ferrocal.model.CompiledSystem,
+    t: f64,
+    p: f64,
+    norm_x: Vec<f64>,
+    present_elems: Vec<u64>,
+    is_present: Vec<bool>,
+    masks: Vec<PhaseMask>,
+    all_points: Vec<SamplePoint>,
+    opts: SolverOptions
+) -> EquilibriumResult fails { ferrocal.FerrocalError } {
+    let n_p: u64 = present_elems.len()
+    let b: Vec<f64> = Vec.filled(n_p, 0.0)
+    for pi in 0..n_p {
+        b[pi] = norm_x[present_elems[pi]]
+    }
+
+    let hull: HullStart = solve_global_hull_lp(all_points, norm_x, present_elems, is_present)?
+    let active: Vec<ActivePhase> = init_active_from_hull(sys, masks, all_points, hull, opts)
+    if active.is_empty() {
+        fail .Numerical { message: "global hull LP produced no feasible active phases" }
+    }
+
+    let mu_present: Vec<f64> = Vec.filled(n_p, hull.gm_hull)
+    for pi in 0..n_p {
+        let v: f64 = hull.mu[present_elems[pi]]
+        mu_present[pi] = if v.is_finite() { v } else { hull.gm_hull }
+    }
+
+    let hull_fallback_active: Vec<ActivePhase> = []
+    for a in 0..active.len() {
+        hull_fallback_active.push(ActivePhase {
+            phase_idx: active[a].phase_idx,
+            n_fu: active[a].n_fu,
+            y: active[a].y.clone()
+        })
+    }
+    let hull_fallback_mu: Vec<f64> = mu_present.clone()
+
+    let total_iters: u64 = 0
+    let last_conv: bool = false
+    let last_res: f64 = 1.0e9
+    let best_conv: Option<EquilibriumResult> = .None
+    let max_outer: u64 = if opts.max_active_set_iters > 0 { opts.max_active_set_iters } else { 1 }
+    let inserted_phases: Vec<u64> = []
+
+    for outer in 0..max_outer {
+        let (conv, res, iters) = run_local_kkt(
+            sys,
+            masks,
+            t,
+            p,
+            present_elems,
+            b,
+            mut active,
+            mut mu_present,
+            opts
+        )
+        total_iters += iters
+        last_conv = conv
+        last_res = res
+
+        prune_and_merge_active(sys, masks, mut active, opts)
+        if active.is_empty() {
+            break
+        }
+
+        if conv {
+            let snap: EquilibriumResult = build_equilibrium_result(
+                sys,
+                t,
+                p,
+                norm_x,
+                present_elems,
+                active,
+                mu_present,
+                true,
+                res,
+                total_iters,
+                opts.compute_thermal
+            )
+            let take_snap: bool = if best_conv is .Some(prev) {
+                snap.gm < prev.gm - 1.0e-6
+            } else {
+                true
+            }
+            if take_snap {
+                best_conv = .Some(move snap)
+            }
+        }
+
+        // Saddle escape / spinodal miscibility gap split.
+        if check_and_escape_saddle(sys, masks, t, p, present_elems, mu_present, mut active, opts) {
+            continue
+        }
+
+        // Global driving-force verification & candidate insertion.
+        if outer + 1 < max_outer {
+            let cand_opt: Option<DormantCandidate> = find_best_dormant_candidate(
+                sys,
+                masks,
+                t,
+                p,
+                present_elems,
+                is_present,
+                mu_present,
+                active,
+                all_points,
+                opts
+            )
+            if cand_opt is .Some(cand) {
+                if cand.driving_force < -opts.driving_force_tol {
+                    // Guard against repeated insert-drop cycling of the same phase.
+                    let repeat_cnt: u64 = 0
+                    for ii in 0..inserted_phases.len() {
+                        if inserted_phases[ii] == cand.phase_idx {
+                            repeat_cnt += 1
+                        }
+                    }
+                    if repeat_cnt < 3 {
+                        inserted_phases.push(cand.phase_idx)
+                        let seed_np: f64 = 0.02
+                        let scale: f64 = 1.0 - seed_np
+                        for a in 0..active.len() {
+                            active[a].n_fu *= scale
+                        }
+                        active.push(ActivePhase {
+                            phase_idx: cand.phase_idx,
+                            n_fu: seed_np / cand.moles_fu.max(1.0e-12),
+                            y: cand.y.clone()
+                        })
+                        continue
+                    }
+                }
+            }
+        }
+
+        if conv {
+            break
+        }
+    }
+
+    if last_conv && !active.is_empty() {
+        let final_res: EquilibriumResult = build_equilibrium_result(
+            sys,
+            t,
+            p,
+            norm_x,
+            present_elems,
+            active,
+            mu_present,
+            true,
+            last_res,
+            total_iters,
+            opts.compute_thermal
+        )
+        return match best_conv {
+            .Some(best) => if best.gm < final_res.gm - 1.0e-5 { best } else { final_res }
+            .None => final_res
+        }
+    }
+
+    match best_conv {
+        .Some(best) => best
+        .None => build_equilibrium_result(
+            sys,
+            t,
+            p,
+            norm_x,
+            present_elems,
+            hull_fallback_active,
+            hull_fallback_mu,
+            false,
+            last_res,
+            total_iters,
+            opts.compute_thermal
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Equilibrium, Grid, Driving Force, Mixing & Sensitivity APIs
+// ---------------------------------------------------------------------------
+
+/// Computes multi-component CALPHAD equilibrium at fixed `(T, P, target_x)`.
+pub fn solve_equilibrium(
+    sys: ferrocal.model.CompiledSystem,
+    t: f64,
+    p: f64,
+    target_x: Vec<f64>,
+    opts: SolverOptions
+) -> EquilibriumResult fails { ferrocal.FerrocalError } {
+    solve_equilibrium_warm(sys, t, p, target_x, opts, .None)?
+}
+
+/// Computes multi-component CALPHAD equilibrium at `(T, P, target_x)` with optional warm-start.
+/// If `warm` converges locally and passes global driving-force verification, returns immediately;
+/// otherwise runs the full global convex-hull LP + active-set solver.
+pub fn solve_equilibrium_warm(
+    sys: ferrocal.model.CompiledSystem,
+    t: f64,
+    p: f64,
+    target_x: Vec<f64>,
+    opts: SolverOptions,
+    warm: Option<WarmStart>
+) -> EquilibriumResult fails { ferrocal.FerrocalError } {
+    validate_tp(t, p)?
+    let n_el: u64 = sys.elements.len()
+    let norm_x: Vec<f64> = validate_and_normalize_x(target_x, n_el)?
+
+    let present_elems: Vec<u64> = []
+    let is_present: Vec<bool> = Vec.filled(n_el, false)
+    for i in 0..n_el {
+        if norm_x[i] > ABSENT_ELEM_TOL {
+            present_elems.push(i)
+            is_present[i] = true
+        }
+    }
+    if present_elems.is_empty() {
+        fail .InvalidInput { message: "target_x has no positive mole fractions" }
+    }
+
+    let masks: Vec<PhaseMask> = []
+    for pi in 0..sys.phases.len() {
+        let phase_opt = sys.phases.get_view(pi)
+        let .Some(phase) = phase_opt else { continue }
+        masks.push(build_phase_mask(sys, phase, is_present))
+    }
+
+    // Attempt warm-start local KKT + driving-force verification first.
+    if warm is .Some(w) {
+        let n_p: u64 = present_elems.len()
+        if w.mu.len() == n_el
+            && !w.phase_indices.is_empty()
+            && w.phase_indices.len() == w.fractions.len()
+            && w.phase_indices.len() == w.site_fractions.len()
+        {
+            let w_active: Vec<ActivePhase> = []
+            let phases_ok: bool = for i in 0..w.phase_indices.len() {
+                let p_idx: u64 = w.phase_indices[i]
+                if p_idx >= sys.phases.len() || !masks[p_idx].feasible {
+                    break false
+                }
+                let phase_opt = sys.phases.get_view(p_idx)
+                let .Some(phase) = phase_opt else {
+                    break false
+                }
+                if w.site_fractions[i].len() != phase.dof {
+                    break false
+                }
+                let y_w: Vec<f64> = w.site_fractions[i].clone()
+                normalize_masked_y(masks[p_idx], mut y_w, opts.min_site_fraction)
+                let (_, moles) = compute_phase_stoich_and_moles(sys, phase, y_w)
+                if moles <= 1.0e-12 {
+                    break false
+                }
+                w_active.push(ActivePhase {
+                    phase_idx: p_idx,
+                    n_fu: w.fractions[i].max(1.0e-6) / moles,
+                    y: move y_w
+                })
+            } else {
+                true
+            }
+
+            let w_mu: Vec<f64> = Vec.filled(n_p, 0.0)
+            let mu_ok: bool = for pi in 0..n_p {
+                let v: f64 = w.mu[present_elems[pi]]
+                if !v.is_finite() {
+                    break false
+                }
+                w_mu[pi] = v
+            } else {
+                true
+            }
+            let warm_valid: bool = phases_ok && mu_ok
+
+            if warm_valid && !w_active.is_empty() {
+                let b: Vec<f64> = Vec.filled(n_p, 0.0)
+                for pi in 0..n_p {
+                    b[pi] = norm_x[present_elems[pi]]
+                }
+                let (conv, res, iters) = run_local_kkt(
+                    sys,
+                    masks,
+                    t,
+                    p,
+                    present_elems,
+                    b,
+                    mut w_active,
+                    mut w_mu,
+                    opts
+                )
+                if conv {
+                    prune_and_merge_active(sys, masks, mut w_active, opts)
+                    let saddle_escaped: bool = check_and_escape_saddle(
+                        sys,
+                        masks,
+                        t,
+                        p,
+                        present_elems,
+                        w_mu,
+                        mut w_active,
+                        opts
+                    )
+                    if !saddle_escaped && !w_active.is_empty() {
+                        let mu_full: Vec<f64> = Vec.filled(n_el, -std.f64.INFINITY)
+                        for pi in 0..n_p {
+                            mu_full[present_elems[pi]] = w_mu[pi]
+                        }
+                        let check_pdens: u64 = if opts.pdens < 16 { opts.pdens } else { 16 }
+                        let dfs: Vec<DrivingForceResult> = compute_all_driving_forces(sys, t, p, mu_full, check_pdens)
+                        let all_stable: bool = for di in 0..dfs.len() {
+                            if dfs[di].driving_force < -opts.driving_force_tol {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if all_stable {
+                            return build_equilibrium_result(
+                                sys,
+                                t,
+                                p,
+                                norm_x,
+                                present_elems,
+                                w_active,
+                                w_mu,
+                                true,
+                                res,
+                                iters,
+                                opts.compute_thermal
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Full global sampling + convex-hull LP + active-set solve.
+    let all_points: Vec<SamplePoint> = []
+    for pi in 0..sys.phases.len() {
+        if !masks[pi].feasible {
+            continue
+        }
+        let pts: Vec<SamplePoint> = sample_phase_points(sys, pi, t, p, opts.pdens)
+        for k in 0..pts.len() {
+            all_points.push(SamplePoint {
+                phase_idx: pts[k].phase_idx,
+                y: pts[k].y.clone(),
+                x: pts[k].x.clone(),
+                gm: pts[k].gm
+            })
+        }
+    }
+
+    solve_with_samples(sys, t, p, norm_x, present_elems, is_present, masks, all_points, opts)?
+}
+
+/// Solves an isothermal batch of compositions at shared `(t, p)`, sampling all phases once
+/// and chaining warm-starts across neighboring compositions.
+pub fn solve_isotherm(
+    sys: ferrocal.model.CompiledSystem,
+    t: f64,
+    p: f64,
+    compositions: Vec<Vec<f64>>,
+    opts: SolverOptions
+) -> Vec<GridPoint> fails { ferrocal.FerrocalError } {
+    validate_tp(t, p)?
+    let n_el: u64 = sys.elements.len()
+
+    // Sample all phases once for the isotherm.
+    let all_points: Vec<SamplePoint> = []
+    for pi in 0..sys.phases.len() {
+        let pts: Vec<SamplePoint> = sample_phase_points(sys, pi, t, p, opts.pdens)
+        for k in 0..pts.len() {
+            all_points.push(SamplePoint {
+                phase_idx: pts[k].phase_idx,
+                y: pts[k].y.clone(),
+                x: pts[k].x.clone(),
+                gm: pts[k].gm
+            })
+        }
+    }
+
+    let out: Vec<GridPoint> = []
+    for ci in 0..compositions.len() {
+        let norm_x: Vec<f64> = validate_and_normalize_x(compositions[ci], n_el)?
+        let present_elems: Vec<u64> = []
+        let is_present: Vec<bool> = Vec.filled(n_el, false)
+        for i in 0..n_el {
+            if norm_x[i] > ABSENT_ELEM_TOL {
+                present_elems.push(i)
+                is_present[i] = true
+            }
+        }
+        let masks: Vec<PhaseMask> = []
+        for pi in 0..sys.phases.len() {
+            let phase_opt = sys.phases.get_view(pi)
+            let .Some(phase) = phase_opt else { continue }
+            masks.push(build_phase_mask(sys, phase, is_present))
+        }
+        let eq: EquilibriumResult = solve_with_samples(
+            sys,
+            t,
+            p,
+            norm_x,
+            present_elems,
+            is_present,
+            masks,
+            all_points,
+            opts
+        )?
+        out.push(GridPoint {
+            temperature: t,
+            pressure: p,
+            overall_x: move norm_x,
+            result: move eq
+        })
+    }
+    out
+}
+
+/// Solves a full `(T, P, X)` grid, sampling each `(T, P)` isotherm once.
+pub fn solve_grid(
+    sys: ferrocal.model.CompiledSystem,
+    temps: Vec<f64>,
+    pressures: Vec<f64>,
+    compositions: Vec<Vec<f64>>,
+    opts: SolverOptions
+) -> Vec<GridPoint> fails { ferrocal.FerrocalError } {
+    let out: Vec<GridPoint> = []
+    for ti in 0..temps.len() {
+        for pi in 0..pressures.len() {
+            let iso_pts: Vec<GridPoint> = solve_isotherm(sys, temps[ti], pressures[pi], compositions, opts)?
+            for gi in 0..iso_pts.len() {
+                out.push(GridPoint {
+                    temperature: iso_pts[gi].temperature,
+                    pressure: iso_pts[gi].pressure,
+                    overall_x: iso_pts[gi].overall_x.clone(),
+                    result: EquilibriumResult {
+                        temperature: iso_pts[gi].result.temperature,
+                        pressure: iso_pts[gi].result.pressure,
+                        overall_x: iso_pts[gi].result.overall_x.clone(),
+                        gm: iso_pts[gi].result.gm,
+                        hm: iso_pts[gi].result.hm,
+                        sm: iso_pts[gi].result.sm,
+                        cpm: iso_pts[gi].result.cpm,
+                        vm: iso_pts[gi].result.vm,
+                        mu: iso_pts[gi].result.mu.clone(),
+                        phases: clone_phase_amounts(iso_pts[gi].result.phases),
+                        converged: iso_pts[gi].result.converged,
+                        kkt_residual: iso_pts[gi].result.kkt_residual,
+                        iterations: iso_pts[gi].result.iterations
+                    }
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn clone_phase_amounts(phases: Vec<PhaseAmount>) -> Vec<PhaseAmount> {
+    let out: Vec<PhaseAmount> = []
+    for i in 0..phases.len() {
+        out.push(PhaseAmount {
+            phase_idx: phases[i].phase_idx,
+            phase_name: phases[i].phase_name.clone(),
+            fraction: phases[i].fraction,
+            site_fractions: phases[i].site_fractions.clone(),
+            composition: phases[i].composition.clone(),
+            gm: phases[i].gm,
+            hm: phases[i].hm,
+            sm: phases[i].sm,
+            cpm: phases[i].cpm,
+            vm: phases[i].vm
+        })
+    }
+    out
+}
+
+/// Computes the driving force `min_y (gm(y) - mu . x(y))` for `phase_idx` at `(t, p, mu)`
+/// using global sampling followed by local projected-Newton refinement.
+pub fn compute_phase_driving_force(
+    sys: ferrocal.model.CompiledSystem,
+    phase_idx: u64,
+    t: f64,
+    p: f64,
+    mu: Vec<f64>,
+    pdens: u64
+) -> DrivingForceResult {
+    let n_el: u64 = sys.elements.len()
+    let phase_opt = sys.phases.get_view(phase_idx)
+    let .Some(phase) = phase_opt else {
+        return DrivingForceResult {
+            phase_idx: phase_idx,
+            phase_name: "",
+            driving_force: std.f64.INFINITY,
+            best_y: [],
+            best_x: Vec.filled(n_el, 0.0)
+        }
+    }
+    let pname: str = phase.name.clone()
+
+    let present_elems: Vec<u64> = []
+    let is_present: Vec<bool> = Vec.filled(n_el, false)
+    let mu_present: Vec<f64> = []
+    for i in 0..n_el {
+        if i < mu.len() && mu[i].is_finite() {
+            present_elems.push(i)
+            is_present[i] = true
+            mu_present.push(mu[i])
+        }
+    }
+
+    let mask: PhaseMask = build_phase_mask(sys, phase, is_present)
+    if !mask.feasible || present_elems.is_empty() {
+        return DrivingForceResult {
+            phase_idx: phase_idx,
+            phase_name: move pname,
+            driving_force: std.f64.INFINITY,
+            best_y: Vec.filled(phase.dof, 0.0),
+            best_x: Vec.filled(n_el, 0.0)
+        }
+    }
+
+    let pts: Vec<SamplePoint> = sample_phase_points(sys, phase_idx, t, p, pdens)
+    let best_k: Option<u64> = .None
+    let best_df: f64 = std.f64.INFINITY
+
+    for k in 0..pts.len() {
+        let valid: bool = for ei in 0..n_el {
+            if !is_present[ei] && pts[k].x[ei] > 1.0e-10 {
+                break false
+            }
+        } else {
+            true
+        }
+        if !valid {
+            continue
+        }
+        let mu_dot_x: f64 = 0.0
+        for pi in 0..present_elems.len() {
+            mu_dot_x += mu_present[pi] * pts[k].x[present_elems[pi]]
+        }
+        let df: f64 = pts[k].gm - mu_dot_x
+        if df.is_finite() && df < best_df {
+            best_df = df
+            best_k = .Some(k)
+        }
+    }
+
+    let .Some(k_idx) = best_k else {
+        return DrivingForceResult {
+            phase_idx: phase_idx,
+            phase_name: move pname,
+            driving_force: std.f64.INFINITY,
+            best_y: Vec.filled(phase.dof, 0.0),
+            best_x: Vec.filled(n_el, 0.0)
+        }
+    }
+
+    let (ref_df, ref_y, ref_x, _) = refine_phase_driving_force(
+        sys,
+        phase_idx,
+        mask,
+        t,
+        p,
+        present_elems,
+        mu_present,
+        pts[k_idx].y,
+        1.0e-12
+    )
+
+    DrivingForceResult {
+        phase_idx: phase_idx,
+        phase_name: move pname,
+        driving_force: ref_df,
+        best_y: move ref_y,
+        best_x: move ref_x
+    }
+}
+
+/// Computes driving forces for every phase in `sys` relative to `mu`.
+pub fn compute_all_driving_forces(
+    sys: ferrocal.model.CompiledSystem,
+    t: f64,
+    p: f64,
+    mu: Vec<f64>,
+    pdens: u64
+) -> Vec<DrivingForceResult> {
+    let out: Vec<DrivingForceResult> = []
+    for pi in 0..sys.phases.len() {
+        out.push(compute_phase_driving_force(sys, pi, t, p, mu, pdens))
+    }
+    out
+}
+
+/// Computes molar mixing properties `(GM_mix, HM_mix, SM_mix, CPM_mix)` of `phase_idx`
+/// at `(t, p, y)` relative to its endmember reference state.
+pub fn compute_mixing_props(
+    sys: ferrocal.model.CompiledSystem,
+    phase_idx: u64,
+    t: f64,
+    p: f64,
+    y: Vec<f64>
+) -> MixingProps {
+    let tp: ferrocal.model.ThermalProps = ferrocal.model.eval_thermal_props(sys, phase_idx, t, p, y)
+    let gm_ref: f64 = ferrocal.model.eval_endmember_ref_gm(sys, phase_idx, t, p, y)
+    let dt: f64 = (t * 1.0e-5).max(1.0e-3)
+    let g_plus: f64 = ferrocal.model.eval_endmember_ref_gm(sys, phase_idx, t + dt, p, y)
+    let g_minus: f64 = ferrocal.model.eval_endmember_ref_gm(sys, phase_idx, t - dt, p, y)
+
+    let sm_ref: f64 = -(g_plus - g_minus) / (2.0 * dt)
+    let hm_ref: f64 = gm_ref + t * sm_ref
+    let cpm_ref: f64 = -t * (g_plus - 2.0 * gm_ref + g_minus) / (dt * dt)
+
+    MixingProps {
+        gm_mix: tp.gm - gm_ref,
+        hm_mix: tp.hm - hm_ref,
+        sm_mix: tp.sm - sm_ref,
+        cpm_mix: tp.cpm - cpm_ref
+    }
+}
+
+/// Computes first-order equilibrium thermodynamic sensitivities `(dgm_dt, dgm_dp, dmu_dt, dmu_dp, dmu_dx)`
+/// using exact thermodynamic identities (`dgm_dt = -sm`, `dgm_dp = vm`) and warm-started central finite differences.
+pub fn compute_sensitivities(
+    sys: ferrocal.model.CompiledSystem,
+    eq: EquilibriumResult,
+    opts: SolverOptions
+) -> SensitivityResult fails { ferrocal.FerrocalError } {
+    let n_el: u64 = sys.elements.len()
+    let t: f64 = eq.temperature
+    let p: f64 = eq.pressure
+
+    // Compute exact overall sm and vm from eq.phases via eval_thermal_props.
+    let sm_tot: f64 = 0.0
+    let vm_tot: f64 = 0.0
+    for i in 0..eq.phases.len() {
+        let tp: ferrocal.model.ThermalProps = ferrocal.model.eval_thermal_props(
+            sys,
+            eq.phases[i].phase_idx,
+            t,
+            p,
+            eq.phases[i].site_fractions
+        )
+        sm_tot += eq.phases[i].fraction * tp.sm
+        vm_tot += eq.phases[i].fraction * tp.vm
+    }
+    let dgm_dt: f64 = -sm_tot
+    let dgm_dp: f64 = vm_tot
+
+    let fd_opts: SolverOptions = SolverOptions {
+        pdens: opts.pdens,
+        max_newton_iters: opts.max_newton_iters,
+        max_active_set_iters: opts.max_active_set_iters,
+        kkt_tol: opts.kkt_tol,
+        driving_force_tol: opts.driving_force_tol,
+        min_site_fraction: opts.min_site_fraction,
+        merge_tol: opts.merge_tol,
+        compute_thermal: false
+    }
+
+    // dmu / dT via central finite difference with warm start.
+    let dt: f64 = (t * 1.0e-4).max(1.0e-2)
+    let eq_tp: EquilibriumResult = solve_equilibrium_warm(
+        sys,
+        t + dt,
+        p,
+        eq.overall_x,
+        fd_opts,
+        .Some(WarmStart.from_result(eq))
+    )?
+    let eq_tm: EquilibriumResult = solve_equilibrium_warm(
+        sys,
+        t - dt,
+        p,
+        eq.overall_x,
+        fd_opts,
+        .Some(WarmStart.from_result(eq))
+    )?
+    let dmu_dt: Vec<f64> = Vec.filled(n_el, 0.0)
+    for i in 0..n_el {
+        if eq_tp.mu[i].is_finite() && eq_tm.mu[i].is_finite() {
+            dmu_dt[i] = (eq_tp.mu[i] - eq_tm.mu[i]) / (2.0 * dt)
+        }
+    }
+
+    // dmu / dP via central finite difference with warm start.
+    let dp: f64 = (p * 1.0e-4).max(1.0)
+    let p_lo: f64 = (p - dp).max(1.0)
+    let eq_pp: EquilibriumResult = solve_equilibrium_warm(
+        sys,
+        t,
+        p + dp,
+        eq.overall_x,
+        fd_opts,
+        .Some(WarmStart.from_result(eq))
+    )?
+    let eq_pm: EquilibriumResult = solve_equilibrium_warm(
+        sys,
+        t,
+        p_lo,
+        eq.overall_x,
+        fd_opts,
+        .Some(WarmStart.from_result(eq))
+    )?
+    let dp_span: f64 = (p + dp) - p_lo
+    let dmu_dp: Vec<f64> = Vec.filled(n_el, 0.0)
+    for i in 0..n_el {
+        if eq_pp.mu[i].is_finite() && eq_pm.mu[i].is_finite() && dp_span > 0.0 {
+            dmu_dp[i] = (eq_pp.mu[i] - eq_pm.mu[i]) / dp_span
+        }
+    }
+
+    // dmu / dx_j (n_el x n_el) along the composition simplex with warm start.
+    let dmu_dx: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(n_el, n_el)
+    let base_dx: f64 = 1.0e-5
+    for j in 0..n_el {
+        let xj: f64 = eq.overall_x[j]
+        if xj <= 1.0e-10 || xj >= 1.0 - 1.0e-10 {
+            continue
+        }
+        let step_j: f64 = base_dx.min(0.25 * xj).min(0.25 * (1.0 - xj))
+        if step_j <= 1.0e-12 {
+            continue
+        }
+
+        let x_plus: Vec<f64> = Vec.filled(n_el, 0.0)
+        let x_minus: Vec<f64> = Vec.filled(n_el, 0.0)
+        let rem: f64 = 1.0 - xj
+        let scale_p: f64 = (1.0 - (xj + step_j)) / rem
+        let scale_m: f64 = (1.0 - (xj - step_j)) / rem
+        for k in 0..n_el {
+            if k == j {
+                x_plus[k] = xj + step_j
+                x_minus[k] = xj - step_j
+            } else {
+                x_plus[k] = eq.overall_x[k] * scale_p
+                x_minus[k] = eq.overall_x[k] * scale_m
+            }
+        }
+
+        let eq_xp: EquilibriumResult = solve_equilibrium_warm(
+            sys,
+            t,
+            p,
+            x_plus,
+            fd_opts,
+            .Some(WarmStart.from_result(eq))
+        )?
+        let eq_xm: EquilibriumResult = solve_equilibrium_warm(
+            sys,
+            t,
+            p,
+            x_minus,
+            fd_opts,
+            .Some(WarmStart.from_result(eq))
+        )?
+
+        for i in 0..n_el {
+            if eq_xp.mu[i].is_finite() && eq_xm.mu[i].is_finite() {
+                dmu_dx.set(i, j, (eq_xp.mu[i] - eq_xm.mu[i]) / (2.0 * step_j))
+            }
+        }
+    }
+
+    SensitivityResult {
+        dgm_dt: dgm_dt,
+        dgm_dp: dgm_dp,
+        dmu_dt: move dmu_dt,
+        dmu_dp: move dmu_dp,
+        dmu_dx: move dmu_dx
+    }
+}

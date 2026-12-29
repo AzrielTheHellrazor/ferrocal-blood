@@ -1,0 +1,356 @@
+namespace ferrocal.math
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+test "matrix ops and vector norms" {
+    let a: Matrix = Matrix.zeros(2, 3)
+    a.set(0, 0, 1.0)
+    a.set(0, 1, 2.0)
+    a.set(0, 2, 3.0)
+    a.set(1, 0, 4.0)
+    a.set(1, 1, 5.0)
+    a.set(1, 2, 6.0)
+
+    let at: Matrix = a.transpose()
+    assert at.rows == 3 && at.cols == 2
+    assert approx_eq(at.get(2, 1), 6.0, 1.0e-12)
+
+    let p: Matrix = Matrix.mul(a, at)
+    assert p.rows == 2 && p.cols == 2
+    assert approx_eq(p.get(0, 0), 14.0, 1.0e-12)
+    assert approx_eq(p.get(0, 1), 32.0, 1.0e-12)
+    assert approx_eq(p.get(1, 0), 32.0, 1.0e-12)
+    assert approx_eq(p.get(1, 1), 77.0, 1.0e-12)
+
+    let v: Vec<f64> = [1.0, -2.0, 2.0]
+    let av: Vec<f64> = Matrix.mul_vec(a, v)
+    assert approx_eq(av[0], 3.0, 1.0e-12)
+    assert approx_eq(av[1], 6.0, 1.0e-12)
+    assert approx_eq(dot(v, v), 9.0, 1.0e-12)
+    assert approx_eq(norm2(v), 3.0, 1.0e-12)
+    assert approx_eq(norm_inf(v), 2.0, 1.0e-12)
+}
+
+test "solve_lu solves system requiring partial pivoting" {
+    let a: Matrix = Matrix {
+        rows: 3,
+        cols: 3,
+        data: [
+            0.0, 2.0, 1.0,
+            1.0, -2.0, -3.0,
+            -1.0, 1.0, 2.0,
+        ],
+    }
+    let b: Vec<f64> = [-8.0, 0.0, 3.0]
+    let x: Vec<f64> = solve_lu(a, b)?
+    let ax: Vec<f64> = Matrix.mul_vec(a, x)
+    assert approx_eq(ax[0], b[0], 1.0e-10)
+    assert approx_eq(ax[1], b[1], 1.0e-10)
+    assert approx_eq(ax[2], b[2], 1.0e-10)
+    assert approx_eq(x[0], -4.0, 1.0e-10)
+    assert approx_eq(x[1], -5.0, 1.0e-10)
+    assert approx_eq(x[2], 2.0, 1.0e-10)
+}
+
+test "cholesky_solve solves SPD and rejects indefinite matrix" {
+    let spd: Matrix = Matrix {
+        rows: 3,
+        cols: 3,
+        data: [
+            4.0, 12.0, -16.0,
+            12.0, 37.0, -43.0,
+            -16.0, -43.0, 98.0,
+        ],
+    }
+    let b: Vec<f64> = [1.0, 2.0, 3.0]
+    let x: Vec<f64> = cholesky_solve(spd, b)?
+    let ax: Vec<f64> = Matrix.mul_vec(spd, x)
+    assert approx_eq(ax[0], 1.0, 1.0e-10)
+    assert approx_eq(ax[1], 2.0, 1.0e-10)
+    assert approx_eq(ax[2], 3.0, 1.0e-10)
+
+    let indef: Matrix = Matrix {
+        rows: 2,
+        cols: 2,
+        data: [1.0, 0.0, 0.0, -2.0],
+    }
+    let rejected: bool = try {
+        let _sol = cholesky_solve(indef, [1.0, 1.0])?
+        false
+    } catch {
+        err => if err is .Numerical { .. } {
+            true
+        } else {
+            fail err
+        }
+    }
+    assert rejected
+}
+
+test "jacobi_eigen_sym computes sorted eigenvalues and orthonormal eigenvectors" {
+    let a: Matrix = Matrix {
+        rows: 3,
+        cols: 3,
+        data: [
+            2.0, -1.0, 0.0,
+            -1.0, 2.0, -1.0,
+            0.0, -1.0, 2.0,
+        ],
+    }
+    let eig: EigenSym = jacobi_eigen_sym(a, 100)
+    assert eig.values.len() == 3
+
+    // Exact eigenvalues of 3x3 tridiagonal [2, -1]: 2 - sqrt(2), 2, 2 + sqrt(2)
+    let two: f64 = 2.0
+    let root2: f64 = two.sqrt()
+    assert approx_eq(eig.values[0], 2.0 - root2, 1.0e-11)
+    assert approx_eq(eig.values[1], 2.0, 1.0e-11)
+    assert approx_eq(eig.values[2], 2.0 + root2, 1.0e-11)
+
+    // Verify V^T V = I
+    let vt: Matrix = Matrix.transpose(eig.vectors)
+    let vtv: Matrix = Matrix.mul(vt, eig.vectors)
+    for i in 0..3 {
+        for j in 0..3 {
+            let expected: f64 = if i == j { 1.0 } else { 0.0 }
+            assert approx_eq(vtv.get(i, j), expected, 1.0e-11)
+        }
+    }
+
+    // Verify A V = V diag(values)
+    let av: Matrix = Matrix.mul(a, eig.vectors)
+    for i in 0..3 {
+        for j in 0..3 {
+            let expected: f64 = eig.vectors.get(i, j) * eig.values[j]
+            assert approx_eq(av.get(i, j), expected, 1.0e-11)
+        }
+    }
+}
+
+test "solve_linear_safe handles rank-deficient systems via SVD pseudoinverse" {
+    // Row 2 = Row 0 + Row 1, consistent RHS b = [3, 5, 8]
+    let a: Matrix = Matrix {
+        rows: 3,
+        cols: 3,
+        data: [
+            1.0, 1.0, 0.0,
+            0.0, 1.0, 1.0,
+            1.0, 2.0, 1.0,
+        ],
+    }
+    let b: Vec<f64> = [3.0, 5.0, 8.0]
+    let x: Vec<f64> = solve_linear_safe(a, b)?
+    let ax: Vec<f64> = Matrix.mul_vec(a, x)
+    assert approx_eq(ax[0], 3.0, 1.0e-9)
+    assert approx_eq(ax[1], 5.0, 1.0e-9)
+    assert approx_eq(ax[2], 8.0, 1.0e-9)
+}
+
+test "nullspace_basis satisfies Z^T Z = I and B Z = 0" {
+    // Two constraints on 4 variables: sum(x) = 0 and x0 - x1 + 2 x2 - 2 x3 = 0
+    let b_mat: Matrix = Matrix {
+        rows: 2,
+        cols: 4,
+        data: [
+            1.0, 1.0, 1.0, 1.0,
+            1.0, -1.0, 2.0, -2.0,
+        ],
+    }
+    let z: Matrix = nullspace_basis(b_mat, 1.0e-10)
+    assert z.rows == 4 && z.cols == 2
+
+    // Verify Z^T Z = I_2
+    let zt: Matrix = Matrix.transpose(z)
+    let ztz: Matrix = Matrix.mul(zt, z)
+    for i in 0..2 {
+        for j in 0..2 {
+            let expected: f64 = if i == j { 1.0 } else { 0.0 }
+            assert approx_eq(ztz.get(i, j), expected, 1.0e-11)
+        }
+    }
+
+    // Verify B Z = 0
+    let bz: Matrix = Matrix.mul(b_mat, z)
+    for i in 0..2 {
+        for j in 0..2 {
+            assert approx_eq(bz.get(i, j), 0.0, 1.0e-11)
+        }
+    }
+}
+
+test "solve_min_lp solves equality LP with sign flip and exact duals" {
+    // min 2 x0 + 3 x1 + 1 x2 + 4 x3
+    // s.t. x0 + x1 + x2 + x3 = 1
+    //      -x0 - 2 x2 = -1.5   (negative RHS tests sign normalization)
+    let c: Vec<f64> = [2.0, 3.0, 1.0, 4.0]
+    let a_eq: Matrix = Matrix {
+        rows: 2,
+        cols: 4,
+        data: [
+            1.0, 1.0, 1.0, 1.0,
+            -1.0, 0.0, -2.0, 0.0,
+        ],
+    }
+    let b_eq: Vec<f64> = [1.0, -1.5]
+    let sol: LpSolution = solve_min_lp(c, a_eq, b_eq)?
+    assert sol.feasible
+
+    // Optimal: x0 = 0.5, x2 = 0.5, x1 = 0, x3 = 0 => obj = 1.5
+    assert approx_eq(sol.x[0], 0.5, 1.0e-9)
+    assert approx_eq(sol.x[1], 0.0, 1.0e-9)
+    assert approx_eq(sol.x[2], 0.5, 1.0e-9)
+    assert approx_eq(sol.x[3], 0.0, 1.0e-9)
+    assert approx_eq(sol.objective, 1.5, 1.0e-9)
+
+    // Strong duality: b_eq . duals == objective
+    assert approx_eq(dot(b_eq, sol.duals), sol.objective, 1.0e-9)
+    // Dual feasibility: A^T mu <= c
+    let at_mu: Vec<f64> = Matrix.mul_vec(Matrix.transpose(a_eq), sol.duals)
+    for j in 0..4 {
+        assert at_mu[j] <= c[j] + 1.0e-9
+    }
+}
+
+test "solve_hull_lp computes 3-element convex hull phase fractions and chemical potentials" {
+    // 3 elements (A, B, C), 6 candidate phase points:
+    // 0: pure A (1,0,0), G = 0
+    // 1: pure B (0,1,0), G = 0
+    // 2: pure C (0,0,1), G = 0
+    // 3: compound AB (0.5,0.5,0), G = -10
+    // 4: compound ABC (1/3,1/3,1/3), G = -12
+    // 5: unstable phase (0.5,0.25,0.25), G = -2
+    let third: f64 = 1.0 / 3.0
+    let energies: Vec<f64> = [0.0, 0.0, 0.0, -10.0, -12.0, -2.0]
+    let comp: Matrix = Matrix {
+        rows: 3,
+        cols: 6,
+        data: [
+            1.0, 0.0, 0.0, 0.5, third, 0.5,
+            0.0, 1.0, 0.0, 0.5, third, 0.25,
+            0.0, 0.0, 1.0, 0.0, third, 0.25,
+        ],
+    }
+    let target_x: Vec<f64> = [0.5, 0.3, 0.2]
+
+    let sol: LpSolution = solve_hull_lp(energies, comp, target_x)?
+    assert sol.feasible
+
+    // Expected active phases: w_A = 0.2, w_AB = 0.2, w_ABC = 0.6 => G = -9.2
+    assert approx_eq(sol.x[0], 0.2, 1.0e-9)
+    assert approx_eq(sol.x[1], 0.0, 1.0e-9)
+    assert approx_eq(sol.x[2], 0.0, 1.0e-9)
+    assert approx_eq(sol.x[3], 0.2, 1.0e-9)
+    assert approx_eq(sol.x[4], 0.6, 1.0e-9)
+    assert approx_eq(sol.x[5], 0.0, 1.0e-9)
+    assert approx_eq(sol.objective, -9.2, 1.0e-9)
+
+    // Exact chemical potentials: mu_A = 0, mu_B = -20, mu_C = -16
+    assert approx_eq(sol.duals[0], 0.0, 1.0e-9)
+    assert approx_eq(sol.duals[1], -20.0, 1.0e-9)
+    assert approx_eq(sol.duals[2], -16.0, 1.0e-9)
+
+    // Verify Euler relation sum x_e * mu_e == objective
+    assert approx_eq(dot(target_x, sol.duals), sol.objective, 1.0e-9)
+
+    // Verify tangent hyperplane support: energies[j] >= sum_e comp[e, j] * mu_e
+    for j in 0..6 {
+        let tangent: f64 = 0.0
+        for e in 0..3 {
+            tangent += comp.get(e, j) * sol.duals[e]
+        }
+        assert energies[j] >= tangent - 1.0e-9
+    }
+}
+
+test "Dual first derivatives match analytical formulas" {
+    let x0: f64 = 1.7
+    let x: Dual = Dual.var(x0)
+
+    // f(x) = exp(x) * ln(x) / sqrt(x) + tanh(x) - x^3
+    let term1: Dual = x.exp().mul(x.ln()).div(x.sqrt())
+    let term2: Dual = x.tanh()
+    let term3: Dual = x.pow_i64(3)
+    let f: Dual = term1.add(term2).sub(term3)
+
+    let ex: f64 = x0.exp()
+    let lnx: f64 = x0.ln()
+    let sx: f64 = x0.sqrt()
+    let th: f64 = x0.tanh()
+    let expected_val: f64 = ex * lnx / sx + th - x0 * x0 * x0
+    // d/dx (exp(x) * ln(x) * x^{-1/2}) = exp(x) * x^{-1/2} * (ln(x) + 1/x - ln(x)/(2x))
+    let d_term1: f64 = (ex / sx) * (lnx + 1.0 / x0 - lnx / (2.0 * x0))
+    let expected_der: f64 = d_term1 + (1.0 - th * th) - 3.0 * x0 * x0
+
+    assert approx_eq(f.val, expected_val, 1.0e-12)
+    assert approx_eq(f.der, expected_der, 1.0e-11)
+
+    let neg_x: Dual = Dual.var(-2.5).abs()
+    assert approx_eq(neg_x.val, 2.5, 1.0e-12)
+    assert approx_eq(neg_x.der, -1.0, 1.0e-12)
+
+    let two: f64 = 2.0
+    let p: Dual = Dual.var(two).pow_f64(2.5)
+    assert approx_eq(p.val, two.pow(2.5), 1.0e-12)
+    assert approx_eq(p.der, 2.5 * two.pow(1.5), 1.0e-12)
+}
+
+test "Dual2 first and second derivatives match analytical formulas" {
+    let x0: f64 = 1.4
+    let x: Dual2 = Dual2.var(x0)
+
+    // f(x) = ln(x) * exp(x) + tanh(x) + x^(-2)
+    let f: Dual2 = x.ln().mul(x.exp()).add(x.tanh()).add(x.pow_i64(-2))
+
+    let ex: f64 = x0.exp()
+    let lnx: f64 = x0.ln()
+    let th: f64 = x0.tanh()
+    let sech2: f64 = 1.0 - th * th
+
+    let val: f64 = lnx * ex + th + 1.0 / (x0 * x0)
+    let d1: f64 = ex * (lnx + 1.0 / x0) + sech2 - 2.0 / (x0 * x0 * x0)
+    let d2: f64 = ex * (lnx + 2.0 / x0 - 1.0 / (x0 * x0)) - 2.0 * th * sech2 + 6.0 / (x0 * x0 * x0 * x0)
+
+    assert approx_eq(f.val, val, 1.0e-12)
+    assert approx_eq(f.d1, d1, 1.0e-11)
+    assert approx_eq(f.d2, d2, 1.0e-10)
+}
+
+test "HyperDual exact mixed and diagonal second partial derivatives" {
+    let x0: f64 = 1.5
+    let y0: f64 = 0.8
+    let x: HyperDual = HyperDual.var1(x0)
+    let y: HyperDual = HyperDual.var2(y0)
+
+    // f(x, y) = x^2 * exp(y) + ln(x * y) + tanh(x / y)
+    let term1: HyperDual = x.pow_i64(2).mul(y.exp())
+    let term2: HyperDual = x.mul(y).ln()
+    let term3: HyperDual = x.div(y).tanh()
+    let f: HyperDual = term1.add(term2).add(term3)
+
+    let ey: f64 = y0.exp()
+    let u: f64 = x0 / y0
+    let tu: f64 = u.tanh()
+    let s2: f64 = 1.0 - tu * tu
+
+    let expected_f0: f64 = x0 * x0 * ey + (x0 * y0).ln() + tu
+    let expected_f1: f64 = 2.0 * x0 * ey + 1.0 / x0 + s2 / y0
+    let expected_f2: f64 = x0 * x0 * ey + 1.0 / y0 - s2 * x0 / (y0 * y0)
+    // d^2/dxdy [x^2 exp(y)] = 2 x exp(y)
+    // d^2/dxdy [ln(x*y)] = 0
+    // d^2/dxdy [tanh(x/y)] = d/dy [sech^2(x/y) / y] = -sech^2(u) / y^2 + 2 u tanh(u) sech^2(u) / y^2
+    let expected_f12: f64 = 2.0 * x0 * ey + (s2 * (2.0 * u * tu - 1.0)) / (y0 * y0)
+
+    assert approx_eq(f.f0, expected_f0, 1.0e-12)
+    assert approx_eq(f.f1, expected_f1, 1.0e-11)
+    assert approx_eq(f.f2, expected_f2, 1.0e-11)
+    assert approx_eq(f.f12, expected_f12, 1.0e-10)
+
+    // Diagonal second derivative via var_both: d^2/dx^2 [x^3] = 6x
+    let xd: HyperDual = HyperDual.var_both(2.2)
+    let cube: HyperDual = xd.pow_i64(3)
+    assert approx_eq(cube.f0, 2.2 * 2.2 * 2.2, 1.0e-12)
+    assert approx_eq(cube.f1, 3.0 * 2.2 * 2.2, 1.0e-11)
+    assert approx_eq(cube.f12, 6.0 * 2.2, 1.0e-11)
+}

@@ -1,0 +1,258 @@
+namespace ferrocal.math
+
+/// Result of a linear program `min c^T x` subject to `A_eq x = b_eq, x >= 0`.
+pub struct LpSolution {
+    pub x: Vec<f64>
+    pub objective: f64
+    pub duals: Vec<f64>
+    pub feasible: bool
+}
+
+/// Performs a single Gauss-Jordan tableau pivot at `(piv_row, piv_col)`.
+priv fn simplex_pivot(mut tab: Vec<f64>, n_rows: u64, n_cols: u64, piv_row: u64, piv_col: u64) {
+    let piv_val: f64 = tab[piv_row * n_cols + piv_col]
+    let inv_piv: f64 = 1.0 / piv_val
+    for j in 0..n_cols {
+        tab[piv_row * n_cols + j] *= inv_piv
+    }
+    tab[piv_row * n_cols + piv_col] = 1.0
+
+    for i in 0..n_rows {
+        if i != piv_row {
+            let factor: f64 = tab[i * n_cols + piv_col]
+            if factor != 0.0 {
+                for j in 0..n_cols {
+                    tab[i * n_cols + j] -= factor * tab[piv_row * n_cols + j]
+                }
+                tab[i * n_cols + piv_col] = 0.0
+            }
+        }
+    }
+}
+
+/// Runs Simplex iterations on `tab` (rows `0..m` constraints, row `m` objective)
+/// allowing entering columns in `0..enter_limit` with Bland's anti-cycling rule.
+/// Returns `true` if optimal, `false` if unbounded.
+priv fn simplex_run(
+    mut tab: Vec<f64>,
+    mut basis: Vec<u64>,
+    m: u64,
+    n_cols: u64,
+    enter_limit: u64,
+    eps: f64,
+    max_pivots: u64
+) -> bool fails { ferrocal.FerrocalError } {
+    let n_rows: u64 = m + 1
+    let rhs_col: u64 = n_cols - 1
+
+    for _iter in 0..max_pivots {
+        // Bland's entering rule: smallest column index with strictly negative reduced cost.
+        let enter_col: u64 = enter_limit
+        for j in 0..enter_limit {
+            if tab[m * n_cols + j] < -eps {
+                enter_col = j
+                break
+            }
+        }
+        if enter_col == enter_limit {
+            return true
+        }
+
+        // Bland's leaving rule: minimum ratio `rhs[i] / tab[i, enter_col]`, ties broken by smallest basis[i].
+        let leave_row: u64 = m
+        let best_ratio: f64 = 0.0
+        for i in 0..m {
+            let a_iq: f64 = tab[i * n_cols + enter_col]
+            if a_iq > eps {
+                let rhs_i: f64 = tab[i * n_cols + rhs_col].max(0.0)
+                let ratio: f64 = rhs_i / a_iq
+                if leave_row == m {
+                    leave_row = i
+                    best_ratio = ratio
+                } else if ratio < best_ratio - eps {
+                    leave_row = i
+                    best_ratio = ratio
+                } else if (ratio - best_ratio).abs() <= eps && basis[i] < basis[leave_row] {
+                    leave_row = i
+                    best_ratio = ratio
+                }
+            }
+        }
+
+        if leave_row == m {
+            return false
+        }
+
+        simplex_pivot(mut tab, n_rows, n_cols, leave_row, enter_col)
+        basis[leave_row] = enter_col
+    }
+
+    fail .NotConverged { message: "simplex exceeded maximum pivot iterations" }
+}
+
+/// Solves `min c^T x` subject to `a_eq * x = b_eq, x >= 0` using Two-Phase Simplex
+/// with Bland's anti-cycling rule and exact dual extraction `mu^T = c_B^T B^{-1}`.
+pub fn solve_min_lp(c: Vec<f64>, a_eq: Matrix, b_eq: Vec<f64>) -> LpSolution fails { ferrocal.FerrocalError } {
+    let m: u64 = a_eq.rows
+    let n: u64 = a_eq.cols
+    if c.len() != n || b_eq.len() != m || a_eq.data.len() != m * n {
+        fail .InvalidInput { message: "solve_min_lp dimension mismatch" }
+    }
+
+    let eps: f64 = 1.0e-11
+    if m == 0 {
+        for j in 0..n {
+            if c[j] < -eps {
+                fail .Numerical { message: "LP is unbounded" }
+            }
+        }
+        let empty_duals: Vec<f64> = []
+        return LpSolution {
+            x: Vec.filled(n, 0.0),
+            objective: 0.0,
+            duals: empty_duals,
+            feasible: true,
+        }
+    }
+
+    if n == 0 {
+        let ok: bool = true
+        for i in 0..m {
+            if b_eq[i].abs() > 1.0e-9 {
+                ok = false
+            }
+        }
+        let empty_x: Vec<f64> = []
+        return LpSolution {
+            x: empty_x,
+            objective: 0.0,
+            duals: Vec.filled(m, 0.0),
+            feasible: ok,
+        }
+    }
+
+    let n_total: u64 = n + m
+    let n_cols: u64 = n_total + 1
+    let n_rows: u64 = m + 1
+    let rhs_col: u64 = n_total
+    let max_pivots: u64 = 10 * (m + n) + 500
+
+    let row_sign: Vec<f64> = Vec.filled(m, 1.0)
+    let tab: Vec<f64> = Vec.filled(n_rows * n_cols, 0.0)
+    let basis: Vec<u64> = Vec.filled(m, 0)
+
+    // Build Phase-I tableau with artificial variables `n..(n + m)` forming initial basis `I_m`.
+    for i in 0..m {
+        let sgn: f64 = if b_eq[i] < 0.0 { -1.0 } else { 1.0 }
+        row_sign[i] = sgn
+        for j in 0..n {
+            tab[i * n_cols + j] = sgn * a_eq.data[i * n + j]
+        }
+        tab[i * n_cols + (n + i)] = 1.0
+        tab[i * n_cols + rhs_col] = sgn * b_eq[i]
+        basis[i] = n + i
+    }
+
+    // Phase-I objective: minimize sum of artificial variables.
+    for j in 0..n_total {
+        tab[m * n_cols + j] = if j >= n { 1.0 } else { 0.0 }
+    }
+    tab[m * n_cols + rhs_col] = 0.0
+    for i in 0..m {
+        for j in 0..n_cols {
+            tab[m * n_cols + j] -= tab[i * n_cols + j]
+        }
+    }
+
+    let p1_ok: bool = simplex_run(mut tab, mut basis, m, n_cols, n_total, eps, max_pivots)?
+    if !p1_ok {
+        fail .Numerical { message: "Phase-I LP unexpectedly unbounded" }
+    }
+
+    let p1_obj: f64 = -tab[m * n_cols + rhs_col]
+    if p1_obj > 1.0e-7 {
+        return LpSolution {
+            x: Vec.filled(n, 0.0),
+            objective: 0.0,
+            duals: Vec.filled(m, 0.0),
+            feasible: false,
+        }
+    }
+
+    // Drive any zero-valued artificial variables out of the basis when possible.
+    for i in 0..m {
+        if basis[i] >= n {
+            let best_col: u64 = n
+            let best_abs: f64 = 1.0e-10
+            for j in 0..n {
+                let v: f64 = tab[i * n_cols + j].abs()
+                if v > best_abs {
+                    best_abs = v
+                    best_col = j
+                }
+            }
+            if best_col < n {
+                simplex_pivot(mut tab, n_rows, n_cols, i, best_col)
+                basis[i] = best_col
+            }
+        }
+    }
+
+    // Phase-II objective row: start from `[c | 0 | 0]` and eliminate basic variables.
+    // Because artificial columns `n..(n + m)` started as `I_m`, they always hold `B^{-1}`,
+    // so after elimination and pivots `tab[m, n + k] == -(c_B^T B^{-1})_k == -mu_norm[k]`.
+    for j in 0..n {
+        tab[m * n_cols + j] = c[j]
+    }
+    for k in 0..m {
+        tab[m * n_cols + (n + k)] = 0.0
+    }
+    tab[m * n_cols + rhs_col] = 0.0
+
+    for i in 0..m {
+        let b_col: u64 = basis[i]
+        let cb: f64 = if b_col < n { c[b_col] } else { 0.0 }
+        if cb != 0.0 {
+            for j in 0..n_cols {
+                tab[m * n_cols + j] -= cb * tab[i * n_cols + j]
+            }
+        }
+    }
+
+    let p2_ok: bool = simplex_run(mut tab, mut basis, m, n_cols, n, eps, max_pivots)?
+    if !p2_ok {
+        fail .Numerical { message: "LP is unbounded" }
+    }
+
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..m {
+        let b_col: u64 = basis[i]
+        if b_col < n {
+            x[b_col] = tab[i * n_cols + rhs_col].max(0.0)
+        }
+    }
+
+    let objective: f64 = dot(c, x)
+    let duals: Vec<f64> = Vec.filled(m, 0.0)
+    for k in 0..m {
+        duals[k] = -tab[m * n_cols + (n + k)] * row_sign[k]
+    }
+
+    LpSolution {
+        x: x,
+        objective: objective,
+        duals: duals,
+        feasible: true,
+    }
+}
+
+/// Lower convex hull LP for global equilibrium initialization.
+/// `compositions` is `n_elem x n_pts`, `energies` has length `n_pts`, and `target_x` has length `n_elem`.
+/// Minimizes `sum_j energies[j] * w_j` subject to `sum_j compositions[e, j] * w_j = target_x[e]`, `w_j >= 0`.
+/// Returns phase fractions in `x`, minimum Gibbs energy in `objective`, and chemical potentials `mu` in `duals`.
+pub fn solve_hull_lp(energies: Vec<f64>, compositions: Matrix, target_x: Vec<f64>) -> LpSolution fails { ferrocal.FerrocalError } {
+    if compositions.rows != target_x.len() || compositions.cols != energies.len() {
+        fail .InvalidInput { message: "solve_hull_lp dimension mismatch" }
+    }
+    solve_min_lp(energies, compositions, target_x)?
+}

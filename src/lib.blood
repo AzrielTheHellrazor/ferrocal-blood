@@ -1,0 +1,32 @@
+namespace ferrocal
+
+/// Universal gas constant R in J / (mol * K).
+pub const R_GAS: f64 = 8.31446261815324
+
+/// Standard reference pressure in Pa (1 atm).
+pub const P_STD: f64 = 101325.0
+
+/// Structured error type for CALPHAD parsing, compilation, and equilibrium solving.
+@derive(std.Eq, std.Show)
+pub enum FerrocalError {
+    TdbParse { statement: u64, message: str }
+    DatParse { line: u64, message: str }
+    Compile { message: str }
+    InvalidInput { message: str }
+    Numerical { message: str }
+    NotConverged { message: str }
+    Unsupported { message: str }
+}
+
+/// Returns the human-readable error message.
+pub fn FerrocalError.message(e: FerrocalError) -> str {
+    match e {
+        .TdbParse { statement, message } => "TDB parse error at statement $statement: $message"
+        .DatParse { line, message } => "DAT parse error at line $line: $message"
+        .Compile { message } => "compile error: $message"
+        .InvalidInput { message } => "invalid input: $message"
+        .Numerical { message } => "numerical error: $message"
+        .NotConverged { message } => "not converged: $message"
+        .Unsupported { message } => "unsupported model: $message"
+    }
+}

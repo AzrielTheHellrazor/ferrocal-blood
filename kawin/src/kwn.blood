@@ -1,0 +1,1076 @@
+namespace ferro_kawin
+
+priv const KWN_PI: f64 = 3.14159265358979323846
+priv const KWN_MAX_STEPS: u64 = 200000
+
+/// Specification for a single precipitate phase in a coupled multi-precipitate KWN simulation.
+pub struct PrecipitatePhaseSpec {
+    pub phase_name: str
+    pub gamma: InterfacialEnergy
+    pub molar_volume_m3_mol: f64
+    pub shape: PrecipitateShape
+    pub site: NucleationSite
+    pub strain: Option<StrainEnergySpec>
+    pub diffusivity: DiffusivitySpec
+    pub r_min_m: f64
+    pub r_max_m: f64
+    pub n_bins: u64
+}
+
+/// Configuration for a coupled multi-precipitate Eulerian finite-volume KWN simulation.
+pub struct KwnConfig {
+    pub matrix_phase_name: str
+    pub precipitates: Vec<PrecipitatePhaseSpec>
+    pub temperature_k: f64
+    pub pressure_pa: f64
+    pub initial_composition: Vec<f64>
+    pub total_time_s: f64
+    pub initial_dt_s: f64
+    pub max_dt_s: f64
+    pub cfl_factor: f64
+    pub n_output_points: u64
+    pub matrix_molar_volume_m3_mol: f64
+    pub solver_opts: ferrocal.solver.SolverOptions
+}
+
+/// Time-series history and final PSD for a single precipitate phase.
+pub struct PrecipitateHistory {
+    pub phase_name: str
+    pub volume_fraction: Vec<f64>
+    pub number_density_m3: Vec<f64>
+    pub mean_radius_m: Vec<f64>
+    pub critical_radius_m: Vec<f64>
+    pub nucleation_rate_m3_s: Vec<f64>
+    pub final_bin_edges_m: Vec<f64>
+    pub final_psd: Vec<f64>
+}
+
+/// Complete output of a multi-precipitate KWN simulation.
+pub struct KwnResult {
+    pub times_s: Vec<f64>
+    pub matrix_compositions: Vec<Vec<f64>>
+    pub precipitates: Vec<PrecipitateHistory>
+    pub mass_balance_max_err: f64
+    pub steps_taken: u64
+    pub converged: bool
+}
+
+priv struct KwnThermoCache {
+    df_mol: f64
+    two_phase_exists: bool
+    x_mat_eq: Vec<f64>
+    x_prec_eq: Vec<f64>
+    solute_idx: u64
+    alpha_gt: f64
+}
+
+priv struct KwnPhaseState {
+    gamma: InterfacialEnergy
+    molar_volume_m3_mol: f64
+    shape: PrecipitateShape
+    site: NucleationSite
+    strain: Option<StrainEnergySpec>
+    diffusivity: DiffusivitySpec
+    phase_idx: u64
+    phase_name_up: str
+    r_edges: Vec<f64>
+    r_centers: Vec<f64>
+    dr: Vec<f64>
+    bin_vol: Vec<f64>
+    counts: Vec<f64>
+    x_prec_avg: Vec<f64>
+    f_v: f64
+    n_density: f64
+    r_avg: f64
+    last_cnt: CntState
+    thermo: KwnThermoCache
+    hist_fv: Vec<f64>
+    hist_n: Vec<f64>
+    hist_r_avg: Vec<f64>
+    hist_r_crit: Vec<f64>
+    hist_j: Vec<f64>
+}
+
+priv fn kwn_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn kwn_validate_and_norm_x(x_in: Vec<f64>, n_elem: u64) -> Vec<f64> fails { ferrocal.FerrocalError } {
+    if x_in.len() != n_elem {
+        fail .InvalidInput { message: "initial_composition length must match system elements" }
+    }
+    let sum: f64 = 0.0
+    for i in 0..n_elem {
+        let v: f64 = x_in[i]
+        if !v.is_finite() || v < 0.0 {
+            fail .InvalidInput { message: "initial_composition must be finite and non-negative" }
+        }
+        sum += v
+    }
+    if sum <= 0.0 {
+        fail .InvalidInput { message: "initial_composition sum must be positive" }
+    }
+    let out: Vec<f64> = Vec.filled(n_elem, 0.0)
+    for i in 0..n_elem {
+        out[i] = x_in[i] / sum
+    }
+    out
+}
+
+priv fn kwn_build_record_schedule(total_time: f64, n_points: u64) -> Vec<f64> {
+    let n: u64 = if n_points < 2 { 2 } else { n_points }
+    let times: Vec<f64> = [0.0]
+
+    let n_log: u64 = n / 2
+    let n_lin: u64 = n - n_log
+    let t_start: f64 = (total_time * 1.0e-5).max(1.0e-6).min(total_time * 0.1)
+    if n_log > 1 && total_time > t_start {
+        let ratio: f64 = total_time / t_start
+        for i in 0..n_log {
+            let frac: f64 = i.to_f64() / (n_log - 1).to_f64()
+            times.push(t_start * ratio.pow(frac))
+        }
+    }
+    for i in 1..(n_lin + 1) {
+        times.push(total_time * (i.to_f64() / n_lin.to_f64()))
+    }
+
+    // Insertion sort (small n_points <= few hundred).
+    for i in 1..times.len() {
+        let key: f64 = times[i]
+        let j: u64 = i
+        while j > 0 && times[j - 1] > key {
+            times[j] = times[j - 1]
+            j -= 1
+        }
+        times[j] = key
+    }
+
+    let dedup: Vec<f64> = []
+    let min_gap: f64 = 1.0e-9 * total_time.max(1.0)
+    for i in 0..times.len() {
+        if dedup.is_empty() || (times[i] - dedup[dedup.len() - 1]).abs() > min_gap {
+            dedup.push(times[i])
+        }
+    }
+    dedup
+}
+
+priv fn kwn_find_bin(r_edges: Vec<f64>, n_bins: u64, r: f64) -> u64 {
+    if r <= r_edges[0] {
+        return 0
+    }
+    if r >= r_edges[n_bins] {
+        return n_bins - 1
+    }
+    let lo: u64 = 0
+    let hi: u64 = n_bins
+    while lo + 1 < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if r_edges[mid] <= r {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn kwn_eval_strain(strain_opt: Option<StrainEnergySpec>, r_m: f64) -> f64 {
+    match strain_opt {
+        .Some(s) => eval_strain_energy(s, r_m)
+        .None => 0.0
+    }
+}
+
+priv fn kwn_eval_nuc_strain(
+    strain_opt: Option<StrainEnergySpec>,
+    dg_mol: f64,
+    gamma: f64,
+    vm_beta: f64,
+    shape: PrecipitateShape
+) -> f64 {
+    match strain_opt {
+        .Some(s) => eval_nucleation_strain_energy(s, dg_mol, gamma, vm_beta, shape)
+        .None => 0.0
+    }
+}
+
+priv fn kwn_eval_diffusivity_vec(
+    spec: DiffusivitySpec,
+    sys: ferrocal.model.CompiledSystem,
+    matrix_idx: u64,
+    x_mat: Vec<f64>,
+    temperature: f64,
+    pressure: f64
+) -> Vec<f64> {
+    let n_elem: u64 = sys.elements.len()
+    let y_mat: Vec<f64> = build_matrix_site_fractions(sys, matrix_idx, x_mat)
+    let out: Vec<f64> = Vec.filled(n_elem, 0.0)
+    for e in 0..n_elem {
+        out[e] = eval_diffusivity(
+            spec,
+            sys,
+            matrix_idx,
+            sys.elements[e],
+            y_mat,
+            temperature,
+            pressure
+        )
+    }
+    out
+}
+
+/// Evaluates Gibbs-Thomson growth velocity `dr/dt` (m / s) at radius `r`.
+priv fn kwn_growth_velocity(
+    gamma: InterfacialEnergy,
+    molar_volume_m3_mol: f64,
+    shape: PrecipitateShape,
+    strain: Option<StrainEnergySpec>,
+    thermo: KwnThermoCache,
+    r: f64,
+    temperature: f64,
+    x_mat: Vec<f64>,
+    d_vec: Vec<f64>
+) -> f64 {
+    let sf: ShapeFactors = compute_shape_factors(shape)
+    let gamma_t: f64 = eval_interfacial_energy(gamma, temperature)
+    let g_el: f64 = kwn_eval_strain(strain, r) * molar_volume_m3_mol
+    let g_cap: f64 = 2.0 * gamma_t * sf.normal_factor * molar_volume_m3_mol / r + g_el
+    let k_fac: f64 = sf.kinetic_factor
+    let rt: f64 = (ferrocal.R_GAS * temperature).max(1.0)
+    let s: u64 = thermo.solute_idx
+    let d_eff: f64 = d_vec[s]
+
+    if !thermo.two_phase_exists {
+        let excess: f64 = kwn_clamp((g_cap - thermo.df_mol.min(0.0)) / rt, 0.01, 10.0)
+        return -(d_eff / r) * k_fac * excess
+    }
+
+    let xm_eq: f64 = thermo.x_mat_eq[s]
+    let xp_eq: f64 = thermo.x_prec_eq[s]
+    let jump: f64 = xp_eq - xm_eq
+    if jump.abs() <= 1.0e-12 {
+        return 0.0
+    }
+
+    if jump > 0.0 {
+        let x_int: f64 = kwn_clamp(
+            xm_eq * kwn_clamp(thermo.alpha_gt * g_cap, -40.0, 40.0).exp(),
+            1.0e-12,
+            1.0 - 1.0e-12
+        )
+        if x_int < xp_eq - 1.0e-6 {
+            (d_eff / r) * k_fac * (x_mat[s] - x_int) / (xp_eq - x_int)
+        } else {
+            let excess: f64 = kwn_clamp((g_cap - thermo.df_mol.max(0.0)) / rt, 0.0, 10.0)
+            -(d_eff / r) * k_fac * excess * x_mat[s].max(1.0e-6) / jump
+        }
+    } else {
+        let y_eq: f64 = (1.0 - xm_eq).max(1.0e-12)
+        let y_int: f64 = kwn_clamp(
+            y_eq * kwn_clamp(thermo.alpha_gt * g_cap, -40.0, 40.0).exp(),
+            1.0e-12,
+            1.0 - 1.0e-12
+        )
+        let x_int: f64 = 1.0 - y_int
+        if x_int > xp_eq + 1.0e-6 {
+            (d_eff / r) * k_fac * (x_mat[s] - x_int) / (xp_eq - x_int)
+        } else {
+            let excess: f64 = kwn_clamp((g_cap - thermo.df_mol.max(0.0)) / rt, 0.0, 10.0)
+            -(d_eff / r) * k_fac * excess * (1.0 - x_mat[s]).max(1.0e-6) / jump.abs()
+        }
+    }
+}
+
+/// Builds a normalized composition along the ray from `x_base` toward or away from `x_target`.
+priv fn kwn_ray_comp(x_base: Vec<f64>, x_target: Vec<f64>, alpha: f64) -> Vec<f64> {
+    let n: u64 = x_base.len()
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let v: f64 = ((1.0 - alpha) * x_base[i] + alpha * x_target[i]).max(1.0e-10)
+        out[i] = v
+        sum += v
+    }
+    for i in 0..n {
+        out[i] = out[i] / sum
+    }
+    out
+}
+
+/// Finds the exact 2-phase solvus tie-line `(x_mat_eq, x_prec_eq)` between `matrix_idx`
+/// and `precip_idx` (works for both stable and metastable precipitates!).
+priv fn kwn_find_metastable_tieline(
+    sys: ferrocal.model.CompiledSystem,
+    matrix_idx: u64,
+    precip_idx: u64,
+    x_ref: Vec<f64>,
+    df_ref: f64,
+    best_x_ref: Vec<f64>,
+    temperature: f64,
+    pressure: f64,
+    pdens: u64
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let n_elem: u64 = sys.elements.len()
+    if best_x_ref.len() != n_elem {
+        return .None
+    }
+
+    // Determine dominant solute direction.
+    let solute_idx: u64 = 0
+    let best_jump: f64 = 0.0
+    for i in 0..n_elem {
+        let jump: f64 = (best_x_ref[i] - x_ref[i]).abs()
+        if jump > best_jump {
+            best_jump = jump
+            solute_idx = i
+        }
+    }
+    if best_jump <= 1.0e-6 {
+        return .None
+    }
+
+    // Construct a depleted-matrix endpoint (solute -> 0, remaining elements rescaled).
+    let x_depleted: Vec<f64> = Vec.filled(n_elem, 0.0)
+    let rem_sum: f64 = 0.0
+    for i in 0..n_elem {
+        if i != solute_idx {
+            rem_sum += x_ref[i]
+        }
+    }
+    if rem_sum <= 1.0e-12 {
+        return .None
+    }
+    for i in 0..n_elem {
+        if i == solute_idx {
+            x_depleted[i] = 1.0e-9
+        } else {
+            x_depleted[i] = x_ref[i] / rem_sum * (1.0 - 1.0e-9)
+        }
+    }
+
+    // Bracket alpha in [0, 1] along segment between x_depleted (df < 0) and best_x_ref (df > 0).
+    let x_lo: Vec<f64> = x_depleted
+    let x_hi: Vec<f64> = if df_ref > 0.0 {
+        x_ref.clone()
+    } else {
+        kwn_ray_comp(x_ref, best_x_ref, 0.95)
+    }
+
+    let (df_lo, _, _) = match try compute_matrix_driving_force(sys, matrix_idx, precip_idx, x_lo, temperature, pressure, pdens) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let (df_hi, x_hi_prec, _) = match try compute_matrix_driving_force(sys, matrix_idx, precip_idx, x_hi, temperature, pressure, pdens) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+
+    if df_lo > 0.0 || df_hi <= 0.0 {
+        return .None
+    }
+
+    let a_lo: f64 = 0.0
+    let a_hi: f64 = 1.0
+    let x_prec_sol: Vec<f64> = x_hi_prec
+    for _ in 0..20 {
+        let a_mid: f64 = 0.5 * (a_lo + a_hi)
+        let x_mid: Vec<f64> = kwn_ray_comp(x_lo, x_hi, a_mid)
+        let (df_mid, x_mid_prec, _) = match try compute_matrix_driving_force(sys, matrix_idx, precip_idx, x_mid, temperature, pressure, pdens) {
+            .Ok(v) => v
+            .Err(_) => break
+        }
+        if df_mid > 0.0 {
+            a_hi = a_mid
+            x_prec_sol = x_mid_prec
+        } else {
+            a_lo = a_mid
+        }
+    }
+    let x_mat_sol: Vec<f64> = kwn_ray_comp(x_lo, x_hi, 0.5 * (a_lo + a_hi))
+    .Some((x_mat_sol, x_prec_sol))
+}
+
+/// Refreshes cached driving forces and interfacial tie-lines for all precipitate phases.
+priv fn kwn_refresh_thermo_cache(
+    sys: ferrocal.model.CompiledSystem,
+    matrix_idx: u64,
+    x0: Vec<f64>,
+    x_mat: Vec<f64>,
+    temperature: f64,
+    pressure: f64,
+    opts: ferrocal.solver.SolverOptions,
+    mut states: Vec<KwnPhaseState>,
+    mut supersat_cache: Vec<f64>
+) fails { ferrocal.FerrocalError } {
+    let n_elem: u64 = sys.elements.len()
+    let rt: f64 = (ferrocal.R_GAS * temperature).max(1.0)
+    let pdens: u64 = if opts.pdens < 24 { 24 } else { opts.pdens }
+
+    // Solve global equilibrium once at x_mat (and fallback x0) to extract stable tie-lines.
+    let eq_opt: Option<ferrocal.solver.EquilibriumResult> = match try ferrocal.solver.solve_equilibrium(
+        sys,
+        temperature,
+        pressure,
+        x_mat,
+        opts
+    ) {
+        .Ok(res) => if res.converged { .Some(res) } else { .None }
+        .Err(_) => .None
+    }
+
+    let eq0_opt: Option<ferrocal.solver.EquilibriumResult> = match try ferrocal.solver.solve_equilibrium(
+        sys,
+        temperature,
+        pressure,
+        x0,
+        opts
+    ) {
+        .Ok(res) => if res.converged { .Some(res) } else { .None }
+        .Err(_) => .None
+    }
+
+    for p_idx in 0..states.len() {
+        let precip_idx: u64 = states[p_idx].phase_idx
+        let (df_mol, best_x, _) = compute_matrix_driving_force(
+            sys,
+            matrix_idx,
+            precip_idx,
+            x_mat,
+            temperature,
+            pressure,
+            pdens
+        )?
+
+        // Try extracting exact tie-line from global equilibrium if both matrix and precip coexist.
+        let found_pair: Option<(Vec<f64>, Vec<f64>)> = .None
+        if eq_opt is .Some(eq) {
+            let mat_c: Option<Vec<f64>> = .None
+            let prec_c: Option<Vec<f64>> = .None
+            for k in 0..eq.phases.len() {
+                if eq.phases[k].phase_idx == matrix_idx && eq.phases[k].fraction > 1.0e-10 {
+                    mat_c = .Some(eq.phases[k].composition.clone())
+                }
+                if eq.phases[k].phase_idx == precip_idx && eq.phases[k].fraction > 1.0e-10 {
+                    prec_c = .Some(eq.phases[k].composition.clone())
+                }
+            }
+            if mat_c is .Some(mc) {
+                if prec_c is .Some(pc) {
+                    found_pair = .Some((mc, pc))
+                }
+            }
+        }
+
+        if found_pair is .None {
+            if eq0_opt is .Some(eq0) {
+                let mat_c: Option<Vec<f64>> = .None
+                let prec_c: Option<Vec<f64>> = .None
+                for k in 0..eq0.phases.len() {
+                    if eq0.phases[k].phase_idx == matrix_idx && eq0.phases[k].fraction > 1.0e-10 {
+                        mat_c = .Some(eq0.phases[k].composition.clone())
+                    }
+                    if eq0.phases[k].phase_idx == precip_idx && eq0.phases[k].fraction > 1.0e-10 {
+                        prec_c = .Some(eq0.phases[k].composition.clone())
+                    }
+                }
+                if mat_c is .Some(mc) {
+                    if prec_c is .Some(pc) {
+                        found_pair = .Some((mc, pc))
+                    }
+                }
+            }
+        }
+
+        // For metastable precipitates (absent from global equilibrium), locate exact metastable solvus.
+        if found_pair is .None {
+            found_pair = kwn_find_metastable_tieline(
+                sys,
+                matrix_idx,
+                precip_idx,
+                x_mat,
+                df_mol,
+                best_x,
+                temperature,
+                pressure,
+                pdens
+            )
+        }
+
+        match found_pair {
+            .Some((x_mat_eq, x_prec_eq)) => {
+                let solute_idx: u64 = 0
+                let best_jump: f64 = 0.0
+                for i in 0..n_elem {
+                    let jump: f64 = (x_prec_eq[i] - x_mat_eq[i]).abs()
+                    if jump > best_jump {
+                        best_jump = jump
+                        solute_idx = i
+                    }
+                }
+                let jump: f64 = x_prec_eq[solute_idx] - x_mat_eq[solute_idx]
+                let xm0: f64 = x_mat_eq[solute_idx]
+                let alpha_gt: f64 = if jump > 0.0 {
+                    (1.0 - xm0).max(1.0e-6) / (rt * jump.abs().max(1.0e-6))
+                } else {
+                    xm0.max(1.0e-6) / (rt * jump.abs().max(1.0e-6))
+                }
+                states[p_idx].thermo = KwnThermoCache {
+                    df_mol: df_mol,
+                    two_phase_exists: true,
+                    x_mat_eq: x_mat_eq,
+                    x_prec_eq: x_prec_eq,
+                    solute_idx: solute_idx,
+                    alpha_gt: alpha_gt
+                }
+                supersat_cache[p_idx] = x_mat[solute_idx] - states[p_idx].thermo.x_mat_eq[solute_idx]
+            }
+            .None => {
+                states[p_idx].thermo.df_mol = df_mol
+                states[p_idx].thermo.two_phase_exists = false
+                if best_x.len() == n_elem {
+                    states[p_idx].thermo.x_prec_eq = best_x
+                }
+                supersat_cache[p_idx] = 0.0
+            }
+        }
+    }
+}
+
+priv fn kwn_needs_refresh(
+    x_mat: Vec<f64>,
+    x_mat_cache: Vec<f64>,
+    states: Vec<KwnPhaseState>,
+    supersat_cache: Vec<f64>
+) -> bool {
+    for i in 0..x_mat.len() {
+        if !x_mat_cache[i].is_finite() || (x_mat[i] - x_mat_cache[i]).abs() > 5.0e-4 {
+            return true
+        }
+    }
+    for p in 0..states.len() {
+        let ss_old: f64 = supersat_cache[p]
+        if states[p].thermo.two_phase_exists && ss_old.abs() > 1.0e-9 {
+            let s: u64 = states[p].thermo.solute_idx
+            let ss_now: f64 = x_mat[s] - states[p].thermo.x_mat_eq[s]
+            if (ss_now - ss_old).abs() > 0.10 * ss_old.abs() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Runs a coupled multi-precipitate Eulerian finite-volume KWN precipitation kinetics
+/// simulation with Classical Nucleation Theory, Gibbs-Thomson curvature, and exact
+/// solute conservation across all precipitate phases.
+pub fn simulate_kwn(
+    sys: ferrocal.model.CompiledSystem,
+    cfg: KwnConfig
+) -> KwnResult fails { ferrocal.FerrocalError } {
+    let n_elem: u64 = sys.elements.len()
+    if n_elem < 2 {
+        fail .InvalidInput { message: "KWN requires at least 2 elements" }
+    }
+    if cfg.precipitates.is_empty() {
+        fail .InvalidInput { message: "KWN requires at least 1 precipitate phase" }
+    }
+    if !cfg.temperature_k.is_finite() || cfg.temperature_k <= 0.0 {
+        fail .InvalidInput { message: "temperature_k must be finite and > 0" }
+    }
+    if !cfg.pressure_pa.is_finite() || cfg.pressure_pa <= 0.0 {
+        fail .InvalidInput { message: "pressure_pa must be finite and > 0" }
+    }
+    if !cfg.total_time_s.is_finite() || cfg.total_time_s <= 0.0 {
+        fail .InvalidInput { message: "total_time_s must be finite and > 0" }
+    }
+    if !cfg.cfl_factor.is_finite() || cfg.cfl_factor <= 0.0 || cfg.cfl_factor > 0.95 {
+        fail .InvalidInput { message: "cfl_factor must be in (0, 0.95]" }
+    }
+    if !cfg.matrix_molar_volume_m3_mol.is_finite() || cfg.matrix_molar_volume_m3_mol <= 0.0 {
+        fail .InvalidInput { message: "matrix_molar_volume_m3_mol must be finite and > 0" }
+    }
+
+    let .Some(matrix_idx) = sys.find_phase_idx(cfg.matrix_phase_name) else {
+        fail .InvalidInput { message: "matrix phase not found in CompiledSystem" }
+    }
+
+    let x0: Vec<f64> = kwn_validate_and_norm_x(cfg.initial_composition, n_elem)?
+    let x_mat: Vec<f64> = x0.clone()
+
+    let states: Vec<KwnPhaseState> = []
+    for p in 0..cfg.precipitates.len() {
+        let .Some(p_idx) = sys.find_phase_idx(cfg.precipitates[p].phase_name) else {
+            fail .InvalidInput { message: "precipitate phase not found in CompiledSystem" }
+        }
+        if p_idx == matrix_idx {
+            fail .InvalidInput { message: "precipitate phase must differ from matrix phase" }
+        }
+        let vm_beta: f64 = cfg.precipitates[p].molar_volume_m3_mol
+        let r_min: f64 = cfg.precipitates[p].r_min_m
+        let r_max: f64 = cfg.precipitates[p].r_max_m
+        let n_bins: u64 = cfg.precipitates[p].n_bins
+        if !vm_beta.is_finite() || vm_beta <= 0.0 {
+            fail .InvalidInput { message: "precipitate molar_volume_m3_mol must be > 0" }
+        }
+        if !r_min.is_finite() || !r_max.is_finite() || r_min <= 0.0 || r_max <= r_min {
+            fail .InvalidInput { message: "require 0 < r_min_m < r_max_m" }
+        }
+        if n_bins < 4 {
+            fail .InvalidInput { message: "n_bins must be >= 4" }
+        }
+
+        let ratio: f64 = r_max / r_min
+        let r_edges: Vec<f64> = []
+        for i in 0..(n_bins + 1) {
+            let frac: f64 = i.to_f64() / n_bins.to_f64()
+            r_edges.push(r_min * ratio.pow(frac))
+        }
+        let r_centers: Vec<f64> = []
+        let dr: Vec<f64> = []
+        let bin_vol: Vec<f64> = []
+        for i in 0..n_bins {
+            let rc: f64 = 0.5 * (r_edges[i] + r_edges[i + 1])
+            r_centers.push(rc)
+            dr.push(r_edges[i + 1] - r_edges[i])
+            bin_vol.push((4.0 / 3.0) * KWN_PI * rc * rc * rc)
+        }
+
+        let p_up: str = sys.phases[p_idx].name.clone()
+        states.push(KwnPhaseState {
+            gamma: cfg.precipitates[p].gamma,
+            molar_volume_m3_mol: vm_beta,
+            shape: cfg.precipitates[p].shape,
+            site: cfg.precipitates[p].site,
+            strain: cfg.precipitates[p].strain,
+            diffusivity: cfg.precipitates[p].diffusivity,
+            phase_idx: p_idx,
+            phase_name_up: p_up,
+            r_edges: r_edges,
+            r_centers: r_centers,
+            dr: dr,
+            bin_vol: bin_vol,
+            counts: Vec.filled(n_bins, 0.0),
+            x_prec_avg: x0.clone(),
+            f_v: 0.0,
+            n_density: 0.0,
+            r_avg: 0.0,
+            last_cnt: CntState.inactive(),
+            thermo: KwnThermoCache {
+                df_mol: 0.0,
+                two_phase_exists: false,
+                x_mat_eq: Vec.filled(n_elem, 0.0),
+                x_prec_eq: Vec.filled(n_elem, 0.0),
+                solute_idx: 0,
+                alpha_gt: 0.0
+            },
+            hist_fv: [],
+            hist_n: [],
+            hist_r_avg: [],
+            hist_r_crit: [],
+            hist_j: []
+        })
+    }
+
+    let n_prec: u64 = states.len()
+    let supersat_cache: Vec<f64> = Vec.filled(n_prec, 0.0)
+    kwn_refresh_thermo_cache(
+        sys,
+        matrix_idx,
+        x0,
+        x_mat,
+        cfg.temperature_k,
+        cfg.pressure_pa,
+        cfg.solver_opts,
+        mut states,
+        mut supersat_cache
+    )?
+    let x_mat_cache: Vec<f64> = x_mat.clone()
+
+    for p in 0..n_prec {
+        if states[p].thermo.two_phase_exists {
+            states[p].x_prec_avg = states[p].thermo.x_prec_eq.clone()
+        }
+        let d_vec: Vec<f64> = kwn_eval_diffusivity_vec(
+            states[p].diffusivity,
+            sys,
+            matrix_idx,
+            x_mat,
+            cfg.temperature_k,
+            cfg.pressure_pa
+        )
+        let gamma_0: f64 = eval_interfacial_energy(states[p].gamma, cfg.temperature_k)
+        let dg_el_0: f64 = kwn_eval_nuc_strain(
+            states[p].strain,
+            states[p].thermo.df_mol,
+            gamma_0,
+            states[p].molar_volume_m3_mol,
+            states[p].shape
+        )
+        states[p].last_cnt = compute_cnt_multidiff(
+            states[p].thermo.df_mol,
+            states[p].molar_volume_m3_mol,
+            cfg.temperature_k,
+            gamma_0,
+            d_vec,
+            x_mat,
+            states[p].thermo.x_prec_eq,
+            states[p].site,
+            states[p].shape,
+            dg_el_0,
+            0.0
+        )
+    }
+
+    let record_targets: Vec<f64> = kwn_build_record_schedule(cfg.total_time_s, cfg.n_output_points)
+    let next_rec_idx: u64 = 1
+    let rec_times: Vec<f64> = [0.0]
+    let rec_mat_comps: Vec<Vec<f64>> = [x_mat.clone()]
+    for p in 0..n_prec {
+        states[p].hist_fv.push(states[p].f_v)
+        states[p].hist_n.push(states[p].n_density)
+        states[p].hist_r_avg.push(states[p].r_avg)
+        states[p].hist_r_crit.push(states[p].last_cnt.critical_radius_m)
+        states[p].hist_j.push(states[p].last_cnt.nucleation_rate_m3_s)
+    }
+
+    let dt_min: f64 = if cfg.initial_dt_s.is_finite() && cfg.initial_dt_s > 0.0 {
+        cfg.initial_dt_s.min(1.0e-6)
+    } else {
+        1.0e-6
+    }
+    let dt_max: f64 = if cfg.max_dt_s.is_finite() && cfg.max_dt_s > dt_min {
+        cfg.max_dt_s
+    } else {
+        cfg.total_time_s
+    }
+    let dt_prev: f64 = if cfg.initial_dt_s.is_finite() && cfg.initial_dt_s > 0.0 {
+        kwn_clamp(cfg.initial_dt_s, dt_min, dt_max)
+    } else {
+        kwn_clamp(cfg.total_time_s * 1.0e-5, dt_min, 1.0)
+    }
+
+    let t: f64 = 0.0
+    let steps_taken: u64 = 0
+    let mass_balance_max_err: f64 = 0.0
+
+    let velocities: Vec<Vec<f64>> = []
+    let fluxes: Vec<Vec<f64>> = []
+    for p in 0..n_prec {
+        velocities.push(Vec.filled(states[p].r_edges.len(), 0.0))
+        fluxes.push(Vec.filled(states[p].r_edges.len(), 0.0))
+    }
+
+    while t < cfg.total_time_s - 1.0e-12 && steps_taken < KWN_MAX_STEPS {
+        if kwn_needs_refresh(x_mat, x_mat_cache, states, supersat_cache) {
+            kwn_refresh_thermo_cache(
+                sys,
+                matrix_idx,
+                x0,
+                x_mat,
+                cfg.temperature_k,
+                cfg.pressure_pa,
+                cfg.solver_opts,
+                mut states,
+                mut supersat_cache
+            )?
+            x_mat_cache = x_mat.clone()
+        }
+
+        let remaining: f64 = cfg.total_time_s - t
+        let dt: f64 = (dt_prev * 1.25).min(dt_max).min(remaining)
+
+        let nuc_bins: Vec<u64> = Vec.filled(n_prec, 0)
+        for p in 0..n_prec {
+            let d_vec: Vec<f64> = kwn_eval_diffusivity_vec(
+                states[p].diffusivity,
+                sys,
+                matrix_idx,
+                x_mat,
+                cfg.temperature_k,
+                cfg.pressure_pa
+            )
+            let n_edges: u64 = states[p].r_edges.len()
+            for i in 0..n_edges {
+                velocities[p][i] = kwn_growth_velocity(
+                    states[p].gamma,
+                    states[p].molar_volume_m3_mol,
+                    states[p].shape,
+                    states[p].strain,
+                    states[p].thermo,
+                    states[p].r_edges[i],
+                    cfg.temperature_k,
+                    x_mat,
+                    d_vec
+                )
+            }
+
+            let gamma_t: f64 = eval_interfacial_energy(states[p].gamma, cfg.temperature_k)
+            let dg_el_nuc: f64 = kwn_eval_nuc_strain(
+                states[p].strain,
+                states[p].thermo.df_mol,
+                gamma_t,
+                states[p].molar_volume_m3_mol,
+                states[p].shape
+            )
+            let cnt: CntState = compute_cnt_multidiff(
+                states[p].thermo.df_mol,
+                states[p].molar_volume_m3_mol,
+                cfg.temperature_k,
+                gamma_t,
+                d_vec,
+                x_mat,
+                states[p].thermo.x_prec_eq,
+                states[p].site,
+                states[p].shape,
+                dg_el_nuc,
+                t + 0.5 * dt
+            )
+            states[p].last_cnt = cnt
+
+            let r_nuc: f64 = if cnt.critical_radius_m.is_finite() {
+                cnt.critical_radius_m + 0.5 * (K_B * cfg.temperature_k / (KWN_PI * gamma_t)).sqrt()
+            } else {
+                std.f64.INFINITY
+            }
+
+            let nuc_bin: u64 = if cnt.nucleation_rate_m3_s > 0.0 && r_nuc.is_finite() {
+                let k_bin: u64 = kwn_find_bin(states[p].r_edges, states[p].counts.len(), r_nuc)
+                let df_rate: f64 = cnt.nucleation_rate_m3_s * states[p].bin_vol[k_bin]
+                if df_rate > 0.0 {
+                    dt = dt.min(0.005 / df_rate)
+                }
+                k_bin
+            } else {
+                0
+            }
+            nuc_bins[p] = nuc_bin
+
+            let n_bins: u64 = states[p].counts.len()
+            let growth_thresh: f64 = (states[p].n_density * 1.0e-6).max(1.0)
+            let dissolve_thresh: f64 = (states[p].n_density * 5.0e-3).max(1.0)
+            let max_out_rate: f64 = 0.0
+            for i in 0..n_bins {
+                let c_i: f64 = states[p].counts[i]
+                let active_grow: bool = c_i > growth_thresh || (cnt.nucleation_rate_m3_s * dt_prev.max(1.0) > 1.0 && i == nuc_bin)
+                if active_grow {
+                    let out_pos: f64 = velocities[p][i + 1].max(0.0) / states[p].dr[i]
+                    if out_pos > max_out_rate {
+                        max_out_rate = out_pos
+                    }
+                }
+                if c_i > dissolve_thresh && velocities[p][i] < 0.0 {
+                    let out_neg: f64 = (-velocities[p][i]) / states[p].dr[i]
+                    if out_neg > max_out_rate {
+                        max_out_rate = out_neg
+                    }
+                }
+            }
+            if max_out_rate > 0.0 && max_out_rate.is_finite() {
+                dt = dt.min(cfg.cfl_factor / max_out_rate)
+            }
+        }
+
+        dt = kwn_clamp(dt, dt_min.min(remaining), remaining)
+
+        // Positivity-preserving conservative upwind finite-volume update for every phase.
+        let total_fv: f64 = 0.0
+        for p in 0..n_prec {
+            let n_bins: u64 = states[p].counts.len()
+
+            // Left boundary: dissolution outflow allowed when v_0 < 0, zero inflow when v_0 >= 0.
+            fluxes[p][0] = if velocities[p][0] < 0.0 {
+                -(((-velocities[p][0]) * dt / states[p].dr[0]).min(1.0) * states[p].counts[0])
+            } else {
+                0.0
+            }
+
+            // Internal faces.
+            for i in 1..n_bins {
+                let v: f64 = velocities[p][i]
+                fluxes[p][i] = if v >= 0.0 {
+                    (v * dt / states[p].dr[i - 1]).min(1.0) * states[p].counts[i - 1]
+                } else {
+                    -(((-v) * dt / states[p].dr[i]).min(1.0) * states[p].counts[i])
+                }
+            }
+
+            // Right boundary: closed upper boundary.
+            fluxes[p][n_bins] = 0.0
+
+            // Combined outflow limiter per bin.
+            for i in 0..n_bins {
+                let out_left: f64 = (-fluxes[p][i]).max(0.0)
+                let out_right: f64 = fluxes[p][i + 1].max(0.0)
+                let total_out: f64 = out_left + out_right
+                if total_out > states[p].counts[i] && total_out > 0.0 {
+                    let s: f64 = states[p].counts[i] / total_out
+                    if fluxes[p][i] < 0.0 {
+                        fluxes[p][i] = fluxes[p][i] * s
+                    }
+                    if fluxes[p][i + 1] > 0.0 {
+                        fluxes[p][i + 1] = fluxes[p][i + 1] * s
+                    }
+                }
+            }
+
+            let f_v_old: f64 = states[p].f_v
+            let nuc_bin: u64 = nuc_bins[p]
+            let j_add: f64 = if states[p].last_cnt.nucleation_rate_m3_s > 0.0 && states[p].last_cnt.critical_radius_m.is_finite() {
+                states[p].last_cnt.nucleation_rate_m3_s * dt
+            } else {
+                0.0
+            }
+
+            let n_sum: f64 = 0.0
+            let nr_sum: f64 = 0.0
+            let fv_sum: f64 = 0.0
+            for i in 0..n_bins {
+                let updated: f64 = states[p].counts[i] + (fluxes[p][i] - fluxes[p][i + 1])
+                if i == nuc_bin {
+                    updated += j_add
+                }
+                if !updated.is_finite() || updated < 0.0 {
+                    updated = 0.0
+                }
+                states[p].counts[i] = updated
+                n_sum += updated
+                nr_sum += updated * states[p].r_centers[i]
+                fv_sum += updated * states[p].bin_vol[i]
+            }
+
+            states[p].n_density = n_sum
+            states[p].r_avg = if n_sum > 1.0e-30 { nr_sum / n_sum } else { 0.0 }
+            states[p].f_v = fv_sum
+
+            if states[p].f_v > 1.0e-30 && states[p].thermo.two_phase_exists {
+                if f_v_old <= 1.0e-30 {
+                    states[p].x_prec_avg = states[p].thermo.x_prec_eq.clone()
+                } else if states[p].f_v > f_v_old {
+                    let df_v: f64 = states[p].f_v - f_v_old
+                    for e in 0..n_elem {
+                        states[p].x_prec_avg[e] = (f_v_old * states[p].x_prec_avg[e] + df_v * states[p].thermo.x_prec_eq[e]) / states[p].f_v
+                    }
+                }
+            }
+
+            total_fv += states[p].f_v
+        }
+
+        // Guard total precipitate volume fraction strictly below 1.0.
+        if total_fv >= 0.999 {
+            let scale: f64 = 0.999 / total_fv
+            for p in 0..n_prec {
+                for i in 0..states[p].counts.len() {
+                    states[p].counts[i] = states[p].counts[i] * scale
+                }
+                states[p].n_density = states[p].n_density * scale
+                states[p].f_v = states[p].f_v * scale
+            }
+            total_fv = 0.999
+        }
+
+        // Exact coupled multi-phase solute conservation:
+        // x_mat[e] = (x0[e] - sum_p f_p * x_p[e]) / (1 - sum_p f_p).
+        let denom: f64 = (1.0 - total_fv).max(1.0e-12)
+        let clamped: bool = false
+        for e in 0..n_elem {
+            let precip_solute: f64 = 0.0
+            for p in 0..n_prec {
+                precip_solute += states[p].f_v * states[p].x_prec_avg[e]
+            }
+            let raw: f64 = (x0[e] - precip_solute) / denom
+            if raw < 1.0e-12 || raw > 1.0 - 1.0e-12 {
+                clamped = true
+            }
+            x_mat[e] = kwn_clamp(raw, 1.0e-12, 1.0 - 1.0e-12)
+        }
+        if clamped {
+            let s_x: f64 = 0.0
+            for e in 0..n_elem {
+                s_x += x_mat[e]
+            }
+            if s_x > 0.0 {
+                for e in 0..n_elem {
+                    x_mat[e] = x_mat[e] / s_x
+                }
+            }
+        }
+
+        // Track exact mass-balance residual across all elements.
+        for e in 0..n_elem {
+            let total_e: f64 = (1.0 - total_fv) * x_mat[e]
+            for p in 0..n_prec {
+                total_e += states[p].f_v * states[p].x_prec_avg[e]
+            }
+            let err_e: f64 = (total_e - x0[e]).abs()
+            if err_e > mass_balance_max_err {
+                mass_balance_max_err = err_e
+            }
+        }
+
+        t += dt
+        dt_prev = dt
+        steps_taken += 1
+
+        while next_rec_idx < record_targets.len() && t >= record_targets[next_rec_idx] - 1.0e-12 {
+            rec_times.push(t)
+            rec_mat_comps.push(x_mat.clone())
+            for p in 0..n_prec {
+                states[p].hist_fv.push(states[p].f_v)
+                states[p].hist_n.push(states[p].n_density)
+                states[p].hist_r_avg.push(states[p].r_avg)
+                states[p].hist_r_crit.push(states[p].last_cnt.critical_radius_m)
+                states[p].hist_j.push(states[p].last_cnt.nucleation_rate_m3_s)
+            }
+            next_rec_idx += 1
+        }
+    }
+
+    if rec_times.is_empty() || (t - rec_times[rec_times.len() - 1]).abs() > 1.0e-12 {
+        rec_times.push(t)
+        rec_mat_comps.push(x_mat.clone())
+        for p in 0..n_prec {
+            states[p].hist_fv.push(states[p].f_v)
+            states[p].hist_n.push(states[p].n_density)
+            states[p].hist_r_avg.push(states[p].r_avg)
+            states[p].hist_r_crit.push(states[p].last_cnt.critical_radius_m)
+            states[p].hist_j.push(states[p].last_cnt.nucleation_rate_m3_s)
+        }
+    }
+
+    let converged: bool = t >= cfg.total_time_s - 1.0e-9 * cfg.total_time_s.max(1.0)
+    let histories: Vec<PrecipitateHistory> = []
+    for p in 0..n_prec {
+        let psd: Vec<f64> = []
+        for i in 0..states[p].counts.len() {
+            psd.push(states[p].counts[i] / states[p].dr[i])
+        }
+        histories.push(PrecipitateHistory {
+            phase_name: states[p].phase_name_up.clone(),
+            volume_fraction: states[p].hist_fv.clone(),
+            number_density_m3: states[p].hist_n.clone(),
+            mean_radius_m: states[p].hist_r_avg.clone(),
+            critical_radius_m: states[p].hist_r_crit.clone(),
+            nucleation_rate_m3_s: states[p].hist_j.clone(),
+            final_bin_edges_m: states[p].r_edges.clone(),
+            final_psd: psd
+        })
+    }
+
+    KwnResult {
+        times_s: rec_times,
+        matrix_compositions: rec_mat_comps,
+        precipitates: histories,
+        mass_balance_max_err: mass_balance_max_err,
+        steps_taken: steps_taken,
+        converged: converged
+    }
+}

@@ -1,0 +1,4 @@
+namespace ferro_kawin
+
+/// Version string of ferro-kawin.
+pub const VERSION: str = "0.1.0"

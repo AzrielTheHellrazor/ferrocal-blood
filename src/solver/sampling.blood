@@ -1,0 +1,1040 @@
+namespace ferrocal.solver
+
+priv const SAMPLE_MIN_Y: f64 = 1.0e-12
+priv const MAX_ENDMEMBERS: u64 = 1024
+priv const MAX_BINARY_PAIRS: u64 = 192
+priv const MIN_REAL_SITE_OCCUPANCY: f64 = 1.0e-2
+priv const HASH_BUCKETS: u64 = 2048
+
+/// One sampled internal site-fraction configuration of a phase at fixed `(T, P)`.
+pub struct SamplePoint {
+    pub phase_idx: u64
+    pub y: Vec<f64>
+    pub x: Vec<f64>
+    pub gm: f64
+}
+
+/// Computes formula-unit element moles `stoich_n` and total real-atom moles `moles_fu`
+/// for both standard CEF phases and 2-sublattice `:Y` ionic liquids.
+priv fn compute_phase_stoich_and_moles(
+    sys: ferrocal.model.CompiledSystem,
+    phase: ferrocal.model.CompiledPhase,
+    y: Vec<f64>
+) -> (Vec<f64>, f64) {
+    let n_el: u64 = sys.elements.len()
+    let dof: u64 = phase.dof
+    let stoich_n: Vec<f64> = Vec.filled(n_el, 0.0)
+    let moles_fu: f64 = 0.0
+
+    if phase.ionic_liquid is .Some(il) {
+        let n0: u64 = phase.subl_counts[0]
+        let q_val: f64 = 0.0
+        for i in 0..il.subl0_abs_charges.len() {
+            let z: f64 = il.subl0_abs_charges[i]
+            if z != 0.0 {
+                q_val += z * y[i]
+            }
+        }
+        let p_val: f64 = 0.0
+        for j in 0..il.subl1_abs_charges.len() {
+            let z: f64 = il.subl1_abs_charges[j]
+            if z != 0.0 {
+                p_val += z * y[n0 + j]
+            }
+        }
+        if il.subl1_va_flat is .Some(va_idx) {
+            p_val += q_val * y[va_idx]
+        }
+
+        for k in 0..n_el {
+            let s0: f64 = 0.0
+            for j in 0..n0 {
+                let c: f64 = il.species_stoich_matrix[k * dof + j]
+                if c != 0.0 {
+                    s0 += c * y[j]
+                }
+            }
+            let s1: f64 = 0.0
+            for j in n0..dof {
+                let c: f64 = il.species_stoich_matrix[k * dof + j]
+                if c != 0.0 {
+                    s1 += c * y[j]
+                }
+            }
+            let nk: f64 = p_val * s0 + q_val * s1
+            stoich_n[k] = nk
+            moles_fu += nk
+        }
+        return (move stoich_n, moles_fu)
+    }
+
+    for k in 0..n_el {
+        let sum_k: f64 = 0.0
+        for j in 0..dof {
+            let c: f64 = phase.stoich_matrix[k * dof + j]
+            if c != 0.0 {
+                sum_k += c * y[j]
+            }
+        }
+        stoich_n[k] = sum_k
+        moles_fu += sum_k
+    }
+    (move stoich_n, moles_fu)
+}
+
+/// Evaluates the element mole fraction vector `x` (length `sys.elements.len()`) of `phase_idx`
+/// at site fractions `y`.
+pub fn eval_phase_composition(
+    sys: ferrocal.model.CompiledSystem,
+    phase_idx: u64,
+    y: Vec<f64>
+) -> Vec<f64> {
+    let n_el: u64 = sys.elements.len()
+    let phase_opt = sys.phases.get_view(phase_idx)
+    let .Some(phase) = phase_opt else {
+        return Vec.filled(n_el, 0.0)
+    }
+    let (stoich_n, moles_fu) = compute_phase_stoich_and_moles(sys, phase, y)
+    let x: Vec<f64> = Vec.filled(n_el, 0.0)
+    if moles_fu > 1.0e-12 {
+        let inv_m: f64 = 1.0 / moles_fu
+        for k in 0..n_el {
+            x[k] = stoich_n[k] * inv_m
+        }
+    }
+    x
+}
+
+/// Projects site fractions `y` onto the sublattice simplex (`sum_{k in s} y_k = 1`, `y_k >= min_y`)
+/// and, for `:I` ionic solids, onto the electroneutrality hyperplane `sum_j (a_s * q_j) * y_j = 0`.
+pub fn project_site_fractions(
+    phase: ferrocal.model.CompiledPhase,
+    y: Vec<f64>,
+    min_y: f64
+) -> Vec<f64> {
+    let dof: u64 = phase.dof
+    let out: Vec<f64> = Vec.filled(dof, 0.0)
+    let copy_len: u64 = if y.len() < dof { y.len() } else { dof }
+    for j in 0..copy_len {
+        out[j] = y[j]
+    }
+    let eps: f64 = if min_y > 0.0 { min_y } else { SAMPLE_MIN_Y }
+
+    let n_subl: u64 = phase.subl_counts.len()
+    for s in 0..n_subl {
+        let start: u64 = phase.subl_offsets[s]
+        let sz: u64 = phase.subl_counts[s]
+        if sz == 0 {
+            continue
+        }
+        if sz == 1 {
+            out[start] = 1.0
+            continue
+        }
+        let sum: f64 = 0.0
+        for c in 0..sz {
+            let v: f64 = out[start + c]
+            let clamped: f64 = if v.is_finite() { v.max(eps) } else { eps }
+            out[start + c] = clamped
+            sum += clamped
+        }
+        let inv: f64 = 1.0 / sum
+        for c in 0..sz {
+            out[start + c] *= inv
+        }
+    }
+
+    if phase.ionic_solid is .Some(iso) {
+        project_ionic_charge_inplace(phase, iso.weighted_charges, mut out, eps)
+    }
+    out
+}
+
+/// Projects `y` onto `sum_j charges[j] * y[j] = 0` while preserving sublattice sums `= 1`
+/// and `y[j] >= eps`.
+priv fn project_ionic_charge_inplace(
+    phase: ferrocal.model.CompiledPhase,
+    charges: Vec<f64>,
+    mut y: Vec<f64>,
+    eps: f64
+) {
+    let dof: u64 = phase.dof
+    let n_subl: u64 = phase.subl_counts.len()
+
+    for _iter in 0..20 {
+        let q: f64 = 0.0
+        for j in 0..dof {
+            q += charges[j] * y[j]
+        }
+        if q.abs() <= 1.0e-13 {
+            return ()
+        }
+
+        let g: Vec<f64> = Vec.filled(dof, 0.0)
+        let is_free: Vec<bool> = Vec.filled(dof, false)
+
+        for s in 0..n_subl {
+            let start: u64 = phase.subl_offsets[s]
+            let sz: u64 = phase.subl_counts[s]
+            if sz <= 1 {
+                continue
+            }
+            let free_list: Vec<u64> = []
+            for c in 0..sz {
+                free_list.push(start + c)
+            }
+            for _inner in 0..sz {
+                if free_list.len() <= 1 {
+                    break
+                }
+                let sum_c: f64 = 0.0
+                for idx in 0..free_list.len() {
+                    sum_c += charges[free_list[idx]]
+                }
+                let mean_c: f64 = sum_c / free_list.len().to_f64()
+                let blocked: bool = false
+                let next_free: Vec<u64> = []
+                for idx in 0..free_list.len() {
+                    let j: u64 = free_list[idx]
+                    let gp: f64 = charges[j] - mean_c
+                    let dir: f64 = -q * gp
+                    if y[j] <= eps + 1.0e-15 && dir < 0.0 {
+                        blocked = true
+                    } else {
+                        next_free.push(j)
+                    }
+                }
+                if !blocked {
+                    for idx in 0..free_list.len() {
+                        let j: u64 = free_list[idx]
+                        g[j] = charges[j] - mean_c
+                        is_free[j] = true
+                    }
+                    break
+                }
+                free_list = move next_free
+            }
+        }
+
+        let denom: f64 = 0.0
+        for j in 0..dof {
+            if is_free[j] {
+                denom += g[j] * g[j]
+            }
+        }
+        if denom <= 1.0e-30 {
+            break
+        }
+
+        let raw_step: f64 = -q / denom
+        let alpha: f64 = 1.0
+        for j in 0..dof {
+            if is_free[j] {
+                let delta: f64 = raw_step * g[j]
+                if delta < 0.0 && y[j] + delta < eps {
+                    let max_a: f64 = ((y[j] - eps) / (-delta)).max(0.0)
+                    if max_a < alpha {
+                        alpha = max_a
+                    }
+                }
+            }
+        }
+        if alpha <= 0.0 {
+            break
+        }
+        for j in 0..dof {
+            if is_free[j] {
+                y[j] = (y[j] + alpha * raw_step * g[j]).max(eps)
+            }
+        }
+    }
+
+    // Guaranteed 1-step convex-blend fallback toward an opposite-charge extreme vertex.
+    let q_rem: f64 = 0.0
+    for j in 0..dof {
+        q_rem += charges[j] * y[j]
+    }
+    if q_rem.abs() <= 1.0e-12 {
+        return ()
+    }
+    let maximize: bool = q_rem < 0.0
+    let y_ext: Vec<f64> = y.clone()
+    let q_ext: f64 = 0.0
+    for s in 0..n_subl {
+        let start: u64 = phase.subl_offsets[s]
+        let sz: u64 = phase.subl_counts[s]
+        if sz == 0 {
+            continue
+        }
+        if sz == 1 {
+            y_ext[start] = 1.0
+            q_ext += charges[start]
+            continue
+        }
+        let best_j: u64 = start
+        for c in 1..sz {
+            let j: u64 = start + c
+            if (maximize && charges[j] > charges[best_j]) || (!maximize && charges[j] < charges[best_j]) {
+                best_j = j
+            }
+        }
+        let hi: f64 = 1.0 - (sz - 1).to_f64() * eps
+        for c in 0..sz {
+            let j: u64 = start + c
+            let val: f64 = if j == best_j { hi } else { eps }
+            y_ext[j] = val
+            q_ext += charges[j] * val
+        }
+    }
+    if (q_rem > 0.0 && q_ext < 0.0) || (q_rem < 0.0 && q_ext > 0.0) {
+        let lam: f64 = (q_rem / (q_rem - q_ext)).max(0.0).min(1.0)
+        let oml: f64 = 1.0 - lam
+        for j in 0..dof {
+            y[j] = (oml * y[j] + lam * y_ext[j]).max(eps)
+        }
+    }
+}
+
+/// Computes maximum real-atom moles per formula unit of `phase`.
+priv fn max_moles_per_fu(phase: ferrocal.model.CompiledPhase) -> f64 {
+    let n_subl: u64 = phase.subl_counts.len()
+    let max_m: f64 = 0.0
+    for s in 0..n_subl {
+        let start: u64 = phase.subl_offsets[s]
+        let sz: u64 = phase.subl_counts[s]
+        let has_real: bool = for c in 0..sz {
+            if !phase.is_vacancy[start + c] {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_real {
+            max_m += phase.site_ratios[s]
+        }
+    }
+    max_m.max(1.0e-12)
+}
+
+/// Computes a safe bounded hash bucket index for a quantized site-fraction vector.
+priv fn hash_y_bucket(y: Vec<f64>) -> u64 {
+    let h: u64 = 17
+    for j in 0..y.len() {
+        let scaled: f64 = y[j] * 1.0e6 + 0.5
+        let qi: i64 = if scaled < 0.0 { 0 } else if scaled > 2.0e6 { 2000000 } else { scaled.to_i64() }
+        let qu: u64 = qi.to_u64()
+        h = (h * 31 + (qu % HASH_BUCKETS)) % HASH_BUCKETS
+    }
+    h
+}
+
+/// Checks if two site-fraction vectors are identical within `1e-6` L-inf norm.
+priv fn same_y_sample(a: Vec<f64>, b: Vec<f64>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for j in 0..a.len() {
+        if (a[j] - b[j]).abs() > 1.0e-6 {
+            return false
+        }
+    }
+    true
+}
+
+/// Inserts a site-fraction vector into `samples` if no near-duplicate exists.
+priv fn push_unique_y(mut samples: Vec<Vec<f64>>, mut buckets: Vec<Vec<u64>>, move y: Vec<f64>) {
+    let b: u64 = hash_y_bucket(y)
+    let dup: bool = for k in 0..buckets[b].len() {
+        let idx: u64 = buckets[b][k]
+        if same_y_sample(samples[idx], y) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !dup {
+        let new_idx: u64 = samples.len()
+        buckets[b].push(new_idx)
+        samples.push(move y)
+    }
+}
+
+/// Normalizes a site-fraction vector onto the sublattice simplex without charge projection.
+priv fn normalize_simplex_y(phase: ferrocal.model.CompiledPhase, mut y: Vec<f64>, eps: f64) {
+    let n_subl: u64 = phase.subl_counts.len()
+    for s in 0..n_subl {
+        let start: u64 = phase.subl_offsets[s]
+        let sz: u64 = phase.subl_counts[s]
+        if sz == 0 {
+            continue
+        }
+        if sz == 1 {
+            y[start] = 1.0
+            continue
+        }
+        let sum: f64 = 0.0
+        for c in 0..sz {
+            let v: f64 = y[start + c]
+            let clamped: f64 = if v.is_finite() { v.max(eps) } else { eps }
+            y[start + c] = clamped
+            sum += clamped
+        }
+        let inv: f64 = 1.0 / sum
+        for c in 0..sz {
+            y[start + c] *= inv
+        }
+    }
+}
+
+/// Converts a sublattice index tuple `combo` into a normalized site-fraction vector.
+priv fn combo_to_y(phase: ferrocal.model.CompiledPhase, combo: Vec<u64>) -> Vec<f64> {
+    let y: Vec<f64> = Vec.filled(phase.dof, SAMPLE_MIN_Y)
+    for s in 0..combo.len() {
+        let start: u64 = phase.subl_offsets[s]
+        if phase.subl_counts[s] == 1 {
+            y[start] = 1.0
+        } else {
+            y[start + combo[s]] = 1.0
+        }
+    }
+    normalize_simplex_y(phase, mut y, SAMPLE_MIN_Y)
+    y
+}
+
+/// Enumerates Cartesian endmember tuples up to `max_count`.
+priv fn build_endmember_combos(subl_counts: Vec<u64>, max_count: u64) -> Vec<Vec<u64>> {
+    let n_subl: u64 = subl_counts.len()
+    if n_subl == 0 {
+        return []
+    }
+    let total: u64 = 1
+    let overflow: bool = for s in 0..n_subl {
+        let sz: u64 = if subl_counts[s] > 1 { subl_counts[s] } else { 1 }
+        if total > max_count / sz {
+            break true
+        }
+        total = total * sz
+    } else {
+        false
+    }
+
+    if !overflow {
+        let combos: Vec<Vec<u64>> = [[]]
+        for s in 0..n_subl {
+            let sz: u64 = subl_counts[s]
+            let next: Vec<Vec<u64>> = []
+            for i in 0..combos.len() {
+                for c in 0..sz {
+                    let v: Vec<u64> = combos[i].clone()
+                    v.push(c)
+                    next.push(move v)
+                }
+            }
+            combos = move next
+        }
+        return combos
+    }
+
+    // Large Cartesian product: diagonal corners + single-sublattice sweeps.
+    let combos: Vec<Vec<u64>> = []
+    let max_sz: u64 = 1
+    for s in 0..n_subl {
+        if subl_counts[s] > max_sz {
+            max_sz = subl_counts[s]
+        }
+    }
+    for c in 0..max_sz {
+        let v: Vec<u64> = []
+        for s in 0..n_subl {
+            let lim: u64 = if subl_counts[s] > 0 { subl_counts[s] - 1 } else { 0 }
+            let idx: u64 = if c < lim { c } else { lim }
+            v.push(idx)
+        }
+        combos.push(move v)
+    }
+
+    let anchor_count: u64 = combos.len()
+    for a in 0..anchor_count {
+        for s in 0..n_subl {
+            for c in 0..subl_counts[s] {
+                if combos.len() >= max_count {
+                    return combos
+                }
+                let v: Vec<u64> = combos[a].clone()
+                if v[s] == c {
+                    continue
+                }
+                v[s] = c
+                combos.push(move v)
+            }
+        }
+    }
+    combos
+}
+
+/// Selects binary endmember pairs prioritizing pairs differing on 1 sublattice, then 2.
+priv fn select_endmember_pairs(combos: Vec<Vec<u64>>, max_pairs: u64) -> Vec<(u64, u64)> {
+    let n: u64 = combos.len()
+    if n < 2 {
+        return []
+    }
+    if n <= 20 {
+        let all: Vec<(u64, u64)> = []
+        for i in 0..n {
+            for j in (i + 1)..n {
+                all.push((i, j))
+            }
+        }
+        return all
+    }
+
+    let diff1: Vec<(u64, u64)> = []
+    let diff2: Vec<(u64, u64)> = []
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let diffs: u64 = 0
+            for s in 0..combos[i].len() {
+                if combos[i][s] != combos[j][s] {
+                    diffs += 1
+                    if diffs > 2 {
+                        break
+                    }
+                }
+            }
+            if diffs == 1 {
+                diff1.push((i, j))
+            } else if diffs == 2 && diff2.len() < max_pairs {
+                diff2.push((i, j))
+            }
+        }
+    }
+
+    let selected: Vec<(u64, u64)> = []
+    if diff1.len() <= max_pairs {
+        for i in 0..diff1.len() {
+            selected.push(diff1[i])
+        }
+    } else {
+        let step: u64 = diff1.len() / max_pairs
+        let eff_step: u64 = if step > 0 { step } else { 1 }
+        let idx: u64 = 0
+        while idx < diff1.len() && selected.len() < max_pairs {
+            selected.push(diff1[idx])
+            idx += eff_step
+        }
+    }
+
+    if selected.len() < max_pairs && !diff2.is_empty() {
+        let rem: u64 = max_pairs - selected.len()
+        let step2: u64 = diff2.len() / rem
+        let eff_step2: u64 = if step2 > 0 { step2 } else { 1 }
+        let idx2: u64 = 0
+        while idx2 < diff2.len() && selected.len() < max_pairs {
+            selected.push(diff2[idx2])
+            idx2 += eff_step2
+        }
+    }
+    selected
+}
+
+/// Builds smooth edge-clustered interior interpolation parameters `tau in (0, 1)`.
+priv fn build_line_t_grid(line_points: u64) -> Vec<f64> {
+    let ts: Vec<f64> = [1.0e-5, 1.0e-3, 1.0e-2, 0.99, 0.999, 0.99999]
+    let m: u64 = if line_points > 4 { line_points } else { 4 }
+    let mf: f64 = m.to_f64()
+    for k in 0..m {
+        let u: f64 = (k.to_f64() + 0.5) / mf
+        let u2: f64 = u * u
+        let om: f64 = 1.0 - u
+        let tau: f64 = u2 / (u2 + om * om)
+        if tau > 1.0e-5 && tau < 1.0 - 1.0e-5 {
+            ts.push(tau)
+        }
+    }
+    ts
+}
+
+/// Generates barycentric interior points for a sublattice of size `k >= 3`,
+/// including dilute near-edge ternary strips (`0.004`, `0.02`, `0.05`).
+priv fn simplex_interior_points(k: u64) -> Vec<Vec<f64>> {
+    let pts: Vec<Vec<f64>> = []
+    if k == 3 {
+        let denom: f64 = 10.0
+        for i in 1..9 {
+            let max_j: u64 = 10 - i
+            for j in 1..max_j {
+                let m: u64 = 10 - i - j
+                if m >= 1 {
+                    pts.push([i.to_f64() / denom, j.to_f64() / denom, m.to_f64() / denom])
+                }
+            }
+        }
+        let strip_eps: Vec<f64> = [0.004, 0.02, 0.05]
+        let strip_fracs: Vec<f64> = [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90]
+        for ei in 0..strip_eps.len() {
+            let eps: f64 = strip_eps[ei]
+            let rem: f64 = 1.0 - eps
+            for fi in 0..strip_fracs.len() {
+                let frac: f64 = strip_fracs[fi]
+                let a: f64 = rem * frac
+                let b: f64 = rem * (1.0 - frac)
+                pts.push([eps, a, b])
+                pts.push([a, eps, b])
+                pts.push([a, b, eps])
+            }
+        }
+        return pts
+    }
+
+    // General k >= 4: uniform centroid, corner-biased points, and ternary face centroids.
+    pts.push(Vec.filled(k, 1.0 / k.to_f64()))
+    let rest: f64 = 0.45 / (k - 1).to_f64()
+    for c in 0..k {
+        let v: Vec<f64> = Vec.filled(k, rest)
+        v[c] = 0.55
+        pts.push(move v)
+    }
+
+    let count: u64 = 0
+    for a in 0..k {
+        if count >= 24 {
+            break
+        }
+        for b in (a + 1)..k {
+            if count >= 24 {
+                break
+            }
+            for c in (b + 1)..k {
+                let v: Vec<f64> = Vec.filled(k, SAMPLE_MIN_Y)
+                v[a] = 1.0 / 3.0
+                v[b] = 1.0 / 3.0
+                v[c] = 1.0 / 3.0
+                pts.push(move v)
+                count += 1
+                if count >= 24 {
+                    break
+                }
+            }
+        }
+    }
+    pts
+}
+
+/// Generates electroneutral site-fraction samples for `:I` ionic solid phases.
+priv fn generate_ionic_solid_y_samples(
+    phase: ferrocal.model.CompiledPhase,
+    charges: Vec<f64>,
+    line_points: u64
+) -> Vec<Vec<f64>> {
+    let dof: u64 = phase.dof
+    let endmember_combos: Vec<Vec<u64>> = build_endmember_combos(phase.subl_counts, MAX_ENDMEMBERS)
+
+    let vertices: Vec<Vec<f64>> = []
+    let vert_buckets: Vec<Vec<u64>> = []
+    for _b in 0..HASH_BUCKETS {
+        vert_buckets.push([])
+    }
+
+    let pos_ys: Vec<Vec<f64>> = []
+    let pos_qs: Vec<f64> = []
+    let neg_ys: Vec<Vec<f64>> = []
+    let neg_qs: Vec<f64> = []
+
+    for ci in 0..endmember_combos.len() {
+        let y: Vec<f64> = Vec.filled(dof, 0.0)
+        let has_real: bool = false
+        for s in 0..endmember_combos[ci].len() {
+            let j: u64 = phase.subl_offsets[s] + endmember_combos[ci][s]
+            y[j] = 1.0
+            if !phase.is_vacancy[j] {
+                has_real = true
+            }
+        }
+        let q: f64 = 0.0
+        for j in 0..dof {
+            q += charges[j] * y[j]
+        }
+        if q.abs() <= 1.0e-12 {
+            if has_real {
+                push_unique_y(mut vertices, mut vert_buckets, move y)
+            }
+        } else if q > 1.0e-12 {
+            pos_ys.push(move y)
+            pos_qs.push(q)
+        } else {
+            neg_ys.push(move y)
+            neg_qs.push(q)
+        }
+    }
+
+    // Neutral convex combinations of opposite-charge endmember pairs.
+    let pair_count: u64 = 0
+    for pi in 0..pos_ys.len() {
+        if pair_count >= 512 {
+            break
+        }
+        for ni in 0..neg_ys.len() {
+            if pair_count >= 512 {
+                break
+            }
+            let q_pos: f64 = pos_qs[pi]
+            let q_neg: f64 = neg_qs[ni]
+            let alpha: f64 = -q_neg / (q_pos - q_neg)
+            let oma: f64 = 1.0 - alpha
+            let v: Vec<f64> = Vec.filled(dof, 0.0)
+            let has_real: bool = false
+            let q_chk: f64 = 0.0
+            for j in 0..dof {
+                let vj: f64 = alpha * pos_ys[pi][j] + oma * neg_ys[ni][j]
+                v[j] = vj
+                q_chk += charges[j] * vj
+                if !phase.is_vacancy[j] && vj > 1.0e-12 {
+                    has_real = true
+                }
+            }
+            if has_real && q_chk.abs() <= 1.0e-10 {
+                push_unique_y(mut vertices, mut vert_buckets, move v)
+            }
+            pair_count += 1
+        }
+    }
+
+    if vertices.is_empty() {
+        return []
+    }
+
+    let nv: u64 = vertices.len()
+    let inv_nv: f64 = 1.0 / nv.to_f64()
+    let centroid: Vec<f64> = Vec.filled(dof, 0.0)
+    for i in 0..nv {
+        for j in 0..dof {
+            centroid[j] += vertices[i][j] * inv_nv
+        }
+    }
+
+    let samples: Vec<Vec<f64>> = []
+    let buckets: Vec<Vec<u64>> = []
+    for _b in 0..HASH_BUCKETS {
+        buckets.push([])
+    }
+
+    let eps_in: f64 = 1.0e-8
+    for i in 0..nv {
+        if nv > 1 {
+            let v_in: Vec<f64> = Vec.filled(dof, 0.0)
+            for j in 0..dof {
+                v_in[j] = (1.0 - eps_in) * vertices[i][j] + eps_in * centroid[j]
+            }
+            push_unique_y(mut samples, mut buckets, move v_in)
+        } else {
+            push_unique_y(mut samples, mut buckets, vertices[i].clone())
+        }
+    }
+
+    if nv == 1 {
+        return samples
+    }
+
+    push_unique_y(mut samples, mut buckets, centroid)
+
+    let total_pairs: u64 = nv * (nv - 1) / 2
+    let stride_raw: u64 = total_pairs / MAX_BINARY_PAIRS
+    let stride: u64 = if stride_raw > 0 { stride_raw } else { 1 }
+    let eff_lp: u64 = if total_pairs > 80 {
+        if line_points < 6 { 6 } else if line_points > 10 { 10 } else { line_points }
+    } else {
+        if line_points > 6 { line_points } else { 6 }
+    }
+    let t_grid: Vec<f64> = build_line_t_grid(eff_lp)
+
+    let pair_idx: u64 = 0
+    let emitted: u64 = 0
+    for a in 0..nv {
+        if emitted >= MAX_BINARY_PAIRS {
+            break
+        }
+        for b in (a + 1)..nv {
+            if emitted >= MAX_BINARY_PAIRS {
+                break
+            }
+            if pair_idx % stride == 0 {
+                for ti in 0..t_grid.len() {
+                    let tau: f64 = t_grid[ti]
+                    let omt: f64 = 1.0 - tau
+                    let y: Vec<f64> = Vec.filled(dof, 0.0)
+                    for j in 0..dof {
+                        y[j] = omt * vertices[a][j] + tau * vertices[b][j]
+                    }
+                    push_unique_y(mut samples, mut buckets, move y)
+                }
+                emitted += 1
+            }
+            pair_idx += 1
+        }
+    }
+
+    if nv >= 3 {
+        let triples: u64 = 0
+        for a in 0..nv {
+            if triples >= 64 {
+                break
+            }
+            for b in (a + 1)..nv {
+                if triples >= 64 {
+                    break
+                }
+                for c in (b + 1)..nv {
+                    let y: Vec<f64> = Vec.filled(dof, 0.0)
+                    for j in 0..dof {
+                        y[j] = (vertices[a][j] + vertices[b][j] + vertices[c][j]) / 3.0
+                    }
+                    push_unique_y(mut samples, mut buckets, move y)
+                    triples += 1
+                    if triples >= 64 {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    samples
+}
+
+/// Generates deduplicated internal site-fraction vectors `y` for `phase`.
+priv fn generate_phase_y_samples(phase: ferrocal.model.CompiledPhase, pdens: u64) -> Vec<Vec<f64>> {
+    let dof: u64 = phase.dof
+    let n_subl: u64 = phase.subl_counts.len()
+    if dof == 0 || n_subl == 0 {
+        return []
+    }
+
+    let line_points: u64 = if pdens < 6 { 6 } else if pdens > 40 { 40 } else { pdens }
+
+    if phase.ionic_solid is .Some(iso) {
+        return generate_ionic_solid_y_samples(phase, iso.weighted_charges, line_points)
+    }
+
+    let samples: Vec<Vec<f64>> = []
+    let buckets: Vec<Vec<u64>> = []
+    for _b in 0..HASH_BUCKETS {
+        buckets.push([])
+    }
+
+    // 1. Endmembers excluding pure-vacancy configurations (`VA:VA:...`).
+    let raw_combos: Vec<Vec<u64>> = build_endmember_combos(phase.subl_counts, MAX_ENDMEMBERS)
+    let endmember_combos: Vec<Vec<u64>> = []
+    let endmember_ys: Vec<Vec<f64>> = []
+    for i in 0..raw_combos.len() {
+        let has_real: bool = for s in 0..n_subl {
+            let j: u64 = phase.subl_offsets[s] + raw_combos[i][s]
+            if !phase.is_vacancy[j] {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_real {
+            let y: Vec<f64> = combo_to_y(phase, raw_combos[i])
+            endmember_ys.push(y.clone())
+            endmember_combos.push(raw_combos[i].clone())
+            push_unique_y(mut samples, mut buckets, move y)
+        }
+    }
+
+    // Stoichiometric phase (no internal degrees of freedom): done.
+    let all_single: bool = for s in 0..n_subl {
+        if phase.subl_counts[s] > 1 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_single {
+        return samples
+    }
+
+    // 2. Binary endmember-pair lines with edge-clustered nodes.
+    let pairs: Vec<(u64, u64)> = select_endmember_pairs(endmember_combos, MAX_BINARY_PAIRS)
+    let eff_lp: u64 = if pairs.len() > 80 {
+        if line_points < 6 { 6 } else if line_points > 10 { 10 } else { line_points }
+    } else {
+        line_points
+    }
+    let t_grid: Vec<f64> = build_line_t_grid(eff_lp)
+
+    for pi in 0..pairs.len() {
+        let (a, b) = pairs[pi]
+        for ti in 0..t_grid.len() {
+            let tau: f64 = t_grid[ti]
+            let omt: f64 = 1.0 - tau
+            let y: Vec<f64> = Vec.filled(dof, 0.0)
+            for j in 0..dof {
+                y[j] = omt * endmember_ys[a][j] + tau * endmember_ys[b][j]
+            }
+            normalize_simplex_y(phase, mut y, SAMPLE_MIN_Y)
+            push_unique_y(mut samples, mut buckets, move y)
+        }
+    }
+
+    // 3. Simplex interior points (and dilute ternary strips) for sublattices with 3+ constituents.
+    let base_indices: Vec<u64> = []
+    if endmember_combos.len() <= 16 {
+        for i in 0..endmember_combos.len() {
+            base_indices.push(i)
+        }
+    } else {
+        let step: u64 = endmember_combos.len() / 16
+        let eff_step: u64 = if step > 0 { step } else { 1 }
+        let idx: u64 = 0
+        while idx < endmember_combos.len() && base_indices.len() < 16 {
+            base_indices.push(idx)
+            idx += eff_step
+        }
+    }
+
+    for s in 0..n_subl {
+        let sz: u64 = phase.subl_counts[s]
+        if sz < 3 {
+            continue
+        }
+        let interior_vecs: Vec<Vec<f64>> = simplex_interior_points(sz)
+        let start: u64 = phase.subl_offsets[s]
+        for bi in 0..base_indices.len() {
+            let base_y: Vec<f64> = endmember_ys[base_indices[bi]].clone()
+            for vi in 0..interior_vecs.len() {
+                let y: Vec<f64> = base_y.clone()
+                for c in 0..sz {
+                    y[start + c] = interior_vecs[vi][c]
+                }
+                normalize_simplex_y(phase, mut y, SAMPLE_MIN_Y)
+                push_unique_y(mut samples, mut buckets, move y)
+            }
+        }
+    }
+
+    // 4. Order-disorder symmetry seeds (both disordered and asymmetric ordered permutations).
+    if phase.order_disorder is .Some(od) {
+        let n_grp: u64 = od.ordering_sublattices.len()
+        if n_grp >= 2 && !endmember_ys.is_empty() {
+            let first_sz: u64 = phase.subl_counts[od.ordering_sublattices[0]]
+            let same_sz: bool = for gi in 1..n_grp {
+                if phase.subl_counts[od.ordering_sublattices[gi]] != first_sz {
+                    break false
+                }
+            } else {
+                true
+            }
+            if first_sz >= 2 && same_sz {
+                let base_y: Vec<f64> = endmember_ys[0].clone()
+                let dis_fracs: Vec<f64> = [0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95]
+                let asym_deltas: Vec<f64> = [0.005, 0.05, 0.15, 0.3]
+
+                for c1 in 0..first_sz {
+                    for c2 in (c1 + 1)..first_sz {
+                        for fi in 0..dis_fracs.len() {
+                            let f: f64 = dis_fracs[fi]
+                            let y: Vec<f64> = base_y.clone()
+                            for gi in 0..n_grp {
+                                let st: u64 = phase.subl_offsets[od.ordering_sublattices[gi]]
+                                for c in 0..first_sz {
+                                    y[st + c] = SAMPLE_MIN_Y
+                                }
+                                y[st + c1] = 1.0 - f
+                                y[st + c2] = f
+                            }
+                            normalize_simplex_y(phase, mut y, SAMPLE_MIN_Y)
+                            push_unique_y(mut samples, mut buckets, move y)
+                        }
+
+                        let split_pts: Vec<u64> = if n_grp == 2 { [1] } else { [1, n_grp / 2] }
+                        for si in 0..split_pts.len() {
+                            let split: u64 = split_pts[si]
+                            for di in 0..asym_deltas.len() {
+                                let d: f64 = asym_deltas[di]
+                                let y_a: Vec<f64> = base_y.clone()
+                                let y_b: Vec<f64> = base_y.clone()
+                                for gi in 0..n_grp {
+                                    let st: u64 = phase.subl_offsets[od.ordering_sublattices[gi]]
+                                    for c in 0..first_sz {
+                                        y_a[st + c] = SAMPLE_MIN_Y
+                                        y_b[st + c] = SAMPLE_MIN_Y
+                                    }
+                                    if gi < split {
+                                        y_a[st + c1] = 1.0 - d
+                                        y_a[st + c2] = d
+                                        y_b[st + c1] = d
+                                        y_b[st + c2] = 1.0 - d
+                                    } else {
+                                        y_a[st + c1] = d
+                                        y_a[st + c2] = 1.0 - d
+                                        y_b[st + c1] = 1.0 - d
+                                        y_b[st + c2] = d
+                                    }
+                                }
+                                normalize_simplex_y(phase, mut y_a, SAMPLE_MIN_Y)
+                                push_unique_y(mut samples, mut buckets, move y_a)
+                                normalize_simplex_y(phase, mut y_b, SAMPLE_MIN_Y)
+                                push_unique_y(mut samples, mut buckets, move y_b)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    samples
+}
+
+/// Samples internal site-fraction configurations of `phase_idx` at `(t, p)` with density `pdens`,
+/// returning valid evaluated `SamplePoint`s with finite `gm` and non-vacancy `moles_fu > 1e-12`.
+pub fn sample_phase_points(
+    sys: ferrocal.model.CompiledSystem,
+    phase_idx: u64,
+    t: f64,
+    p: f64,
+    pdens: u64
+) -> Vec<SamplePoint> {
+    let phase_opt = sys.phases.get_view(phase_idx)
+    let .Some(phase) = phase_opt else {
+        return []
+    }
+    let n_el: u64 = sys.elements.len()
+    let min_moles: f64 = (MIN_REAL_SITE_OCCUPANCY * max_moles_per_fu(phase)).max(1.0e-12)
+    let y_samples: Vec<Vec<f64>> = generate_phase_y_samples(phase, pdens)
+
+    let out: Vec<SamplePoint> = []
+    for i in 0..y_samples.len() {
+        let (stoich_n, moles_fu) = compute_phase_stoich_and_moles(sys, phase, y_samples[i])
+        if !moles_fu.is_finite() || moles_fu <= 1.0e-12 || moles_fu < min_moles {
+            continue
+        }
+        let g_fu: f64 = ferrocal.model.eval_g_fu(sys, phase_idx, t, p, y_samples[i])
+        let gm: f64 = g_fu / moles_fu
+        if !gm.is_finite() {
+            continue
+        }
+        let x: Vec<f64> = Vec.filled(n_el, 0.0)
+        let inv_m: f64 = 1.0 / moles_fu
+        let x_ok: bool = for k in 0..n_el {
+            let xk: f64 = stoich_n[k] * inv_m
+            if !xk.is_finite() {
+                break false
+            }
+            x[k] = xk
+        } else {
+            true
+        }
+        if !x_ok {
+            continue
+        }
+        out.push(SamplePoint {
+            phase_idx: phase_idx,
+            y: y_samples[i].clone(),
+            x: move x,
+            gm: gm
+        })
+    }
+    out
+}

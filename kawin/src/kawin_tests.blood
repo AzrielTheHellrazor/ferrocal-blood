@@ -1,0 +1,652 @@
+namespace ferro_kawin
+
+priv const TEST_PI: f64 = 3.14159265358979323846
+
+priv fn kt_approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+/// Abramowitz & Stegun 7.1.26 error function approximation (max abs error < 1.5e-7).
+priv fn kt_erf_approx(x: f64) -> f64 {
+    let sign: f64 = if x < 0.0 { -1.0 } else { 1.0 }
+    let ax: f64 = x.abs()
+    let t: f64 = 1.0 / (1.0 + 0.3275911 * ax)
+    let poly: f64 = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))))
+    sign * (1.0 - poly * (-ax * ax).exp())
+}
+
+// ---------------------------------------------------------------------------
+// 1. Shape Factors & Coherency-Loss Strain Energy
+// ---------------------------------------------------------------------------
+
+test "shape factors analytic spheroids cuboidal and coherency loss strain energy" {
+    let sf_s: ShapeFactors = compute_shape_factors(.Sphere)
+    assert kt_approx_eq(sf_s.eq_radius_factor, 1.0, 1.0e-14)
+    assert kt_approx_eq(sf_s.normal_factor, 1.0, 1.0e-14)
+    assert kt_approx_eq(sf_s.kinetic_factor, 1.0, 1.0e-14)
+    assert kt_approx_eq(sf_s.volume_factor, (4.0 / 3.0) * TEST_PI, 1.0e-14)
+
+    let sf_n10: ShapeFactors = compute_shape_factors(.Needle(10.0))
+    assert sf_n10.normal_factor > 1.5
+    assert sf_n10.kinetic_factor > 1.4
+    let v_n10: f64 = (4.0 / 3.0) * TEST_PI * sf_n10.eq_radius_factor.pow(3.0)
+    assert kt_approx_eq(sf_n10.volume_factor, v_n10, 1.0e-12 * v_n10)
+
+    let sf_p10: ShapeFactors = compute_shape_factors(.Plate(10.0))
+    assert sf_p10.normal_factor > 2.0
+    assert sf_p10.kinetic_factor > 1.3
+    let v_p10: f64 = (4.0 / 3.0) * TEST_PI * sf_p10.eq_radius_factor.pow(3.0)
+    assert kt_approx_eq(sf_p10.volume_factor, v_p10, 1.0e-12 * v_p10)
+
+    let sf_cube: ShapeFactors = compute_shape_factors(.Cuboidal(1.0))
+    let expected_cube_norm: f64 = (6.0 / TEST_PI).pow(1.0 / 3.0)
+    assert kt_approx_eq(sf_cube.normal_factor, expected_cube_norm, 1.0e-12)
+    assert kt_approx_eq(sf_cube.kinetic_factor, 1.0643, 1.0e-12)
+
+    let sf_cub4: ShapeFactors = compute_shape_factors(.Cuboidal(4.0))
+    let v_cub4: f64 = (4.0 / 3.0) * TEST_PI * sf_cub4.eq_radius_factor.pow(3.0)
+    assert kt_approx_eq(sf_cub4.volume_factor, v_cub4, 1.0e-12 * v_cub4)
+
+    // Coherency-loss elastic strain energy smoothly drops across r_coherent_m.
+    let strain: StrainEnergySpec = StrainEnergySpec {
+        misfit: 0.02,
+        shear_modulus_pa: 26.0e9,
+        poisson_ratio: 0.33,
+        r_coherent_m: .Some(10.0e-9)
+    }
+    let dg_full: f64 = coherent_strain_energy(strain)
+    assert dg_full > 1.0e7
+    let dg_small: f64 = eval_strain_energy(strain, 2.0e-9)
+    let dg_mid: f64 = eval_strain_energy(strain, 10.0e-9)
+    let dg_large: f64 = eval_strain_energy(strain, 25.0e-9)
+    assert dg_small > 0.99 * dg_full
+    assert kt_approx_eq(dg_mid, 0.5 * dg_full, 1.0e-6 * dg_full)
+    assert dg_large < 1.0e-4 * dg_full
+}
+
+// ---------------------------------------------------------------------------
+// 2. Binary & Ternary CNT Nucleation Rates (Sites & gamma(T))
+// ---------------------------------------------------------------------------
+
+test "binary and ternary CNT nucleation rates heterogeneous sites and linear gamma(T)" {
+    let ie_lin: InterfacialEnergy = .LinearT { gamma_0: 0.12, dgamma_dt: -5.0e-5 }
+    let g_300: f64 = eval_interfacial_energy(ie_lin, 298.15)
+    let g_700: f64 = eval_interfacial_energy(ie_lin, 698.15)
+    assert kt_approx_eq(g_300, 0.12, 1.0e-12)
+    assert kt_approx_eq(g_700, 0.10, 1.0e-12)
+
+    // Binary CNT at 450 K.
+    let cnt_bulk: CntState = compute_cnt(
+        2500.0,
+        1.0e-5,
+        450.0,
+        0.08,
+        1.0e-17,
+        [0.75, 0.25],
+        [0.05, 0.95],
+        .Bulk,
+        .Sphere,
+        0.0,
+        10.0
+    )
+    assert kt_approx_eq(cnt_bulk.driving_force_j_m3, 2.5e8, 1.0)
+    assert cnt_bulk.critical_radius_m > 1.0e-10 && cnt_bulk.critical_radius_m < 1.0e-8
+    assert cnt_bulk.zeldovich_z > 1.0e-3 && cnt_bulk.zeldovich_z < 1.0
+    assert cnt_bulk.beta_star_s > 0.0 && cnt_bulk.beta_star_s.is_finite()
+    assert cnt_bulk.incubation_time_s > 0.0 && cnt_bulk.incubation_time_s.is_finite()
+    assert cnt_bulk.nucleation_rate_m3_s > 0.0 && cnt_bulk.nucleation_rate_m3_s.is_finite()
+
+    // Heterogeneous grain boundary site reduces G* compared to bulk.
+    let gb_site: NucleationSite = .GrainBoundaries { grain_size_m: 50.0e-6, gb_energy_j_m2: 0.08 }
+    let cnt_gb: CntState = compute_cnt(
+        2500.0,
+        1.0e-5,
+        450.0,
+        0.08,
+        1.0e-17,
+        [0.75, 0.25],
+        [0.05, 0.95],
+        gb_site,
+        .Sphere,
+        0.0,
+        10.0
+    )
+    assert cnt_gb.g_star_j < cnt_bulk.g_star_j
+    assert cnt_gb.nucleation_rate_m3_s > 0.0
+
+    // Dislocation site density scales linearly with dislocation density / b.
+    let disloc_site: NucleationSite = .Dislocations {
+        dislocation_density_m2: 1.0e14,
+        burgers_vector_m: 2.86e-10
+    }
+    let cnt_disloc: CntState = compute_cnt(
+        2500.0,
+        1.0e-5,
+        450.0,
+        0.08,
+        1.0e-17,
+        [0.75, 0.25],
+        [0.05, 0.95],
+        disloc_site,
+        .Sphere,
+        0.0,
+        10.0
+    )
+    assert cnt_disloc.nucleation_rate_m3_s > 0.0 && cnt_disloc.nucleation_rate_m3_s < cnt_bulk.nucleation_rate_m3_s
+
+    // Ternary CNT nucleation rate.
+    let cnt_tern: CntState = compute_cnt(
+        3000.0,
+        1.0e-5,
+        550.0,
+        0.10,
+        5.0e-17,
+        [0.80, 0.12, 0.08],
+        [0.10, 0.60, 0.30],
+        .Bulk,
+        .Plate(4.0),
+        0.0,
+        25.0
+    )
+    assert cnt_tern.critical_radius_m > 0.0 && cnt_tern.critical_radius_m.is_finite()
+    assert cnt_tern.nucleation_rate_m3_s > 0.0 && cnt_tern.nucleation_rate_m3_s.is_finite()
+
+    // Non-positive driving force produces zero nucleation.
+    let cnt_zero: CntState = compute_cnt(
+        -500.0,
+        1.0e-5,
+        500.0,
+        0.10,
+        1.0e-16,
+        [0.90, 0.10],
+        [0.05, 0.95],
+        .Bulk,
+        .Sphere,
+        0.0,
+        100.0
+    )
+    assert cnt_zero.nucleation_rate_m3_s == 0.0
+    assert !cnt_zero.critical_radius_m.is_finite()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Single-Precipitate KWN Nucleation -> Growth -> Coarsening + Mass Balance
+// ---------------------------------------------------------------------------
+
+test "single precipitate KWN nucleation growth coarsening with exact mass balance" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS 0.0     0.0 0.0 !
+    ELEMENT A    FCC_A1       26.9815 0.0 0.0 !
+    ELEMENT B    HCP_A3       65.38   0.0 0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :A,B: !
+    PARAMETER G(FCC_A1,A;0) 298.15 -20000.0; 3000 N !
+    PARAMETER G(FCC_A1,B;0) 298.15 -11000.0; 3000 N !
+    PARAMETER L(FCC_A1,A,B;0) 298.15 +11000.0; 3000 N !
+
+    PHASE HCP_A3 % 1 1.0 !
+    CONSTITUENT HCP_A3 :A,B: !
+    PARAMETER G(HCP_A3,A;0) 298.15 -11000.0; 3000 N !
+    PARAMETER G(HCP_A3,B;0) 298.15 -20500.0; 3000 N !
+    PARAMETER L(HCP_A3,A,B;0) 298.15 +10000.0; 3000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db, ["A", "B"], .None)?
+
+    let prec: PrecipitatePhaseSpec = PrecipitatePhaseSpec {
+        phase_name: "HCP_A3",
+        gamma: .Constant(0.055),
+        molar_volume_m3_mol: 1.0e-5,
+        shape: .Sphere,
+        site: .Bulk,
+        strain: .None,
+        diffusivity: .Constant(2.0e-17),
+        r_min_m: 1.0e-10,
+        r_max_m: 2.0e-7,
+        n_bins: 90
+    }
+    let cfg: KwnConfig = KwnConfig {
+        matrix_phase_name: "FCC_A1",
+        precipitates: [prec],
+        temperature_k: 450.0,
+        pressure_pa: ferrocal.P_STD,
+        initial_composition: [0.75, 0.25],
+        total_time_s: 2000.0,
+        initial_dt_s: 1.0e-3,
+        max_dt_s: 100.0,
+        cfl_factor: 0.4,
+        n_output_points: 60,
+        matrix_molar_volume_m3_mol: 1.0e-5,
+        solver_opts: ferrocal.solver.SolverOptions.default()
+    }
+
+    let res: KwnResult = simulate_kwn(sys, cfg)?
+    assert res.converged
+    assert res.steps_taken > 10
+    assert res.mass_balance_max_err < 1.0e-12
+    assert res.precipitates.len() == 1
+
+    let h: PrecipitateHistory = res.precipitates[0]
+    let n_pts: u64 = h.volume_fraction.len()
+    assert n_pts >= 10
+
+    let fv_end: f64 = h.volume_fraction[n_pts - 1]
+    assert fv_end > 0.05 && fv_end < 0.35
+
+    let max_n: f64 = 0.0
+    let max_r: f64 = 0.0
+    for i in 0..n_pts {
+        if h.number_density_m3[i] > max_n {
+            max_n = h.number_density_m3[i]
+        }
+        if h.mean_radius_m[i] > max_r {
+            max_r = h.mean_radius_m[i]
+        }
+    }
+    assert max_n > 1.0e15
+    assert max_r > 1.0e-9
+    // Matrix B composition depletes as HCP_A3 precipitates.
+    let xb_init: f64 = res.matrix_compositions[0][1]
+    let xb_end: f64 = res.matrix_compositions[n_pts - 1][1]
+    assert xb_end < xb_init - 0.03
+}
+
+// ---------------------------------------------------------------------------
+// 4. Multi-Precipitate Coupled KWN (2 Competing Precipitates)
+// ---------------------------------------------------------------------------
+
+test "multi precipitate coupled KWN two competing phases conserve solute exactly" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS 0.0     0.0 0.0 !
+    ELEMENT A    FCC_A1       26.9815 0.0 0.0 !
+    ELEMENT B    HCP_A3       65.38   0.0 0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :A,B: !
+    PARAMETER G(FCC_A1,A;0) 298.15 -20000.0; 3000 N !
+    PARAMETER G(FCC_A1,B;0) 298.15 -11000.0; 3000 N !
+    PARAMETER L(FCC_A1,A,B;0) 298.15 +11000.0; 3000 N !
+
+    PHASE META_B % 1 1.0 !
+    CONSTITUENT META_B :A,B: !
+    PARAMETER G(META_B,A;0) 298.15 -11500.0; 3000 N !
+    PARAMETER G(META_B,B;0) 298.15 -19200.0; 3000 N !
+    PARAMETER L(META_B,A,B;0) 298.15 +10000.0; 3000 N !
+
+    PHASE STABLE_B % 1 1.0 !
+    CONSTITUENT STABLE_B :A,B: !
+    PARAMETER G(STABLE_B,A;0) 298.15 -11000.0; 3000 N !
+    PARAMETER G(STABLE_B,B;0) 298.15 -20500.0; 3000 N !
+    PARAMETER L(STABLE_B,A,B;0) 298.15 +10000.0; 3000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db, ["A", "B"], .None)?
+
+    let meta_spec: PrecipitatePhaseSpec = PrecipitatePhaseSpec {
+        phase_name: "META_B",
+        gamma: .Constant(0.045),
+        molar_volume_m3_mol: 1.0e-5,
+        shape: .Sphere,
+        site: .Bulk,
+        strain: .None,
+        diffusivity: .Constant(2.0e-17),
+        r_min_m: 1.0e-10,
+        r_max_m: 2.0e-7,
+        n_bins: 70
+    }
+    let stable_spec: PrecipitatePhaseSpec = PrecipitatePhaseSpec {
+        phase_name: "STABLE_B",
+        gamma: .Constant(0.070),
+        molar_volume_m3_mol: 1.0e-5,
+        shape: .Sphere,
+        site: .Bulk,
+        strain: .None,
+        diffusivity: .Constant(2.0e-17),
+        r_min_m: 1.0e-10,
+        r_max_m: 2.0e-7,
+        n_bins: 70
+    }
+    let cfg: KwnConfig = KwnConfig {
+        matrix_phase_name: "FCC_A1",
+        precipitates: [meta_spec, stable_spec],
+        temperature_k: 450.0,
+        pressure_pa: ferrocal.P_STD,
+        initial_composition: [0.75, 0.25],
+        total_time_s: 1500.0,
+        initial_dt_s: 1.0e-3,
+        max_dt_s: 100.0,
+        cfl_factor: 0.4,
+        n_output_points: 50,
+        matrix_molar_volume_m3_mol: 1.0e-5,
+        solver_opts: ferrocal.solver.SolverOptions.default()
+    }
+
+    let res: KwnResult = simulate_kwn(sys, cfg)?
+    assert res.converged
+    assert res.precipitates.len() == 2
+    assert res.mass_balance_max_err < 1.0e-12
+
+    let peak_meta: f64 = 0.0
+    let peak_stable: f64 = 0.0
+    for i in 0..res.times_s.len() {
+        if res.precipitates[0].volume_fraction[i] > peak_meta {
+            peak_meta = res.precipitates[0].volume_fraction[i]
+        }
+        if res.precipitates[1].volume_fraction[i] > peak_stable {
+            peak_stable = res.precipitates[1].volume_fraction[i]
+        }
+    }
+    assert peak_meta > 1.0e-3
+    assert peak_stable > 1.0e-3
+    let total_fv_end: f64 = res.precipitates[0].volume_fraction[res.times_s.len() - 1] + res.precipitates[1].volume_fraction[res.times_s.len() - 1]
+    assert total_fv_end > 0.05 && total_fv_end < 0.35
+}
+
+// ---------------------------------------------------------------------------
+// 5. KWN Using Native TDB MQ / MF Mobility
+// ---------------------------------------------------------------------------
+
+test "KWN using native TDB MQ and MF mobility parameters" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS 0.0     0.0 0.0 !
+    ELEMENT A    FCC_A1       26.9815 0.0 0.0 !
+    ELEMENT B    HCP_A3       65.38   0.0 0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :A,B: !
+    PARAMETER G(FCC_A1,A;0) 298.15 -20000.0; 3000 N !
+    PARAMETER G(FCC_A1,B;0) 298.15 -11000.0; 3000 N !
+    PARAMETER L(FCC_A1,A,B;0) 298.15 +11000.0; 3000 N !
+    PARAMETER MQ(FCC_A1&A,A;0) 298.15 -115000.0; 3000 N !
+    PARAMETER MQ(FCC_A1&A,B;0) 298.15 -115000.0; 3000 N !
+    PARAMETER MF(FCC_A1&A,A;0) 298.15 -70.0*T; 3000 N !
+    PARAMETER MF(FCC_A1&A,B;0) 298.15 -70.0*T; 3000 N !
+    PARAMETER MQ(FCC_A1&B,A;0) 298.15 -110000.0; 3000 N !
+    PARAMETER MQ(FCC_A1&B,B;0) 298.15 -110000.0; 3000 N !
+    PARAMETER MF(FCC_A1&B,A;0) 298.15 -70.0*T; 3000 N !
+    PARAMETER MF(FCC_A1&B,B;0) 298.15 -70.0*T; 3000 N !
+
+    PHASE HCP_A3 % 1 1.0 !
+    CONSTITUENT HCP_A3 :A,B: !
+    PARAMETER G(HCP_A3,A;0) 298.15 -11000.0; 3000 N !
+    PARAMETER G(HCP_A3,B;0) 298.15 -20500.0; 3000 N !
+    PARAMETER L(HCP_A3,A,B;0) 298.15 +10000.0; 3000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db, ["A", "B"], .None)?
+
+    // Verify eval_diffusivity evaluates TDB mobility directly (not fallback).
+    let d_tdb: f64 = eval_diffusivity(.TdbMobility { fallback_d_m2_s: 1.0e-30 }, sys, 0, "B", [0.75, 0.25], 450.0, ferrocal.P_STD)
+    assert d_tdb > 1.0e-22 && d_tdb < 1.0e-12
+
+    let prec: PrecipitatePhaseSpec = PrecipitatePhaseSpec {
+        phase_name: "HCP_A3",
+        gamma: .Constant(0.055),
+        molar_volume_m3_mol: 1.0e-5,
+        shape: .Sphere,
+        site: .Bulk,
+        strain: .None,
+        diffusivity: .TdbMobility { fallback_d_m2_s: 1.0e-30 },
+        r_min_m: 1.0e-10,
+        r_max_m: 2.0e-7,
+        n_bins: 70
+    }
+    let cfg: KwnConfig = KwnConfig {
+        matrix_phase_name: "FCC_A1",
+        precipitates: [prec],
+        temperature_k: 450.0,
+        pressure_pa: ferrocal.P_STD,
+        initial_composition: [0.75, 0.25],
+        total_time_s: 1000.0,
+        initial_dt_s: 1.0e-3,
+        max_dt_s: 100.0,
+        cfl_factor: 0.4,
+        n_output_points: 40,
+        matrix_molar_volume_m3_mol: 1.0e-5,
+        solver_opts: ferrocal.solver.SolverOptions.default()
+    }
+
+    let res: KwnResult = simulate_kwn(sys, cfg)?
+    assert res.converged
+    assert res.mass_balance_max_err < 1.0e-12
+    let last_idx: u64 = res.times_s.len() - 1
+    assert res.precipitates[0].volume_fraction[last_idx] > 0.01
+}
+
+// ---------------------------------------------------------------------------
+// 6. 1D SinglePhase Diffusion Couple vs Analytical erf + Exact Mass Balance
+// ---------------------------------------------------------------------------
+
+test "1D single phase ideal diffusion couple matches analytical erf and conserves mass" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS 0.0     0.0 0.0 !
+    ELEMENT A    FCC_A1       26.9815 0.0 0.0 !
+    ELEMENT B    FCC_A1       58.6934 0.0 0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :A,B: !
+    PARAMETER G(FCC_A1,A;0) 298.15 -10000.0; 3000 N !
+    PARAMETER G(FCC_A1,B;0) 298.15 -10000.0; 3000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db, ["A", "B"], .None)?
+
+    let n_nodes: u64 = 60
+    let length_m: f64 = 1000.0e-6
+    let half_l: f64 = 0.5 * length_m
+    let dz: f64 = length_m / n_nodes.to_f64()
+    let x_left: f64 = 0.20
+    let x_right: f64 = 0.80
+
+    let init: Vec<Vec<f64>> = []
+    for i in 0..n_nodes {
+        let zc: f64 = (i.to_f64() + 0.5) * dz
+        let xb: f64 = if zc < half_l { x_left } else { x_right }
+        init.push([1.0 - xb, xb])
+    }
+
+    let d_val: f64 = 1.0e-12
+    let total_t: f64 = 1500.0
+    let cfg: DiffusionConfig = DiffusionConfig {
+        mode: .SinglePhase("FCC_A1"),
+        temperature_k: 1000.0,
+        pressure_pa: ferrocal.P_STD,
+        length_m: length_m,
+        n_nodes: n_nodes,
+        total_time_s: total_t,
+        initial_compositions: init,
+        left_bc: .ZeroFlux,
+        right_bc: .ZeroFlux,
+        diffusivity: .ConstantMatrix([d_val, d_val]),
+        cfl_factor: 0.35,
+        n_output_snapshots: 10,
+        solver_opts: ferrocal.solver.SolverOptions.default()
+    }
+
+    let res: DiffusionResult = simulate_diffusion(sys, cfg)?
+    assert res.converged
+    assert res.mass_balance_max_err < 1.0e-13
+
+    let last_snap: u64 = res.compositions.len() - 1
+    let denom: f64 = (4.0 * d_val * total_t).sqrt()
+    let max_err: f64 = 0.0
+    for i in 0..n_nodes {
+        let z_rel: f64 = res.z_m[i] - half_l
+        let exact: f64 = 0.5 * (x_left + x_right) + 0.5 * (x_right - x_left) * kt_erf_approx(z_rel / denom)
+        let err: f64 = (res.compositions[last_snap][i][1] - exact).abs()
+        if err > max_err {
+            max_err = err
+        }
+    }
+    assert max_err < 6.0e-3
+}
+
+// ---------------------------------------------------------------------------
+// 7. 1D Homogenization Diffusion: WienerUpper vs Labyrinth Across 2-Phase Region
+// ---------------------------------------------------------------------------
+
+test "1D homogenization diffusion compares WienerUpper vs Labyrinth across two phase region" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS 0.0     0.0 0.0 !
+    ELEMENT A    FCC_A1       50.0    0.0 0.0 !
+    ELEMENT B    BCC_A2       60.0    0.0 0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :A,B: !
+    PARAMETER G(FCC_A1,A;0) 298.15 -15000.0; 3000 N !
+    PARAMETER G(FCC_A1,B;0) 298.15 -8000.0; 3000 N !
+
+    PHASE BCC_A2 % 1 1.0 !
+    CONSTITUENT BCC_A2 :A,B: !
+    PARAMETER G(BCC_A2,A;0) 298.15 -8000.0; 3000 N !
+    PARAMETER G(BCC_A2,B;0) 298.15 -15000.0; 3000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db, ["A", "B"], .None)?
+
+    // Direct check of homogenization bounds ordering: WienerLower <= HS_Lower <= HS_Upper <= WienerUpper
+    // and Labyrinth < WienerUpper for a 50/50 2-phase mixture.
+    let m_wu: f64 = combine_homogenized_mobility(.WienerUpper, [0.5, 0.5], [1.0e-15, 1.0e-14])
+    let m_wl: f64 = combine_homogenized_mobility(.WienerLower, [0.5, 0.5], [1.0e-15, 1.0e-14])
+    let m_hsu: f64 = combine_homogenized_mobility(.HashinShtrikmanUpper, [0.5, 0.5], [1.0e-15, 1.0e-14])
+    let m_hsl: f64 = combine_homogenized_mobility(.HashinShtrikmanLower, [0.5, 0.5], [1.0e-15, 1.0e-14])
+    let m_lab: f64 = combine_homogenized_mobility(.Labyrinth, [0.5, 0.5], [1.0e-15, 1.0e-14])
+    assert m_wl < m_hsl && m_hsl < m_hsu && m_hsu < m_wu
+    assert m_lab < m_wu
+
+    // Run 1D Homogenization diffusion across a 2-phase region with WienerUpper vs Labyrinth.
+    let n_nodes: u64 = 16
+    let length_m: f64 = 200.0e-6
+    let init_w: Vec<Vec<f64>> = []
+    let init_l: Vec<Vec<f64>> = []
+    for i in 0..n_nodes {
+        let xb: f64 = if i < n_nodes / 2 { 0.10 } else { 0.90 }
+        init_w.push([1.0 - xb, xb])
+        init_l.push([1.0 - xb, xb])
+    }
+
+    let cfg_wu: DiffusionConfig = DiffusionConfig {
+        mode: .Homogenization(.WienerUpper),
+        temperature_k: 1000.0,
+        pressure_pa: ferrocal.P_STD,
+        length_m: length_m,
+        n_nodes: n_nodes,
+        total_time_s: 200.0,
+        initial_compositions: init_w,
+        left_bc: .ZeroFlux,
+        right_bc: .ZeroFlux,
+        diffusivity: .ConstantMatrix([2.0e-12, 2.0e-12]),
+        cfl_factor: 0.35,
+        n_output_snapshots: 5,
+        solver_opts: ferrocal.solver.SolverOptions.default()
+    }
+    let cfg_lab: DiffusionConfig = DiffusionConfig {
+        mode: .Homogenization(.Labyrinth),
+        temperature_k: 1000.0,
+        pressure_pa: ferrocal.P_STD,
+        length_m: length_m,
+        n_nodes: n_nodes,
+        total_time_s: 200.0,
+        initial_compositions: init_l,
+        left_bc: .ZeroFlux,
+        right_bc: .ZeroFlux,
+        diffusivity: .ConstantMatrix([2.0e-12, 2.0e-12]),
+        cfl_factor: 0.35,
+        n_output_snapshots: 5,
+        solver_opts: ferrocal.solver.SolverOptions.default()
+    }
+
+    let res_wu: DiffusionResult = simulate_diffusion(sys, cfg_wu)?
+    let res_lab: DiffusionResult = simulate_diffusion(sys, cfg_lab)?
+
+    assert res_wu.converged
+    assert res_lab.converged
+    assert res_wu.mass_balance_max_err < 1.0e-12
+    assert res_lab.mass_balance_max_err < 1.0e-12
+
+    // WienerUpper has higher effective diffusivity in 2-phase cells than Labyrinth,
+    // so solute transport across the midpoint is strictly larger in WienerUpper.
+    let last_wu: u64 = res_wu.compositions.len() - 1
+    let last_lab: u64 = res_lab.compositions.len() - 1
+    let uptake_wu: f64 = 0.0
+    let uptake_lab: f64 = 0.0
+    for i in 0..(n_nodes / 2) {
+        uptake_wu += res_wu.compositions[last_wu][i][1] - 0.10
+        uptake_lab += res_lab.compositions[last_lab][i][1] - 0.10
+    }
+    assert uptake_wu > 0.0
+    assert uptake_lab > 0.0
+    assert uptake_wu >= uptake_lab
+}
+
+// ---------------------------------------------------------------------------
+// 8. 1D Diffusion with FixedComposition Boundary Condition (Carburizing)
+// ---------------------------------------------------------------------------
+
+test "1D diffusion with FixedComposition boundary condition produces monotonic uptake" {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS 0.0     0.0 0.0 !
+    ELEMENT A    FCC_A1       55.845  0.0 0.0 !
+    ELEMENT B    FCC_A1       12.011  0.0 0.0 !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :A,B: !
+    PARAMETER G(FCC_A1,A;0) 298.15 -10000.0; 3000 N !
+    PARAMETER G(FCC_A1,B;0) 298.15 -10000.0; 3000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    let sys: ferrocal.model.CompiledSystem = ferrocal.model.compile_system(db, ["A", "B"], .None)?
+
+    let n_nodes: u64 = 30
+    let init: Vec<Vec<f64>> = []
+    for _ in 0..n_nodes {
+        init.push([0.95, 0.05])
+    }
+
+    let cfg: DiffusionConfig = DiffusionConfig {
+        mode: .SinglePhase("FCC_A1"),
+        temperature_k: 1000.0,
+        pressure_pa: ferrocal.P_STD,
+        length_m: 200.0e-6,
+        n_nodes: n_nodes,
+        total_time_s: 1500.0,
+        initial_compositions: init,
+        left_bc: .FixedComposition([0.50, 0.50]),
+        right_bc: .ZeroFlux,
+        diffusivity: .ConstantMatrix([1.0e-12, 1.0e-12]),
+        cfl_factor: 0.35,
+        n_output_snapshots: 12,
+        solver_opts: ferrocal.solver.SolverOptions.default()
+    }
+
+    let res: DiffusionResult = simulate_diffusion(sys, cfg)?
+    assert res.converged
+
+    // Total solute B in domain must increase monotonically over snapshots.
+    let prev_total: f64 = 0.0
+    for s in 0..res.compositions.len() {
+        let cur_total: f64 = 0.0
+        for i in 0..n_nodes {
+            cur_total += res.compositions[s][i][1]
+        }
+        if s > 0 {
+            assert cur_total >= prev_total - 1.0e-12
+        }
+        prev_total = cur_total
+    }
+
+    // Final profile must decay monotonically from left boundary into interior.
+    let last_s: u64 = res.compositions.len() - 1
+    assert res.compositions[last_s][0][1] > 0.40
+    assert res.compositions[last_s][0][1] > res.compositions[last_s][n_nodes - 1][1]
+    for i in 0..(n_nodes - 1) {
+        assert res.compositions[last_s][i][1] >= res.compositions[last_s][i + 1][1] - 1.0e-12
+    }
+}

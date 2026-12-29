@@ -1,0 +1,1779 @@
+namespace ferro_scheil
+
+// ---------------------------------------------------------------------------
+// Internal Scalar & Collection Helpers
+// ---------------------------------------------------------------------------
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn is_nan_f64(x: f64) -> bool {
+    x != x
+}
+
+// ---------------------------------------------------------------------------
+// Back-Diffusion Formulas & Public Math Functions
+// ---------------------------------------------------------------------------
+
+/// Analytical geometry formula converting a dimensionless Fourier number `alpha`
+/// into the effective back-diffusion fraction `beta in [0, 1]`.
+@derive(Copy)
+pub enum BackDiffusionGeometry {
+    /// Brody-Flemings (1966): `beta = clamp(2 * alpha, 0, 1)`.
+    BrodyFlemings
+    /// Clyne-Kurz (1981): `omega = alpha * (1 - exp(-1/alpha)) - 0.5 * exp(-1/(2*alpha))`.
+    ClyneKurz
+    /// Ohnaka (1986) plate dendrite model: `beta = 2 * alpha / (1 + 2 * alpha)`.
+    OhnakaPlate
+    /// Ohnaka (1986) columnar dendrite model: `beta = 4 * alpha / (1 + 4 * alpha)`.
+    OhnakaColumnar
+}
+
+/// Evaluates `beta in [0.0, 1.0]` for the given Fourier number `alpha`.
+pub fn BackDiffusionGeometry.beta_for_alpha(g: BackDiffusionGeometry, alpha: f64) -> f64 {
+    match g {
+        .BrodyFlemings => brody_flemings_beta(alpha)
+        .ClyneKurz => clyne_kurz_beta(alpha)
+        .OhnakaPlate => ohnaka_plate_beta(alpha)
+        .OhnakaColumnar => ohnaka_columnar_beta(alpha)
+    }
+}
+
+/// Computes Brody-Flemings (1966) back-diffusion parameter `beta = clamp(2 * alpha, 0, 1)`.
+pub fn brody_flemings_beta(alpha: f64) -> f64 {
+    if is_nan_f64(alpha) || alpha <= 0.0 {
+        return 0.0
+    }
+    if !alpha.is_finite() {
+        return 1.0
+    }
+    clamp_f64(2.0 * alpha, 0.0, 1.0)
+}
+
+/// Computes Clyne-Kurz (1981) back-diffusion parameter `beta = clamp(2 * omega, 0, 1)`
+/// where `omega = alpha * (1 - exp(-1/alpha)) - 0.5 * exp(-1/(2*alpha))`.
+pub fn clyne_kurz_beta(alpha: f64) -> f64 {
+    if is_nan_f64(alpha) || alpha <= 0.0 {
+        return 0.0
+    }
+    if !alpha.is_finite() {
+        return 1.0
+    }
+    let u: f64 = 1.0 / alpha
+    let omega: f64 = if u < 1.0e-4 {
+        0.5 - 0.25 * u + (5.0 / 48.0) * u * u - (1.0 / 32.0) * u * u * u
+    } else if u > 700.0 {
+        alpha - 0.5 * (-0.5 * u).exp()
+    } else {
+        alpha * (1.0 - (-u).exp()) - 0.5 * (-0.5 * u).exp()
+    }
+    clamp_f64(2.0 * omega, 0.0, 1.0)
+}
+
+priv fn ohnaka_beta_coeff(coeff: f64, alpha: f64) -> f64 {
+    if is_nan_f64(alpha) || alpha <= 0.0 {
+        return 0.0
+    }
+    if !alpha.is_finite() {
+        return 1.0
+    }
+    let ca: f64 = coeff * alpha
+    if !ca.is_finite() {
+        return 1.0
+    }
+    clamp_f64(ca / (1.0 + ca), 0.0, 1.0)
+}
+
+/// Computes Ohnaka (1986) plate dendrite back-diffusion parameter `beta = 2 * alpha / (1 + 2 * alpha)`.
+pub fn ohnaka_plate_beta(alpha: f64) -> f64 {
+    ohnaka_beta_coeff(2.0, alpha)
+}
+
+/// Computes Ohnaka (1986) columnar dendrite back-diffusion parameter `beta = 4 * alpha / (1 + 4 * alpha)`.
+pub fn ohnaka_columnar_beta(alpha: f64) -> f64 {
+    ohnaka_beta_coeff(4.0, alpha)
+}
+
+/// Computes Arrhenius solid-state diffusivity `D(T) = d0_m2_s * exp(-q_j_mol / (R_GAS * T))` [m^2 / s].
+pub fn arrhenius_diffusivity(d0_m2_s: f64, q_j_mol: f64, temperature: f64) -> f64 {
+    if !d0_m2_s.is_finite()
+        || !q_j_mol.is_finite()
+        || !temperature.is_finite()
+        || d0_m2_s <= 0.0
+        || temperature <= 0.0
+    {
+        return 0.0
+    }
+    let exponent: f64 = -q_j_mol / (ferrocal.R_GAS * temperature)
+    if exponent < -700.0 {
+        0.0
+    } else {
+        d0_m2_s * exponent.exp()
+    }
+}
+
+/// Computes the dimensionless Fourier back-diffusion number:
+/// `alpha = 4 * D_s * (delta_t / cooling_rate) / lambda_m^2`.
+pub fn fourier_alpha(d_solid: f64, delta_t: f64, cooling_rate: f64, lambda_m: f64) -> f64 {
+    if !d_solid.is_finite() || !delta_t.is_finite() || d_solid <= 0.0 || delta_t <= 0.0 {
+        return 0.0
+    }
+    if !cooling_rate.is_finite() || !lambda_m.is_finite() || cooling_rate <= 0.0 || lambda_m <= 0.0 {
+        return std.f64.INFINITY
+    }
+    let t_f: f64 = delta_t / cooling_rate
+    4.0 * d_solid * t_f / (lambda_m * lambda_m)
+}
+
+// ---------------------------------------------------------------------------
+// Solidification Model Types
+// ---------------------------------------------------------------------------
+
+/// Per-solute Arrhenius back-diffusion parameters for `BackDiffusionModel.PerSolute`.
+@derive(Copy)
+pub struct SoluteBackDiffusion {
+    pub comp_idx: u64
+    pub d0_m2_s: f64
+    pub q_j_mol: f64
+    pub lambda_m: f64
+    pub cooling_rate_k_s: f64
+}
+
+pub fn SoluteBackDiffusion.new(
+    comp_idx: u64,
+    d0_m2_s: f64,
+    q_j_mol: f64,
+    lambda_m: f64,
+    cooling_rate_k_s: f64
+) -> SoluteBackDiffusion {
+    SoluteBackDiffusion {
+        comp_idx: comp_idx,
+        d0_m2_s: d0_m2_s,
+        q_j_mol: q_j_mol,
+        lambda_m: lambda_m,
+        cooling_rate_k_s: cooling_rate_k_s
+    }
+}
+
+/// Back-diffusion closure controlling solid-state solute diffusion during solidification.
+pub enum BackDiffusionModel {
+    /// Exact Gulliver-Scheil (`beta = 0.0`): zero solid-state diffusion.
+    GulliverScheil
+    /// Exact Equilibrium / Lever Rule (`beta = 1.0`): infinite solid-state diffusion.
+    Equilibrium
+    /// Brody-Flemings (1966) with constant Fourier number `alpha`.
+    BrodyFlemings(f64)
+    /// Clyne-Kurz (1981) with constant Fourier number `alpha`.
+    ClyneKurz(f64)
+    /// Ohnaka (1986) plate dendrite model with constant Fourier number `alpha`.
+    OhnakaPlate(f64)
+    /// Ohnaka (1986) columnar dendrite model with constant Fourier number `alpha`.
+    OhnakaColumnar(f64)
+    /// Dynamic Arrhenius Clyne-Kurz integrating `D(T) = d0 * exp(-Q / (R * T))`.
+    DynamicClyneKurz {
+        d0_m2_s: f64
+        q_j_mol: f64
+        lambda_m: f64
+        cooling_rate_k_s: f64
+    }
+    /// Dynamic Arrhenius Ohnaka plate model integrating `D(T)`.
+    DynamicOhnakaPlate {
+        d0_m2_s: f64
+        q_j_mol: f64
+        lambda_m: f64
+        cooling_rate_k_s: f64
+    }
+    /// Dynamic Arrhenius Ohnaka columnar model integrating `D(T)`.
+    DynamicOhnakaColumnar {
+        d0_m2_s: f64
+        q_j_mol: f64
+        lambda_m: f64
+        cooling_rate_k_s: f64
+    }
+    /// Independent per-solute Arrhenius back-diffusion for each specified component index.
+    PerSolute {
+        solutes: Vec<SoluteBackDiffusion>
+        geometry: BackDiffusionGeometry
+    }
+    /// TDB atomic-mobility back-diffusion computing `D_i(T) = R * T * M_i(T, P, y)`
+    /// directly from compiled TDB `MQ`/`MF`/`DQ` parameters.
+    TdbMobility {
+        lambda_m: f64
+        cooling_rate_k_s: f64
+        geometry: BackDiffusionGeometry
+        fallback_d_m2_s: f64
+    }
+}
+
+/// Returns `true` when this model integrates temperature-dependent diffusivity along cooling.
+pub fn BackDiffusionModel.is_dynamic(m: BackDiffusionModel) -> bool {
+    match m {
+        .DynamicClyneKurz { d0_m2_s: _, q_j_mol: _, lambda_m: _, cooling_rate_k_s: _ } => true
+        .DynamicOhnakaPlate { d0_m2_s: _, q_j_mol: _, lambda_m: _, cooling_rate_k_s: _ } => true
+        .DynamicOhnakaColumnar { d0_m2_s: _, q_j_mol: _, lambda_m: _, cooling_rate_k_s: _ } => true
+        .PerSolute { solutes: _, geometry: _ } => true
+        .TdbMobility { lambda_m: _, cooling_rate_k_s: _, geometry: _, fallback_d_m2_s: _ } => true
+        _ => false
+    }
+}
+
+/// Returns `true` when each element carries its own back-diffusion parameter `beta_i`.
+pub fn BackDiffusionModel.is_per_solute(m: BackDiffusionModel) -> bool {
+    match m {
+        .PerSolute { solutes: _, geometry: _ } => true
+        .TdbMobility { lambda_m: _, cooling_rate_k_s: _, geometry: _, fallback_d_m2_s: _ } => true
+        _ => false
+    }
+}
+
+/// Evaluates static or initial `beta in [0.0, 1.0]`.
+pub fn BackDiffusionModel.beta(m: BackDiffusionModel) -> f64 {
+    match m {
+        .GulliverScheil => 0.0
+        .Equilibrium => 1.0
+        .BrodyFlemings(alpha) => brody_flemings_beta(alpha)
+        .ClyneKurz(alpha) => clyne_kurz_beta(alpha)
+        .OhnakaPlate(alpha) => ohnaka_plate_beta(alpha)
+        .OhnakaColumnar(alpha) => ohnaka_columnar_beta(alpha)
+        _ => 0.0
+    }
+}
+
+/// Evaluates `beta in [0.0, 1.0]` for a cumulative Fourier number `alpha_cum`.
+pub fn BackDiffusionModel.beta_for_alpha(m: BackDiffusionModel, alpha_cum: f64) -> f64 {
+    match m {
+        .DynamicClyneKurz { d0_m2_s: _, q_j_mol: _, lambda_m: _, cooling_rate_k_s: _ } => {
+            clyne_kurz_beta(alpha_cum)
+        }
+        .DynamicOhnakaPlate { d0_m2_s: _, q_j_mol: _, lambda_m: _, cooling_rate_k_s: _ } => {
+            ohnaka_plate_beta(alpha_cum)
+        }
+        .DynamicOhnakaColumnar { d0_m2_s: _, q_j_mol: _, lambda_m: _, cooling_rate_k_s: _ } => {
+            ohnaka_columnar_beta(alpha_cum)
+        }
+        .TdbMobility { lambda_m: _, cooling_rate_k_s: _, geometry, fallback_d_m2_s: _ } => {
+            geometry.beta_for_alpha(alpha_cum)
+        }
+        .PerSolute { solutes: _, geometry } => geometry.beta_for_alpha(alpha_cum)
+        _ => m.beta()
+    }
+}
+
+/// Computes the incremental Fourier number `d_alpha` for a step `dt_step` centered at `t_mid`.
+pub fn BackDiffusionModel.delta_alpha(m: BackDiffusionModel, t_mid: f64, dt_step: f64) -> f64 {
+    match m {
+        .DynamicClyneKurz { d0_m2_s, q_j_mol, lambda_m, cooling_rate_k_s } => {
+            let d_t: f64 = arrhenius_diffusivity(d0_m2_s, q_j_mol, t_mid)
+            fourier_alpha(d_t, dt_step, cooling_rate_k_s, lambda_m)
+        }
+        .DynamicOhnakaPlate { d0_m2_s, q_j_mol, lambda_m, cooling_rate_k_s } => {
+            let d_t: f64 = arrhenius_diffusivity(d0_m2_s, q_j_mol, t_mid)
+            fourier_alpha(d_t, dt_step, cooling_rate_k_s, lambda_m)
+        }
+        .DynamicOhnakaColumnar { d0_m2_s, q_j_mol, lambda_m, cooling_rate_k_s } => {
+            let d_t: f64 = arrhenius_diffusivity(d0_m2_s, q_j_mol, t_mid)
+            fourier_alpha(d_t, dt_step, cooling_rate_k_s, lambda_m)
+        }
+        _ => 0.0
+    }
+}
+
+/// Canonical method name string stored on `ScheilResult`.
+pub fn BackDiffusionModel.method_name(m: BackDiffusionModel) -> str {
+    match m {
+        .GulliverScheil => "scheil"
+        .Equilibrium => "equilibrium"
+        .BrodyFlemings(_) => "brody-flemings"
+        .ClyneKurz(_) => "clyne-kurz"
+        .OhnakaPlate(_) => "ohnaka-plate"
+        .OhnakaColumnar(_) => "ohnaka-columnar"
+        .DynamicClyneKurz { d0_m2_s: _, q_j_mol: _, lambda_m: _, cooling_rate_k_s: _ } => {
+            "dynamic-clyne-kurz"
+        }
+        .DynamicOhnakaPlate { d0_m2_s: _, q_j_mol: _, lambda_m: _, cooling_rate_k_s: _ } => {
+            "dynamic-ohnaka-plate"
+        }
+        .DynamicOhnakaColumnar { d0_m2_s: _, q_j_mol: _, lambda_m: _, cooling_rate_k_s: _ } => {
+            "dynamic-ohnaka-columnar"
+        }
+        .PerSolute { solutes: _, geometry: _ } => "per-solute"
+        .TdbMobility { lambda_m: _, cooling_rate_k_s: _, geometry, fallback_d_m2_s: _ } => {
+            match geometry {
+                .BrodyFlemings => "tdb-brody-flemings"
+                .ClyneKurz => "tdb-clyne-kurz"
+                .OhnakaPlate => "tdb-ohnaka-plate"
+                .OhnakaColumnar => "tdb-ohnaka-columnar"
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration & Output Data Structures
+// ---------------------------------------------------------------------------
+
+/// Configuration for a solidification simulation.
+pub struct ScheilConfig {
+    pub liquid_phase: str
+    pub start_t: Option<f64>
+    pub min_t: f64
+    pub step_t: f64
+    pub pressure: f64
+    pub stop_fraction_liquid: f64
+    pub invariant_tol_k: f64
+    pub model: BackDiffusionModel
+    pub solver_opts: ferrocal.solver.SolverOptions
+}
+
+/// Creates a default `ScheilConfig` using Gulliver-Scheil at standard pressure.
+pub fn ScheilConfig.default(liquid_phase: str, min_t: f64, step_t: f64) -> ScheilConfig {
+    ScheilConfig {
+        liquid_phase: liquid_phase.clone(),
+        start_t: .None,
+        min_t: min_t,
+        step_t: step_t,
+        pressure: ferrocal.P_STD,
+        stop_fraction_liquid: 1.0e-4,
+        invariant_tol_k: 1.0e-4,
+        model: .GulliverScheil,
+        solver_opts: ferrocal.solver.SolverOptions.default()
+    }
+}
+
+/// Cumulative solid phase inventory at a single solidification step.
+pub struct PhaseSolidAmount {
+    pub phase_idx: u64
+    pub phase_name: str
+    pub fraction: f64
+    pub composition: Vec<f64>
+    pub enthalpy: f64
+}
+
+/// Per-phase cumulative solid fraction trajectory aligned with `ScheilResult.temperatures`.
+pub struct PhaseSolidHistory {
+    pub phase_name: str
+    pub amounts: Vec<f64>
+}
+
+/// One temperature step along a solidification path.
+pub struct ScheilStep {
+    pub temperature: f64
+    pub fraction_liquid: f64
+    pub fraction_solid: f64
+    pub x_liquid: Vec<f64>
+    pub solid_phases: Vec<PhaseSolidAmount>
+    pub enthalpy: f64
+}
+
+/// Complete output of a solidification simulation.
+pub struct ScheilResult {
+    pub elements: Vec<str>
+    pub liquid_phase: str
+    pub method: str
+    pub beta: f64
+    pub solute_betas: Vec<f64>
+    pub steps: Vec<ScheilStep>
+    pub temperatures: Vec<f64>
+    pub fraction_liquid: Vec<f64>
+    pub fraction_solid: Vec<f64>
+    pub x_liquid: Vec<Vec<f64>>
+    pub hm_cumulative: Vec<f64>
+    pub phase_amounts: Vec<PhaseSolidHistory>
+    pub t_liquidus: f64
+    pub t_solidus: f64
+    pub freezing_range: f64
+    pub latent_heat_j_mol: f64
+    pub eutectic_fraction: f64
+    pub invariant_temperature: Option<f64>
+    pub converged: bool
+    pub message: Option<str>
+}
+
+/// Summary and full trajectory for one alloy in a batch screening run.
+pub struct AlloyScreenResult {
+    pub composition: Vec<f64>
+    pub t_liquidus: f64
+    pub t_solidus: f64
+    pub freezing_range: f64
+    pub latent_heat_j_mol: f64
+    pub eutectic_fraction: f64
+    pub kou_index: f64
+    pub clyne_davies_csc: f64
+    pub converged: bool
+    pub result: ScheilResult
+}
+
+// ---------------------------------------------------------------------------
+// Internal Partitioned Equilibrium & Pool State
+// ---------------------------------------------------------------------------
+
+priv struct PhaseStepAgg {
+    phase_idx: u64
+    phase_name: str
+    np: f64
+    x: Vec<f64>
+    y: Vec<f64>
+    hm: f64
+}
+
+priv struct PartitionedEq {
+    f_liq_eq: f64
+    x_liq_eq: Vec<f64>
+    h_liq_eq: f64
+    solids: Vec<PhaseStepAgg>
+}
+
+priv struct PoolState {
+    f_liq: f64
+    x_liq: Vec<f64>
+    h_liq: f64
+    solids: Vec<PhaseSolidAmount>
+}
+
+priv fn find_solid_amount_idx(solids: Vec<PhaseSolidAmount>, name: str) -> Option<u64> {
+    for i in 0..solids.len() {
+        if solids[i].phase_name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_step_agg_idx(solids: Vec<PhaseStepAgg>, name: str) -> Option<u64> {
+    for i in 0..solids.len() {
+        if solids[i].phase_name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn clone_solid_amounts(xs: Vec<PhaseSolidAmount>) -> Vec<PhaseSolidAmount> {
+    let out: Vec<PhaseSolidAmount> = []
+    for i in 0..xs.len() {
+        out.push(PhaseSolidAmount {
+            phase_idx: xs[i].phase_idx,
+            phase_name: xs[i].phase_name.clone(),
+            fraction: xs[i].fraction,
+            composition: xs[i].composition.clone(),
+            enthalpy: xs[i].enthalpy
+        })
+    }
+    out
+}
+
+priv fn collect_sorted_unique_names(
+    prev_solids: Vec<PhaseSolidAmount>,
+    eq_solids: Vec<PhaseStepAgg>
+) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..prev_solids.len() {
+        let nm: str = prev_solids[i].phase_name.clone()
+        let exists: bool = for j in 0..names.len() {
+            if names[j] == nm { break true }
+        } else {
+            false
+        }
+        if !exists {
+            names.push(nm)
+        }
+    }
+    for i in 0..eq_solids.len() {
+        let nm: str = eq_solids[i].phase_name.clone()
+        let exists: bool = for j in 0..names.len() {
+            if names[j] == nm { break true }
+        } else {
+            false
+        }
+        if !exists {
+            names.push(nm)
+        }
+    }
+    // Insertion sort lexicographically for deterministic ordering.
+    for i in 1..names.len() {
+        let key: str = names[i].clone()
+        let j: u64 = i
+        while j > 0 && names[j - 1] > key {
+            names[j] = names[j - 1].clone()
+            j -= 1
+        }
+        names[j] = key
+    }
+    names
+}
+
+priv fn PoolState.new(initial_x: Vec<f64>, initial_h_liq: f64) -> PoolState {
+    PoolState {
+        f_liq: 1.0,
+        x_liq: initial_x.clone(),
+        h_liq: initial_h_liq,
+        solids: []
+    }
+}
+
+priv fn PoolState.compute_active_pool(state: PoolState, beta: f64, x0: Vec<f64>) -> (f64, Vec<f64>) {
+    if beta >= 1.0 - 1.0e-15 {
+        return (1.0, x0.clone())
+    }
+    let n_elem: u64 = x0.len()
+    let f_solid_prev: f64 = 0.0
+    for i in 0..state.solids.len() {
+        f_solid_prev += state.solids[i].fraction
+    }
+    let f_act: f64 = clamp_f64(state.f_liq + beta * f_solid_prev, 0.0, 1.0)
+    if f_act <= 0.0 {
+        return (0.0, state.x_liq.clone())
+    }
+    let x_act: Vec<f64> = Vec.filled(n_elem, 0.0)
+    let sum_x: f64 = 0.0
+    for k in 0..n_elem {
+        let numer: f64 = state.f_liq * state.x_liq[k]
+        if beta > 0.0 {
+            for i in 0..state.solids.len() {
+                let fp: f64 = state.solids[i].fraction
+                if fp > 0.0 {
+                    numer += beta * fp * state.solids[i].composition[k]
+                }
+            }
+        }
+        let val: f64 = max_f64(numer / f_act, 0.0)
+        x_act[k] = val
+        sum_x += val
+    }
+    if sum_x > 0.0 {
+        for k in 0..n_elem {
+            x_act[k] = x_act[k] / sum_x
+        }
+    }
+    (f_act, x_act)
+}
+
+priv fn PoolState.apply_update(
+    state: PoolState,
+    temperature: f64,
+    beta: f64,
+    f_act: f64,
+    part: PartitionedEq,
+    n_elem: u64,
+    force_solid: bool
+) -> (PoolState, ScheilStep) {
+    let one_minus_beta: f64 = 1.0 - beta
+    let f_liq_new: f64 = if force_solid {
+        0.0
+    } else {
+        clamp_f64(f_act * part.f_liq_eq, 0.0, 1.0)
+    }
+    let x_liq_new: Vec<f64> = if !force_solid && part.f_liq_eq > 0.0 {
+        part.x_liq_eq.clone()
+    } else {
+        state.x_liq.clone()
+    }
+    let h_liq_new: f64 = if !force_solid && part.f_liq_eq > 0.0 {
+        part.h_liq_eq
+    } else {
+        state.h_liq
+    }
+
+    let all_names: Vec<str> = collect_sorted_unique_names(state.solids, part.solids)
+    let eq_solid_sum: f64 = 0.0
+    for i in 0..part.solids.len() {
+        eq_solid_sum += part.solids[i].np
+    }
+    let solid_scale: f64 = if force_solid && eq_solid_sum > 1.0e-15 {
+        1.0 / eq_solid_sum
+    } else {
+        1.0
+    }
+
+    let new_solids: Vec<PhaseSolidAmount> = []
+    let solid_sum: f64 = 0.0
+
+    for ni in 0..all_names.len() {
+        let pname: str = all_names[ni].clone()
+        let old_idx: Option<u64> = find_solid_amount_idx(state.solids, pname)
+        let eq_idx: Option<u64> = find_step_agg_idx(part.solids, pname)
+
+        let fp_old: f64 = match old_idx {
+            .Some(idx) => state.solids[idx].fraction
+            .None => 0.0
+        }
+        let frozen_mass: f64 = one_minus_beta * fp_old
+        let eq_mass: f64 = match eq_idx {
+            .Some(idx) => f_act * part.solids[idx].np * solid_scale
+            .None => 0.0
+        }
+        let fp_new: f64 = frozen_mass + eq_mass
+
+        if fp_new > 1.0e-15 {
+            let phase_idx: u64 = match eq_idx {
+                .Some(idx) => part.solids[idx].phase_idx
+                .None => match old_idx {
+                    .Some(idx) => state.solids[idx].phase_idx
+                    .None => 0
+                }
+            }
+            let x_acc: Vec<f64> = Vec.filled(n_elem, 0.0)
+            let h_acc: f64 = 0.0
+            if frozen_mass > 0.0 {
+                if old_idx is .Some(idx) {
+                    for k in 0..n_elem {
+                        x_acc[k] += frozen_mass * state.solids[idx].composition[k]
+                    }
+                    h_acc += frozen_mass * state.solids[idx].enthalpy
+                }
+            }
+            if eq_mass > 0.0 {
+                if eq_idx is .Some(idx) {
+                    for k in 0..n_elem {
+                        x_acc[k] += eq_mass * part.solids[idx].x[k]
+                    }
+                    h_acc += eq_mass * part.solids[idx].hm
+                }
+            }
+            for k in 0..n_elem {
+                x_acc[k] = x_acc[k] / fp_new
+            }
+            h_acc = h_acc / fp_new
+            new_solids.push(PhaseSolidAmount {
+                phase_idx: phase_idx,
+                phase_name: pname,
+                fraction: fp_new,
+                composition: x_acc,
+                enthalpy: h_acc
+            })
+            solid_sum += fp_new
+        }
+    }
+
+    let total_mass: f64 = f_liq_new + solid_sum
+    let f_liq_out: f64 = if total_mass > 0.0 && !force_solid {
+        clamp_f64(f_liq_new / total_mass, 0.0, 1.0)
+    } else {
+        f_liq_new
+    }
+
+    let total_h: f64 = f_liq_out * h_liq_new
+    for i in 0..new_solids.len() {
+        total_h += new_solids[i].fraction * new_solids[i].enthalpy
+    }
+
+    let next_state: PoolState = PoolState {
+        f_liq: f_liq_out,
+        x_liq: x_liq_new.clone(),
+        h_liq: h_liq_new,
+        solids: clone_solid_amounts(new_solids)
+    }
+    let step: ScheilStep = ScheilStep {
+        temperature: temperature,
+        fraction_liquid: f_liq_out,
+        fraction_solid: clamp_f64(1.0 - f_liq_out, 0.0, 1.0),
+        x_liquid: x_liq_new,
+        solid_phases: new_solids,
+        enthalpy: total_h
+    }
+    (next_state, step)
+}
+
+priv fn PoolState.apply_per_solute_update(
+    state: PoolState,
+    temperature: f64,
+    betas: Vec<f64>,
+    part: PartitionedEq,
+    n_elem: u64,
+    force_solid: bool
+) -> (PoolState, ScheilStep) {
+    let f_liq_old: f64 = state.f_liq
+    let eq_solid_sum: f64 = 0.0
+    for i in 0..part.solids.len() {
+        eq_solid_sum += part.solids[i].np
+    }
+    let solid_scale: f64 = if force_solid && eq_solid_sum > 1.0e-15 {
+        1.0 / eq_solid_sum
+    } else {
+        1.0
+    }
+    let all_names: Vec<str> = collect_sorted_unique_names(state.solids, part.solids)
+    let n_phases: u64 = all_names.len()
+
+    // Exact atomic dump at solidus / invariant arrest.
+    if force_solid {
+        let new_solids: Vec<PhaseSolidAmount> = []
+        let total_h: f64 = 0.0
+        for ni in 0..n_phases {
+            let pname: str = all_names[ni].clone()
+            let old_idx: Option<u64> = find_solid_amount_idx(state.solids, pname)
+            let eq_idx: Option<u64> = find_step_agg_idx(part.solids, pname)
+            let fp_old: f64 = match old_idx {
+                .Some(idx) => state.solids[idx].fraction
+                .None => 0.0
+            }
+            let eq_mass: f64 = match eq_idx {
+                .Some(idx) => f_liq_old * part.solids[idx].np * solid_scale
+                .None => 0.0
+            }
+            let n_p: Vec<f64> = Vec.filled(n_elem, 0.0)
+            let h_acc: f64 = 0.0
+            if fp_old > 0.0 {
+                if old_idx is .Some(idx) {
+                    for k in 0..n_elem {
+                        n_p[k] += fp_old * max_f64(state.solids[idx].composition[k], 0.0)
+                    }
+                    h_acc += fp_old * state.solids[idx].enthalpy
+                }
+            }
+            if eq_mass > 0.0 {
+                if eq_idx is .Some(idx) {
+                    for k in 0..n_elem {
+                        n_p[k] += eq_mass * max_f64(part.solids[idx].x[k], 0.0)
+                    }
+                    h_acc += eq_mass * part.solids[idx].hm
+                }
+            }
+            let fp_new: f64 = 0.0
+            for k in 0..n_elem {
+                fp_new += n_p[k]
+            }
+            if fp_new > 1.0e-15 {
+                for k in 0..n_elem {
+                    n_p[k] = n_p[k] / fp_new
+                }
+                let phase_idx: u64 = match eq_idx {
+                    .Some(idx) => part.solids[idx].phase_idx
+                    .None => match old_idx {
+                        .Some(idx) => state.solids[idx].phase_idx
+                        .None => 0
+                    }
+                }
+                let h_mean: f64 = h_acc / fp_new
+                new_solids.push(PhaseSolidAmount {
+                    phase_idx: phase_idx,
+                    phase_name: pname,
+                    fraction: fp_new,
+                    composition: n_p,
+                    enthalpy: h_mean
+                })
+                total_h += fp_new * h_mean
+            }
+        }
+        let next_state: PoolState = PoolState {
+            f_liq: 0.0,
+            x_liq: state.x_liq.clone(),
+            h_liq: state.h_liq,
+            solids: clone_solid_amounts(new_solids)
+        }
+        let step: ScheilStep = ScheilStep {
+            temperature: temperature,
+            fraction_liquid: 0.0,
+            fraction_solid: 1.0,
+            x_liquid: state.x_liq.clone(),
+            solid_phases: new_solids,
+            enthalpy: total_h
+        }
+        return (next_state, step)
+    }
+
+    // Exact element-wise back-diffusion mass balance.
+    let f_liq_raw: f64 = clamp_f64(f_liq_old * part.f_liq_eq, 0.0, 1.0)
+    let n_liq: Vec<f64> = Vec.filled(n_elem, 0.0)
+    let n_solid: Vec<Vec<f64>> = []
+    for _ in 0..n_phases {
+        n_solid.push(Vec.filled(n_elem, 0.0))
+    }
+
+    for k in 0..n_elem {
+        let beta_k: f64 = if k < betas.len() {
+            clamp_f64(betas[k], 0.0, 1.0)
+        } else {
+            0.0
+        }
+        let x_l_eq_k: f64 = max_f64(part.x_liq_eq[k], 0.0)
+        let can_partition: bool = x_l_eq_k > 1.0e-12 && f_liq_raw > 0.0
+
+        if !can_partition {
+            n_liq[k] = f_liq_raw * x_l_eq_k
+            for ni in 0..n_phases {
+                let pname: str = all_names[ni]
+                let old_idx: Option<u64> = find_solid_amount_idx(state.solids, pname)
+                let eq_idx: Option<u64> = find_step_agg_idx(part.solids, pname)
+                let fp_old: f64 = match old_idx {
+                    .Some(idx) => state.solids[idx].fraction
+                    .None => 0.0
+                }
+                let old_k: f64 = match old_idx {
+                    .Some(idx) => max_f64(state.solids[idx].composition[k], 0.0)
+                    .None => 0.0
+                }
+                let eq_k: f64 = match eq_idx {
+                    .Some(idx) => f_liq_old * part.solids[idx].np * max_f64(part.solids[idx].x[k], 0.0)
+                    .None => 0.0
+                }
+                n_solid[ni][k] = fp_old * old_k + eq_k
+            }
+            continue
+        }
+
+        let numer: f64 = f_liq_raw * x_l_eq_k
+        let denom: f64 = f_liq_raw
+        for ni in 0..n_phases {
+            let pname: str = all_names[ni]
+            if find_step_agg_idx(part.solids, pname) is .Some(eidx) {
+                let old_idx: Option<u64> = find_solid_amount_idx(state.solids, pname)
+                let fp_old: f64 = match old_idx {
+                    .Some(idx) => state.solids[idx].fraction
+                    .None => 0.0
+                }
+                let old_k: f64 = match old_idx {
+                    .Some(idx) => max_f64(state.solids[idx].composition[k], 0.0)
+                    .None => 0.0
+                }
+                let df_p: f64 = f_liq_old * part.solids[eidx].np
+                let x_pk: f64 = max_f64(part.solids[eidx].x[k], 0.0)
+                let k_pk: f64 = x_pk / x_l_eq_k
+                numer += df_p * x_pk + beta_k * fp_old * old_k
+                denom += (df_p + beta_k * fp_old) * k_pk
+            }
+        }
+
+        let x_liq_k: f64 = if denom > 0.0 {
+            max_f64(numer / denom, 0.0)
+        } else {
+            x_l_eq_k
+        }
+        n_liq[k] = f_liq_raw * x_liq_k
+
+        for ni in 0..n_phases {
+            let pname: str = all_names[ni]
+            let old_idx: Option<u64> = find_solid_amount_idx(state.solids, pname)
+            let fp_old: f64 = match old_idx {
+                .Some(idx) => state.solids[idx].fraction
+                .None => 0.0
+            }
+            let old_k: f64 = match old_idx {
+                .Some(idx) => max_f64(state.solids[idx].composition[k], 0.0)
+                .None => 0.0
+            }
+            let val: f64 = match find_step_agg_idx(part.solids, pname) {
+                .Some(eidx) => {
+                    let df_p: f64 = f_liq_old * part.solids[eidx].np
+                    let k_pk: f64 = max_f64(part.solids[eidx].x[k], 0.0) / x_l_eq_k
+                    (1.0 - beta_k) * fp_old * old_k + (df_p + beta_k * fp_old) * (k_pk * x_liq_k)
+                }
+                .None => fp_old * old_k
+            }
+            n_solid[ni][k] = max_f64(val, 0.0)
+        }
+    }
+
+    let f_liq_out_raw: f64 = 0.0
+    for k in 0..n_elem {
+        f_liq_out_raw += n_liq[k]
+    }
+    let new_solids: Vec<PhaseSolidAmount> = []
+    let solid_sum: f64 = 0.0
+
+    for ni in 0..n_phases {
+        let pname: str = all_names[ni].clone()
+        let old_idx: Option<u64> = find_solid_amount_idx(state.solids, pname)
+        let eq_idx: Option<u64> = find_step_agg_idx(part.solids, pname)
+        let fp_old: f64 = match old_idx {
+            .Some(idx) => state.solids[idx].fraction
+            .None => 0.0
+        }
+        let eq_mass: f64 = match eq_idx {
+            .Some(idx) => f_liq_old * part.solids[idx].np
+            .None => 0.0
+        }
+        let n_p: Vec<f64> = n_solid[ni].clone()
+        let fp_new: f64 = 0.0
+        for k in 0..n_elem {
+            fp_new += n_p[k]
+        }
+        if fp_new > 1.0e-15 {
+            for k in 0..n_elem {
+                n_p[k] = n_p[k] / fp_new
+            }
+            let h_old: f64 = match old_idx {
+                .Some(idx) => state.solids[idx].enthalpy
+                .None => 0.0
+            }
+            let h_eq: f64 = match eq_idx {
+                .Some(idx) => part.solids[idx].hm
+                .None => h_old
+            }
+            let h_denom: f64 = fp_old + eq_mass
+            let h_mean: f64 = if h_denom > 1.0e-15 {
+                (fp_old * h_old + eq_mass * h_eq) / h_denom
+            } else {
+                h_eq
+            }
+            let phase_idx: u64 = match eq_idx {
+                .Some(idx) => part.solids[idx].phase_idx
+                .None => match old_idx {
+                    .Some(idx) => state.solids[idx].phase_idx
+                    .None => 0
+                }
+            }
+            new_solids.push(PhaseSolidAmount {
+                phase_idx: phase_idx,
+                phase_name: pname,
+                fraction: fp_new,
+                composition: n_p,
+                enthalpy: h_mean
+            })
+            solid_sum += fp_new
+        }
+    }
+
+    let total_mass: f64 = f_liq_out_raw + solid_sum
+    let f_liq_out: f64 = if total_mass > 0.0 {
+        clamp_f64(f_liq_out_raw / total_mass, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let x_liq_new: Vec<f64> = if f_liq_out_raw > 1.0e-15 {
+        let out: Vec<f64> = Vec.filled(n_elem, 0.0)
+        for k in 0..n_elem {
+            out[k] = n_liq[k] / f_liq_out_raw
+        }
+        out
+    } else if part.f_liq_eq > 0.0 {
+        part.x_liq_eq.clone()
+    } else {
+        state.x_liq.clone()
+    }
+    let h_liq_new: f64 = if part.f_liq_eq > 0.0 {
+        part.h_liq_eq
+    } else {
+        state.h_liq
+    }
+
+    let total_h: f64 = f_liq_out * h_liq_new
+    for i in 0..new_solids.len() {
+        total_h += new_solids[i].fraction * new_solids[i].enthalpy
+    }
+
+    let next_state: PoolState = PoolState {
+        f_liq: f_liq_out,
+        x_liq: x_liq_new.clone(),
+        h_liq: h_liq_new,
+        solids: clone_solid_amounts(new_solids)
+    }
+    let step: ScheilStep = ScheilStep {
+        temperature: temperature,
+        fraction_liquid: f_liq_out,
+        fraction_solid: clamp_f64(1.0 - f_liq_out, 0.0, 1.0),
+        x_liquid: x_liq_new,
+        solid_phases: new_solids,
+        enthalpy: total_h
+    }
+    (next_state, step)
+}
+
+// ---------------------------------------------------------------------------
+// Validation & Equilibrium Partitioning
+// ---------------------------------------------------------------------------
+
+priv fn validate_scheil_config(cfg: ScheilConfig, n_elem: u64) fails { ferrocal.FerrocalError } {
+    if !cfg.min_t.is_finite() || cfg.min_t <= 0.0 {
+        fail .InvalidInput { message: "min_t must be finite and > 0 K" }
+    }
+    if !cfg.step_t.is_finite() || cfg.step_t <= 0.0 {
+        fail .InvalidInput { message: "step_t must be finite and > 0 K" }
+    }
+    if !cfg.pressure.is_finite() || cfg.pressure <= 0.0 {
+        fail .InvalidInput { message: "pressure must be finite and > 0 Pa" }
+    }
+    if !cfg.stop_fraction_liquid.is_finite()
+        || cfg.stop_fraction_liquid <= 0.0
+        || cfg.stop_fraction_liquid >= 1.0
+    {
+        fail .InvalidInput { message: "stop_fraction_liquid must be in (0, 1)" }
+    }
+    if !cfg.invariant_tol_k.is_finite() || cfg.invariant_tol_k <= 0.0 {
+        fail .InvalidInput { message: "invariant_tol_k must be finite and > 0 K" }
+    }
+    if cfg.start_t is .Some(st) {
+        if !st.is_finite() || st <= cfg.min_t {
+            fail .InvalidInput { message: "start_t must be finite and > min_t" }
+        }
+    }
+    match cfg.model {
+        .DynamicClyneKurz { d0_m2_s, q_j_mol, lambda_m, cooling_rate_k_s } => {
+            validate_dynamic_params(d0_m2_s, q_j_mol, lambda_m, cooling_rate_k_s)?
+        }
+        .DynamicOhnakaPlate { d0_m2_s, q_j_mol, lambda_m, cooling_rate_k_s } => {
+            validate_dynamic_params(d0_m2_s, q_j_mol, lambda_m, cooling_rate_k_s)?
+        }
+        .DynamicOhnakaColumnar { d0_m2_s, q_j_mol, lambda_m, cooling_rate_k_s } => {
+            validate_dynamic_params(d0_m2_s, q_j_mol, lambda_m, cooling_rate_k_s)?
+        }
+        .PerSolute { solutes, geometry: _ } => {
+            for i in 0..solutes.len() {
+                if solutes[i].comp_idx >= n_elem {
+                    fail .InvalidInput { message: "PerSolute comp_idx out of bounds" }
+                }
+                validate_dynamic_params(
+                    solutes[i].d0_m2_s,
+                    solutes[i].q_j_mol,
+                    solutes[i].lambda_m,
+                    solutes[i].cooling_rate_k_s
+                )?
+            }
+        }
+        .TdbMobility { lambda_m, cooling_rate_k_s, geometry: _, fallback_d_m2_s } => {
+            if !lambda_m.is_finite() || lambda_m <= 0.0 {
+                fail .InvalidInput { message: "lambda_m must be finite and > 0 m" }
+            }
+            if !cooling_rate_k_s.is_finite() || cooling_rate_k_s <= 0.0 {
+                fail .InvalidInput { message: "cooling_rate_k_s must be finite and > 0 K/s" }
+            }
+            if !fallback_d_m2_s.is_finite() || fallback_d_m2_s < 0.0 {
+                fail .InvalidInput { message: "fallback_d_m2_s must be finite and >= 0 m^2/s" }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn validate_dynamic_params(
+    d0_m2_s: f64,
+    q_j_mol: f64,
+    lambda_m: f64,
+    cooling_rate_k_s: f64
+) fails { ferrocal.FerrocalError } {
+    if !d0_m2_s.is_finite() || d0_m2_s < 0.0 {
+        fail .InvalidInput { message: "d0_m2_s must be finite and >= 0 m^2/s" }
+    }
+    if !q_j_mol.is_finite() || q_j_mol < 0.0 {
+        fail .InvalidInput { message: "q_j_mol must be finite and >= 0 J/mol" }
+    }
+    if !lambda_m.is_finite() || lambda_m <= 0.0 {
+        fail .InvalidInput { message: "lambda_m must be finite and > 0 m" }
+    }
+    if !cooling_rate_k_s.is_finite() || cooling_rate_k_s <= 0.0 {
+        fail .InvalidInput { message: "cooling_rate_k_s must be finite and > 0 K/s" }
+    }
+}
+
+priv fn validate_and_normalize_x0(comp: Vec<f64>, n_elem: u64) -> Vec<f64> fails { ferrocal.FerrocalError } {
+    if comp.len() != n_elem {
+        fail .InvalidInput { message: "composition length does not match system element count" }
+    }
+    let sum: f64 = 0.0
+    for i in 0..n_elem {
+        let v: f64 = comp[i]
+        if !v.is_finite() || v < -1.0e-12 {
+            fail .InvalidInput { message: "composition contains invalid or negative mole fraction" }
+        }
+        sum += max_f64(v, 0.0)
+    }
+    if (sum - 1.0).abs() > 1.0e-6 {
+        fail .InvalidInput { message: "composition does not sum to 1.0" }
+    }
+    let out: Vec<f64> = Vec.filled(n_elem, 0.0)
+    for i in 0..n_elem {
+        out[i] = max_f64(comp[i], 0.0) / sum
+    }
+    out
+}
+
+priv fn partition_equilibrium(
+    sys: ferrocal.model.CompiledSystem,
+    liq_idx: u64,
+    eq: ferrocal.solver.EquilibriumResult,
+    opts: ferrocal.solver.SolverOptions
+) -> PartitionedEq {
+    let n_elem: u64 = sys.elements.len()
+    let f_liq_eq: f64 = 0.0
+    let x_liq_weighted: Vec<f64> = Vec.filled(n_elem, 0.0)
+    let h_liq_weighted: f64 = 0.0
+
+    let solids: Vec<PhaseStepAgg> = []
+    let best_np: Vec<f64> = []
+
+    for i in 0..eq.phases.len() {
+        let frac: f64 = eq.phases[i].fraction
+        if frac <= 0.0 {
+            continue
+        }
+        let hm_raw: f64 = if opts.compute_thermal && eq.phases[i].hm.is_finite() {
+            eq.phases[i].hm
+        } else {
+            let props: ferrocal.model.ThermalProps = ferrocal.model.eval_thermal_props(
+                sys,
+                eq.phases[i].phase_idx,
+                eq.temperature,
+                eq.pressure,
+                eq.phases[i].site_fractions
+            )
+            props.hm
+        }
+        let hm: f64 = if hm_raw.is_finite() { hm_raw } else { 0.0 }
+
+        if eq.phases[i].phase_idx == liq_idx {
+            f_liq_eq += frac
+            for k in 0..n_elem {
+                x_liq_weighted[k] += frac * eq.phases[i].composition[k]
+            }
+            h_liq_weighted += frac * hm
+        } else {
+            let pname: str = eq.phases[i].phase_name.clone()
+            match find_step_agg_idx(solids, pname) {
+                .Some(idx) => {
+                    solids[idx].np += frac
+                    for k in 0..n_elem {
+                        solids[idx].x[k] += frac * eq.phases[i].composition[k]
+                    }
+                    solids[idx].hm += frac * hm
+                    if frac > best_np[idx] {
+                        best_np[idx] = frac
+                        solids[idx].y = eq.phases[i].site_fractions.clone()
+                    }
+                }
+                .None => {
+                    let xw: Vec<f64> = Vec.filled(n_elem, 0.0)
+                    for k in 0..n_elem {
+                        xw[k] = frac * eq.phases[i].composition[k]
+                    }
+                    solids.push(PhaseStepAgg {
+                        phase_idx: eq.phases[i].phase_idx,
+                        phase_name: pname,
+                        np: frac,
+                        x: xw,
+                        y: eq.phases[i].site_fractions.clone(),
+                        hm: frac * hm
+                    })
+                    best_np.push(frac)
+                }
+            }
+        }
+    }
+
+    let x_liq_eq: Vec<f64> = Vec.filled(n_elem, 0.0)
+    let h_liq_eq: f64 = 0.0
+    if f_liq_eq > 0.0 {
+        for k in 0..n_elem {
+            x_liq_eq[k] = x_liq_weighted[k] / f_liq_eq
+        }
+        h_liq_eq = h_liq_weighted / f_liq_eq
+    }
+
+    for i in 0..solids.len() {
+        let np: f64 = solids[i].np
+        if np > 0.0 {
+            for k in 0..n_elem {
+                solids[i].x[k] = solids[i].x[k] / np
+            }
+            solids[i].hm = solids[i].hm / np
+        }
+    }
+
+    PartitionedEq {
+        f_liq_eq: f_liq_eq,
+        x_liq_eq: x_liq_eq,
+        h_liq_eq: h_liq_eq,
+        solids: solids
+    }
+}
+
+priv fn solve_and_partition(
+    sys: ferrocal.model.CompiledSystem,
+    liq_idx: u64,
+    temperature: f64,
+    pressure: f64,
+    composition: Vec<f64>,
+    opts: ferrocal.solver.SolverOptions,
+    warm: Option<ferrocal.solver.WarmStart>
+) -> (Option<PartitionedEq>, Option<ferrocal.solver.WarmStart>) {
+    let eq_opt: Option<ferrocal.solver.EquilibriumResult> = match try ferrocal.solver.solve_equilibrium_warm(
+        sys,
+        temperature,
+        pressure,
+        composition,
+        opts,
+        warm
+    ) {
+        .Ok(eq) => .Some(eq)
+        .Err(_) => .None
+    }
+    let .Some(eq) = eq_opt else {
+        return (.None, .None)
+    }
+    if !eq.converged {
+        return (.None, .None)
+    }
+    let next_warm: Option<ferrocal.solver.WarmStart> = .Some(ferrocal.solver.WarmStart.from_result(eq))
+    let part: PartitionedEq = partition_equilibrium(sys, liq_idx, eq, opts)
+    (.Some(part), next_warm)
+}
+
+priv fn detect_liquidus_temperature(
+    sys: ferrocal.model.CompiledSystem,
+    liq_name: str,
+    liq_idx: u64,
+    min_t: f64,
+    pressure: f64,
+    x0: Vec<f64>,
+    opts: ferrocal.solver.SolverOptions
+) -> f64 fails { ferrocal.FerrocalError } {
+    let t_floor: f64 = max_f64(min_t, 100.0)
+    let probes: Vec<f64> = [
+        400.0, 500.0, 600.0, 700.0, 800.0, 900.0, 1000.0, 1200.0, 1500.0,
+        1800.0, 2100.0, 2500.0, 2900.0, 3500.0, 4200.0
+    ]
+    let candidates: Vec<f64> = [t_floor]
+    for i in 0..probes.len() {
+        if probes[i] > t_floor + 1.0 {
+            candidates.push(probes[i])
+        }
+    }
+
+    let last_solid_t: Option<f64> = .None
+    let bracket_lo: f64 = 0.0
+    let bracket_hi: f64 = 0.0
+    let warm: Option<ferrocal.solver.WarmStart> = .None
+
+    let found_bracket: bool = for i in 0..candidates.len() {
+        let t: f64 = candidates[i]
+        let (part_opt, next_warm) = solve_and_partition(sys, liq_idx, t, pressure, x0, opts, warm)
+        warm = next_warm
+        let .Some(part) = part_opt else { continue }
+        let np_solid: f64 = 0.0
+        for s in 0..part.solids.len() {
+            np_solid += part.solids[s].np
+        }
+        if np_solid > 1.0e-8 {
+            last_solid_t = .Some(t)
+        } else if part.f_liq_eq > 1.0 - 1.0e-8 {
+            if last_solid_t is .Some(t_lo) {
+                bracket_lo = t_lo
+                bracket_hi = t
+                break true
+            }
+            fail .InvalidInput { message: "alloy is completely liquid at min_t" }
+        }
+    } else {
+        false
+    }
+
+    if !found_bracket {
+        fail .NotConverged { message: "could not bracket liquidus above min_t" }
+    }
+
+    let liq_res: ferrocal.solver.LiquidusResult = ferrocal.solver.find_liquidus_t(
+        sys,
+        liq_name,
+        pressure,
+        x0,
+        bracket_lo,
+        bracket_hi,
+        opts
+    )?
+    if !liq_res.converged || !liq_res.temperature.is_finite() {
+        fail .NotConverged { message: "find_liquidus_t did not converge" }
+    }
+    liq_res.temperature
+}
+
+priv fn compute_tdb_solute_diffusivity(
+    sys: ferrocal.model.CompiledSystem,
+    solids: Vec<PhaseStepAgg>,
+    element: str,
+    temperature: f64,
+    pressure: f64,
+    fallback_d_m2_s: f64
+) -> f64 {
+    let d_sum: f64 = 0.0
+    let w_sum: f64 = 0.0
+    for i in 0..solids.len() {
+        if solids[i].np <= 0.0 || solids[i].y.is_empty() {
+            continue
+        }
+        let mob_opt: Option<f64> = ferrocal.model.eval_phase_mobility(
+            sys,
+            solids[i].phase_idx,
+            element,
+            temperature,
+            pressure,
+            solids[i].y
+        )
+        if mob_opt is .Some(mob) {
+            let d_val: f64 = ferrocal.R_GAS * temperature * mob
+            if d_val.is_finite() && d_val > 0.0 {
+                d_sum += solids[i].np * d_val
+                w_sum += solids[i].np
+            }
+        }
+    }
+    if w_sum > 0.0 {
+        d_sum / w_sum
+    } else {
+        fallback_d_m2_s
+    }
+}
+
+priv fn build_phase_histories(steps: Vec<ScheilStep>) -> Vec<PhaseSolidHistory> {
+    let names: Vec<str> = []
+    for s in 0..steps.len() {
+        for p in 0..steps[s].solid_phases.len() {
+            let nm: str = steps[s].solid_phases[p].phase_name.clone()
+            let exists: bool = for j in 0..names.len() {
+                if names[j] == nm { break true }
+            } else {
+                false
+            }
+            if !exists {
+                names.push(nm)
+            }
+        }
+    }
+    for i in 1..names.len() {
+        let key: str = names[i].clone()
+        let j: u64 = i
+        while j > 0 && names[j - 1] > key {
+            names[j] = names[j - 1].clone()
+            j -= 1
+        }
+        names[j] = key
+    }
+
+    let histories: Vec<PhaseSolidHistory> = []
+    for ni in 0..names.len() {
+        let nm: str = names[ni].clone()
+        let amounts: Vec<f64> = Vec.filled(steps.len(), 0.0)
+        for s in 0..steps.len() {
+            if find_solid_amount_idx(steps[s].solid_phases, nm) is .Some(pidx) {
+                amounts[s] = steps[s].solid_phases[pidx].fraction
+            }
+        }
+        histories.push(PhaseSolidHistory {
+            phase_name: nm,
+            amounts: amounts
+        })
+    }
+    histories
+}
+
+priv fn compute_liquidus_and_latent(
+    steps: Vec<ScheilStep>,
+    detected_liquidus: Option<f64>,
+    invariant_temperature: Option<f64>
+) -> (f64, f64, f64, f64) {
+    if steps.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    let first_solid_idx: Option<u64> = for i in 0..steps.len() {
+        if steps[i].fraction_solid > 1.0e-8 {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+
+    let t_liq: f64 = steps[0].temperature
+    let h_liq: f64 = steps[0].enthalpy
+    match detected_liquidus {
+        .Some(tl) => {
+            t_liq = tl
+            if first_solid_idx is .Some(idx) {
+                if idx > 0 {
+                    let t_prev: f64 = steps[idx - 1].temperature
+                    let t_cur: f64 = steps[idx].temperature
+                    let denom: f64 = t_prev - t_cur
+                    let frac: f64 = if denom.abs() > 1.0e-12 {
+                        clamp_f64((t_prev - tl) / denom, 0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                    h_liq = steps[idx - 1].enthalpy + frac * (steps[idx].enthalpy - steps[idx - 1].enthalpy)
+                }
+            }
+        }
+        .None => {
+            if first_solid_idx is .Some(idx) {
+                if idx > 0 {
+                    t_liq = steps[idx - 1].temperature
+                    h_liq = max_f64(steps[idx - 1].enthalpy, steps[idx].enthalpy)
+                }
+            }
+        }
+    }
+
+    let last_idx: u64 = steps.len() - 1
+    let t_sol: f64 = match invariant_temperature {
+        .Some(ti) => ti
+        .None => steps[last_idx].temperature
+    }
+    let h_sol: f64 = steps[last_idx].enthalpy
+    let freezing_range: f64 = max_f64(t_liq - t_sol, 0.0)
+    let latent_heat: f64 = h_liq - h_sol
+    (t_liq, t_sol, freezing_range, latent_heat)
+}
+
+// ---------------------------------------------------------------------------
+// Public Solidification Simulation APIs
+// ---------------------------------------------------------------------------
+
+/// Runs a unified Gulliver-Scheil, Equilibrium (Lever Rule), or back-diffusion
+/// solidification simulation with exact mass conservation, warm-start propagation,
+/// automatic liquidus detection, and invariant bisection.
+pub fn simulate_solidification(
+    sys: ferrocal.model.CompiledSystem,
+    x0_raw: Vec<f64>,
+    cfg: ScheilConfig
+) -> ScheilResult fails { ferrocal.FerrocalError } {
+    let n_elem: u64 = sys.elements.len()
+    validate_scheil_config(cfg, n_elem)?
+    let x0: Vec<f64> = validate_and_normalize_x0(x0_raw, n_elem)?
+
+    let liq_name: str = std.text.ascii_upper_str(cfg.liquid_phase)
+    let .Some(liq_idx) = sys.find_phase_idx(liq_name) else {
+        fail .InvalidInput { message: "unknown liquid phase '$liq_name'" }
+    }
+
+    let start_t: f64 = 0.0
+    let detected_liquidus: Option<f64> = .None
+    match cfg.start_t {
+        .Some(st) => {
+            start_t = st
+        }
+        .None => {
+            let t_liq: f64 = detect_liquidus_temperature(
+                sys,
+                liq_name,
+                liq_idx,
+                cfg.min_t,
+                cfg.pressure,
+                x0,
+                cfg.solver_opts
+            )?
+            start_t = t_liq + 2.0 * cfg.step_t
+            detected_liquidus = .Some(t_liq)
+        }
+    }
+
+    let is_per_solute: bool = cfg.model.is_per_solute()
+    let alpha_cum: f64 = 0.0
+    let beta: f64 = cfg.model.beta()
+    let alpha_cum_vec: Vec<f64> = Vec.filled(n_elem, 0.0)
+    let betas_vec: Vec<f64> = Vec.filled(n_elem, beta)
+
+    let tol: f64 = cfg.stop_fraction_liquid
+    let inv_tol_k: f64 = cfg.invariant_tol_k
+    let step_t: f64 = cfg.step_t
+    let min_t: f64 = cfg.min_t
+    let pressure: f64 = cfg.pressure
+    let opts: ferrocal.solver.SolverOptions = cfg.solver_opts
+
+    let steps: Vec<ScheilStep> = []
+    let converged: bool = true
+    let message: Option<str> = .None
+    let invariant_temperature: Option<f64> = .None
+    let eutectic_fraction: f64 = 0.0
+    let warm: Option<ferrocal.solver.WarmStart> = .None
+
+    // Solve initial state at start_t.
+    let (init_part_opt, warm_after_init) = solve_and_partition(
+        sys, liq_idx, start_t, pressure, x0, opts, warm
+    )
+    warm = warm_after_init
+    let .Some(init_part) = init_part_opt else {
+        fail .NotConverged { message: "initial equilibrium did not converge at start_t" }
+    }
+
+    let init_pool: PoolState = PoolState.new(x0, init_part.h_liq_eq)
+    let init_force_solid: bool = init_part.f_liq_eq <= tol
+    let (state, first_step) = if is_per_solute {
+        init_pool.apply_per_solute_update(start_t, betas_vec, init_part, n_elem, init_force_solid)
+    } else {
+        init_pool.apply_update(start_t, beta, 1.0, init_part, n_elem, init_force_solid)
+    }
+    let last_part: PartitionedEq = init_part
+    steps.push(first_step)
+
+    if init_force_solid {
+        invariant_temperature = .Some(start_t)
+    }
+
+    let raw_steps: f64 = ((start_t - min_t) / step_t) + 1.0
+    let capped_steps: f64 = clamp_f64(raw_steps, 1.0, 100000.0)
+    let max_steps: u64 = capped_steps.to_u64() + 16
+    let prev_t: f64 = start_t
+
+    for _ in 0..max_steps {
+        if state.f_liq <= tol || prev_t <= min_t + 1.0e-12 {
+            break
+        }
+
+        let t_next: f64 = max_f64(prev_t - step_t, min_t)
+        let dt_actual: f64 = prev_t - t_next
+        let t_mid: f64 = 0.5 * (prev_t + t_next)
+
+        if is_per_solute {
+            if state.f_liq < 1.0 - tol {
+                match cfg.model {
+                    .PerSolute { solutes, geometry } => {
+                        for si in 0..solutes.len() {
+                            let s: SoluteBackDiffusion = solutes[si]
+                            let d_k: f64 = arrhenius_diffusivity(s.d0_m2_s, s.q_j_mol, t_mid)
+                            alpha_cum_vec[s.comp_idx] += fourier_alpha(
+                                d_k, dt_actual, s.cooling_rate_k_s, s.lambda_m
+                            )
+                            betas_vec[s.comp_idx] = geometry.beta_for_alpha(alpha_cum_vec[s.comp_idx])
+                        }
+                    }
+                    .TdbMobility { lambda_m, cooling_rate_k_s, geometry, fallback_d_m2_s } => {
+                        for k in 0..n_elem {
+                            let d_k: f64 = compute_tdb_solute_diffusivity(
+                                sys,
+                                last_part.solids,
+                                sys.elements[k],
+                                t_mid,
+                                pressure,
+                                fallback_d_m2_s
+                            )
+                            alpha_cum_vec[k] += fourier_alpha(d_k, dt_actual, cooling_rate_k_s, lambda_m)
+                            betas_vec[k] = geometry.beta_for_alpha(alpha_cum_vec[k])
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        } else if cfg.model.is_dynamic() && state.f_liq < 1.0 - tol {
+            alpha_cum += cfg.model.delta_alpha(t_mid, dt_actual)
+            beta = cfg.model.beta_for_alpha(alpha_cum)
+            for k in 0..n_elem {
+                betas_vec[k] = beta
+            }
+        }
+
+        let (f_act, x_act) = if is_per_solute {
+            (state.f_liq, state.x_liq.clone())
+        } else {
+            state.compute_active_pool(beta, x0)
+        }
+        if f_act <= 0.0 {
+            break
+        }
+
+        let (part_opt, next_warm) = solve_and_partition(
+            sys, liq_idx, t_next, pressure, x_act, opts, warm
+        )
+        warm = next_warm
+        let .Some(part) = part_opt else {
+            converged = false
+            message = .Some("equilibrium failed to converge during cooling")
+            break
+        }
+
+        if part.f_liq_eq <= tol {
+            // Exact invariant / solidus bisection on [t_next, prev_t].
+            let t_lo: f64 = t_next
+            let t_hi: f64 = prev_t
+            let best_solid_part: PartitionedEq = part
+            let best_hi_part: Option<PartitionedEq> = .None
+
+            for _ in 0..64 {
+                if (t_hi - t_lo) <= inv_tol_k {
+                    break
+                }
+                let t_mid_b: f64 = 0.5 * (t_lo + t_hi)
+                let (mid_opt, mid_warm) = solve_and_partition(
+                    sys, liq_idx, t_mid_b, pressure, x_act, opts, warm
+                )
+                warm = mid_warm
+                match mid_opt {
+                    .Some(mid_part) => {
+                        if mid_part.f_liq_eq > tol {
+                            t_hi = t_mid_b
+                            best_hi_part = .Some(mid_part)
+                        } else {
+                            t_lo = t_mid_b
+                            best_solid_part = mid_part
+                        }
+                    }
+                    .None => {
+                        t_lo = t_mid_b
+                    }
+                }
+            }
+
+            let t_inv: f64 = 0.5 * (t_lo + t_hi)
+            invariant_temperature = .Some(t_inv)
+
+            let recorded_shoulder: bool = false
+            if best_hi_part is .Some(hi_part) {
+                if t_hi < prev_t - 1.0e-6 {
+                    let (hi_state, hi_step) = if is_per_solute {
+                        state.apply_per_solute_update(t_hi, betas_vec, hi_part, n_elem, false)
+                    } else {
+                        state.apply_update(t_hi, beta, f_act, hi_part, n_elem, false)
+                    }
+                    let (f_act_2, x_act_2) = if is_per_solute {
+                        (hi_state.f_liq, hi_state.x_liq.clone())
+                    } else {
+                        hi_state.compute_active_pool(beta, x0)
+                    }
+                    let (lo_opt_2, lo_warm_2) = solve_and_partition(
+                        sys, liq_idx, t_lo, pressure, x_act_2, opts, warm
+                    )
+                    warm = lo_warm_2
+                    if lo_opt_2 is .Some(lo_part_2) {
+                        if lo_part_2.f_liq_eq <= tol {
+                            if hi_state.f_liq > 2.0 * tol {
+                                eutectic_fraction = hi_state.f_liq
+                            }
+                            let (_, fin_step) = if is_per_solute {
+                                hi_state.apply_per_solute_update(t_inv, betas_vec, lo_part_2, n_elem, true)
+                            } else {
+                                hi_state.apply_update(t_inv, beta, f_act_2, lo_part_2, n_elem, true)
+                            }
+                            steps.push(hi_step)
+                            steps.push(fin_step)
+                            recorded_shoulder = true
+                        }
+                    }
+                }
+            }
+
+            if !recorded_shoulder {
+                if state.f_liq > 2.0 * tol {
+                    eutectic_fraction = state.f_liq
+                }
+                let (_, fin_step) = if is_per_solute {
+                    state.apply_per_solute_update(t_inv, betas_vec, best_solid_part, n_elem, true)
+                } else {
+                    state.apply_update(t_inv, beta, f_act, best_solid_part, n_elem, true)
+                }
+                steps.push(fin_step)
+            }
+            break
+        }
+
+        let (next_state, step) = if is_per_solute {
+            state.apply_per_solute_update(t_next, betas_vec, part, n_elem, false)
+        } else {
+            state.apply_update(t_next, beta, f_act, part, n_elem, false)
+        }
+        state = next_state
+        last_part = part
+        steps.push(step)
+        prev_t = t_next
+    }
+
+    if is_per_solute {
+        let weighted_beta: f64 = 0.0
+        for k in 0..n_elem {
+            weighted_beta += x0[k] * betas_vec[k]
+        }
+        beta = clamp_f64(weighted_beta, 0.0, 1.0)
+    }
+
+    let temperatures: Vec<f64> = []
+    let fraction_liquid: Vec<f64> = []
+    let fraction_solid: Vec<f64> = []
+    let x_liquid: Vec<Vec<f64>> = []
+    let hm_cumulative: Vec<f64> = []
+    for i in 0..steps.len() {
+        temperatures.push(steps[i].temperature)
+        fraction_liquid.push(steps[i].fraction_liquid)
+        fraction_solid.push(steps[i].fraction_solid)
+        x_liquid.push(steps[i].x_liquid.clone())
+        hm_cumulative.push(steps[i].enthalpy)
+    }
+
+    let phase_amounts: Vec<PhaseSolidHistory> = build_phase_histories(steps)
+    let (t_liq, t_sol, freezing_range, latent_heat) = compute_liquidus_and_latent(
+        steps, detected_liquidus, invariant_temperature
+    )
+
+    ScheilResult {
+        elements: sys.elements.clone(),
+        liquid_phase: liq_name,
+        method: cfg.model.method_name(),
+        beta: beta,
+        solute_betas: betas_vec,
+        steps: steps,
+        temperatures: temperatures,
+        fraction_liquid: fraction_liquid,
+        fraction_solid: fraction_solid,
+        x_liquid: x_liquid,
+        hm_cumulative: hm_cumulative,
+        phase_amounts: phase_amounts,
+        t_liquidus: t_liq,
+        t_solidus: t_sol,
+        freezing_range: freezing_range,
+        latent_heat_j_mol: latent_heat,
+        eutectic_fraction: eutectic_fraction,
+        invariant_temperature: invariant_temperature,
+        converged: converged,
+        message: message
+    }
+}
+
+/// Convenience wrapper for classical Gulliver-Scheil solidification (`beta = 0`).
+pub fn simulate_scheil(
+    sys: ferrocal.model.CompiledSystem,
+    x0: Vec<f64>,
+    liquid_phase: str,
+    min_t: f64,
+    step_t: f64
+) -> ScheilResult fails { ferrocal.FerrocalError } {
+    let cfg: ScheilConfig = ScheilConfig.default(liquid_phase, min_t, step_t)
+    simulate_solidification(sys, x0, cfg)?
+}
+
+/// Convenience wrapper for equilibrium (Lever rule) solidification (`beta = 1`).
+pub fn simulate_equilibrium_solidification(
+    sys: ferrocal.model.CompiledSystem,
+    x0: Vec<f64>,
+    liquid_phase: str,
+    min_t: f64,
+    step_t: f64
+) -> ScheilResult fails { ferrocal.FerrocalError } {
+    let cfg: ScheilConfig = ScheilConfig.default(liquid_phase, min_t, step_t)
+    cfg.model = .Equilibrium
+    simulate_solidification(sys, x0, cfg)?
+}
+
+/// Batch alloy screening across multiple compositions sharing a single `ScheilConfig`.
+pub fn screen_alloys(
+    sys: ferrocal.model.CompiledSystem,
+    compositions: Vec<Vec<f64>>,
+    cfg: ScheilConfig
+) -> Vec<AlloyScreenResult> fails { ferrocal.FerrocalError } {
+    let results: Vec<AlloyScreenResult> = []
+    for i in 0..compositions.len() {
+        let comp: Vec<f64> = compositions[i].clone()
+        let res: ScheilResult = simulate_solidification(sys, comp, cfg)?
+        let cracking: HotCrackingMetrics = compute_hot_cracking_metrics(res)
+        results.push(AlloyScreenResult {
+            composition: comp,
+            t_liquidus: res.t_liquidus,
+            t_solidus: res.t_solidus,
+            freezing_range: res.freezing_range,
+            latent_heat_j_mol: res.latent_heat_j_mol,
+            eutectic_fraction: res.eutectic_fraction,
+            kou_index: cracking.kou_index,
+            clyne_davies_csc: cracking.clyne_davies_csc,
+            converged: res.converged,
+            result: res
+        })
+    }
+    results
+}

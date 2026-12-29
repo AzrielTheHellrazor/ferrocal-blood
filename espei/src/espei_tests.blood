@@ -1,0 +1,465 @@
+namespace ferro_espei
+
+priv fn espei_approx(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn build_synthetic_binary_sys() -> ferrocal.model.CompiledSystem fails { ferrocal.FerrocalError } {
+    let tdb_text: str = """
+    ELEMENT /-   ELECTRON_GAS   0.0     0.0   0.0 !
+    ELEMENT A    FCC_A1         50.0    0.0   0.0 !
+    ELEMENT B    FCC_A1         60.0    0.0   0.0 !
+
+    FUNCTION VV0000 298.15 -10000; 6000 N !
+    FUNCTION VV0001 298.15 2000; 6000 N !
+
+    TYPE_DEFINITION % SEQ * !
+    PHASE LIQUID % 1 1.0 !
+    CONSTITUENT LIQUID :A,B: !
+    PHASE FCC_A1 % 1 1.0 !
+    CONSTITUENT FCC_A1 :A,B: !
+
+    PARAMETER G(FCC_A1,A;0) 298.15 -25.0*T*LN(T); 6000 N !
+    PARAMETER G(FCC_A1,B;0) 298.15 -25.0*T*LN(T); 6000 N !
+    PARAMETER G(LIQUID,A;0) 298.15 +10000.0 - 10.0*T - 25.0*T*LN(T); 6000 N !
+    PARAMETER G(LIQUID,B;0) 298.15 +14000.0 - 10.0*T - 25.0*T*LN(T); 6000 N !
+    PARAMETER L(LIQUID,A,B;0) 298.15 VV0000; 6000 N !
+    PARAMETER L(LIQUID,A,B;1) 298.15 VV0001; 6000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb_text)?
+    ferrocal.model.compile_system(db, ["A", "B"], .None)?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Stage-1 Binary Redlich-Kister 0..=2 AICc Selection & Parameter Recovery
+// ---------------------------------------------------------------------------
+
+test "stage 1 RK 0..=2 AICc recovers exact binary L0 L1 and selects true order" {
+    let true_l0: f64 = -15000.0
+    let true_l1: f64 = 4500.0
+    let data: Vec<ThermochemicalDatum> = []
+
+    for idx in 1..20 {
+        let xa: f64 = idx.to_f64() / 20.0
+        let xb: f64 = 1.0 - xa
+        let noise: f64 = if (idx % 2) == 0 { 10.0 } else { -10.0 }
+        let hm_mix: f64 = xa * xb * (true_l0 + true_l1 * (xa - xb)) + noise
+        data.push(ThermochemicalDatum {
+            phase_name: "LIQUID",
+            property: "HM_MIX",
+            temperature: 1200.0,
+            pressure: ferrocal.P_STD,
+            site_fractions: [xa, xb],
+            value: hm_mix,
+            weight: 1.0
+        })
+    }
+
+    let cfg: GenerateConfig = GenerateConfig {
+        max_rk_order: 2,
+        aicc_penalty: 1.0,
+        ridge_lambda: 1.0e-12,
+        t_min: 298.15,
+        t_max: 6000.0,
+        fit_ternary: false
+    }
+    let res: GenerateResult = generate_parameters("LIQUID", ["A", "B"], data, cfg)?
+
+    assert res.selected_rk_order == 1
+    assert res.aicc_scores.len() == 3
+    assert res.aicc_scores[1] < res.aicc_scores[0]
+    assert res.aicc_scores[1] < res.aicc_scores[2]
+    assert res.parameters.len() == 2
+    assert espei_approx(res.parameters[0].coeffs[0], true_l0, 120.0)
+    assert espei_approx(res.parameters[1].coeffs[0], true_l1, 200.0)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Stage-1 Ternary Muggianu Recovery + emit_fitted_tdb Round-Trip
+// ---------------------------------------------------------------------------
+
+test "stage 1 ternary Muggianu recovers L0 L1 L2 and emit_fitted_tdb round-trips" {
+    let true_l0: f64 = -24000.0
+    let true_l1: f64 = 11500.0
+    let true_l2: f64 = -6200.0
+    let data: Vec<ThermochemicalDatum> = []
+    let grid: Vec<f64> = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+
+    for i in 0..grid.len() {
+        for j in 0..grid.len() {
+            let ya: f64 = grid[i]
+            let yb: f64 = grid[j]
+            let yc: f64 = 1.0 - ya - yb
+            if yc <= 0.05 {
+                continue
+            }
+            let shift: f64 = (1.0 - ya - yb - yc) / 3.0
+            let hm_tern: f64 = ya * yb * yc * (
+                true_l0 * (ya + shift) + true_l1 * (yb + shift) + true_l2 * (yc + shift)
+            )
+            data.push(ThermochemicalDatum {
+                phase_name: "LIQUID",
+                property: "HM_MIX",
+                temperature: 1400.0,
+                pressure: ferrocal.P_STD,
+                site_fractions: [ya, yb, yc],
+                value: hm_tern,
+                weight: 1.0
+            })
+        }
+    }
+
+    let cfg: GenerateConfig = GenerateConfig {
+        max_rk_order: 2,
+        aicc_penalty: 1.0,
+        ridge_lambda: 0.0,
+        t_min: 298.15,
+        t_max: 6000.0,
+        fit_ternary: true
+    }
+    let res: GenerateResult = generate_parameters("LIQUID", ["A", "B", "C"], data, cfg)?
+
+    assert res.parameters.len() == 3
+    assert espei_approx(res.parameters[0].coeffs[0], true_l0, 1.0e-2)
+    assert espei_approx(res.parameters[1].coeffs[0], true_l1, 1.0e-2)
+    assert espei_approx(res.parameters[2].coeffs[0], true_l2, 1.0e-2)
+    assert res.rmse < 1.0e-4
+
+    let base_tdb: str = """
+    ELEMENT A FCC_A1 26.98 0 0 !
+    ELEMENT B FCC_A1 58.69 0 0 !
+    ELEMENT C FCC_A1 51.99 0 0 !
+    TYPE_DEFINITION % SEQ * !
+    PHASE LIQUID % 1 1 !
+    CONSTITUENT LIQUID :A,B,C: !
+    PARAMETER G(LIQUID,A;0) 298.15 -10000-10*T; 6000 N !
+    PARAMETER G(LIQUID,B;0) 298.15 -12000-12*T; 6000 N !
+    PARAMETER G(LIQUID,C;0) 298.15 -11000-11*T; 6000 N !
+    """
+    let base_db = ferrocal.tdb.parse_tdb(base_tdb)?
+    let emitted: str = emit_fitted_tdb(base_db, res, "VV")
+    assert emitted.contains("FUNCTION VV0000")
+    assert emitted.contains("PARAMETER L(LIQUID,A,B,C;0)")
+    assert emitted.contains("PARAMETER L(LIQUID,A,B,C;1)")
+    assert emitted.contains("PARAMETER L(LIQUID,A,B,C;2)")
+
+    let reparsed_db = ferrocal.tdb.parse_tdb(emitted)?
+    let compiled = ferrocal.model.compile_system(reparsed_db, ["A", "B", "C"], .None)?
+    assert compiled.param_names.len() == 3
+}
+
+// ---------------------------------------------------------------------------
+// 3. Native JSON Dataset Loader (HM_MIX, ACR, 2-phase ZPF)
+// ---------------------------------------------------------------------------
+
+test "parse_espei_json parses HM_MIX ACR and 2-phase ZPF JSON datasets" {
+    let hm_json: str = """
+    {
+      "components": ["A", "B"],
+      "phases": ["LIQUID"],
+      "output": "HM_MIX",
+      "conditions": { "P": 101325.0, "T": [1200.0] },
+      "solver": {
+        "sublattice_configurations": [[["A", "B"]], [["A", "B"]]],
+        "sublattice_occupancies": [[[0.25, 0.75]], [[0.5, 0.5]]]
+      },
+      "values": [[[-2812.5, -3750.0]]]
+    }
+    """
+    let hm_ds: EspeiDataset = parse_espei_json(hm_json, ["A", "B"])?
+    assert hm_ds.thermochemical.len() == 2
+    assert hm_ds.thermochemical[0].phase_name == "LIQUID"
+    assert hm_ds.thermochemical[0].property == "HM_MIX"
+    assert espei_approx(hm_ds.thermochemical[0].temperature, 1200.0, 1.0e-9)
+    assert espei_approx(hm_ds.thermochemical[0].site_fractions[0], 0.25, 1.0e-9)
+    assert espei_approx(hm_ds.thermochemical[1].value, -3750.0, 1.0e-9)
+
+    let acr_json: str = """
+    {
+      "components": ["A", "B"],
+      "output": "ACR_B",
+      "conditions": { "P": 101325.0, "T": [1200.0, 1200.0], "X_B": [0.3, 0.7] },
+      "reference_state": { "phase": "LIQUID" },
+      "values": [0.22, 0.65]
+    }
+    """
+    let acr_ds: EspeiDataset = parse_espei_json(acr_json, ["A", "B"])?
+    assert acr_ds.activities.len() == 2
+    assert acr_ds.activities[0].comp_idx == 1
+    assert acr_ds.activities[0].ref_phase == "LIQUID"
+    assert !acr_ds.activities[0].is_log_activity
+    assert espei_approx(acr_ds.activities[0].composition[0], 0.7, 1.0e-9)
+    assert espei_approx(acr_ds.activities[0].composition[1], 0.3, 1.0e-9)
+    assert espei_approx(acr_ds.activities[1].activity, 0.65, 1.0e-9)
+
+    let zpf_json: str = """
+    {
+      "components": ["A", "B"],
+      "output": "ZPF",
+      "conditions": { "P": 101325.0, "T": [1150.0] },
+      "values": [
+        [["LIQUID", ["B"], [0.35]], ["FCC_A1", ["B"], [0.65]]]
+      ]
+    }
+    """
+    let zpf_ds: EspeiDataset = parse_espei_json(zpf_json, ["A", "B"])?
+    assert zpf_ds.zpf.len() == 1
+    assert zpf_ds.zpf[0].phase_names.len() == 2
+    assert zpf_ds.zpf[0].phase_names[0] == "LIQUID"
+    assert zpf_ds.zpf[0].phase_names[1] == "FCC_A1"
+    assert espei_approx(zpf_ds.zpf[0].phase_compositions[0][1], 0.35, 1.0e-9)
+    assert espei_approx(zpf_ds.zpf[0].phase_compositions[1][0], 0.35, 1.0e-9)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Joint Log-Posterior Peaks at True Parameters (Thermo + Activity + ZPF)
+// ---------------------------------------------------------------------------
+
+test "joint log posterior evaluates thermo activity and ZPF and peaks at truth" {
+    let sys: ferrocal.model.CompiledSystem = build_synthetic_binary_sys()?
+    let true_l0: f64 = -12000.0
+    let true_l1: f64 = 2000.0
+    sys.set_param("VV0000", true_l0)?
+    sys.set_param("VV0001", true_l1)?
+
+    let opts: ferrocal.solver.SolverOptions = ferrocal.solver.SolverOptions.default()
+    let ds: EspeiDataset = EspeiDataset.empty()
+
+    // Synthetic HM_MIX at T=1500K.
+    let .Some(liq_idx) = sys.find_phase_idx("LIQUID") else {
+        assert false
+        return ()
+    }
+    let mp = ferrocal.solver.compute_mixing_props(sys, liq_idx, 1500.0, ferrocal.P_STD, [0.5, 0.5])
+    ds.thermochemical.push(ThermochemicalDatum {
+        phase_name: "LIQUID",
+        property: "HM_MIX",
+        temperature: 1500.0,
+        pressure: ferrocal.P_STD,
+        site_fractions: [0.5, 0.5],
+        value: mp.hm_mix,
+        weight: 1.0
+    })
+
+    // Synthetic Activity of B at T=1500K, X=[0.5, 0.5].
+    let eq_act = ferrocal.solver.solve_equilibrium(sys, 1500.0, ferrocal.P_STD, [0.5, 0.5], opts)?
+    let mu_ref_b: f64 = ferrocal.solver.eval_reference_chemical_potential(
+        sys, 1, "LIQUID", 1500.0, ferrocal.P_STD, .None, opts
+    )?
+    let acr_b: f64 = ((eq_act.mu[1] - mu_ref_b) / (ferrocal.R_GAS * 1500.0)).exp()
+    ds.activities.push(ActivityDatum {
+        comp_idx: 1,
+        temperature: 1500.0,
+        pressure: ferrocal.P_STD,
+        composition: [0.5, 0.5],
+        ref_phase: "LIQUID",
+        ref_comp: .None,
+        activity: acr_b,
+        is_log_activity: false,
+        weight: 1.0
+    })
+
+    // Synthetic 2-phase ZPF tie-line at T=1100K (between LIQUID and FCC_A1).
+    let eq_zpf = ferrocal.solver.solve_equilibrium(sys, 1100.0, ferrocal.P_STD, [0.5, 0.5], opts)?
+    if eq_zpf.phases.len() >= 2 {
+        ds.zpf.push(ZpfTieLineDatum {
+            temperature: 1100.0,
+            pressure: ferrocal.P_STD,
+            phase_names: [eq_zpf.phases[0].phase_name.clone(), eq_zpf.phases[1].phase_name.clone()],
+            phase_compositions: [eq_zpf.phases[0].composition.clone(), eq_zpf.phases[1].composition.clone()],
+            weight: 1.0
+        })
+    }
+
+    let params: Vec<ParameterSpec> = [
+        ParameterSpec { name: "VV0000", initial: true_l0, prior: .Normal { mean: true_l0, std: 5000.0 } }
+    ]
+    let lik_cfg: LikelihoodConfig = LikelihoodConfig.default()
+
+    let lp_true: f64 = eval_log_posterior(mut sys, params, [true_l0], ds, lik_cfg)?
+    let lp_low: f64 = eval_log_posterior(mut sys, params, [true_l0 - 3000.0], ds, lik_cfg)?
+    let lp_high: f64 = eval_log_posterior(mut sys, params, [true_l0 + 3000.0], ds, lik_cfg)?
+
+    assert lp_true.is_finite()
+    assert lp_true > lp_low
+    assert lp_true > lp_high
+}
+
+// ---------------------------------------------------------------------------
+// 5. BFGS MAP Optimizer Recovers Perturbed L0 Within < 1%
+// ---------------------------------------------------------------------------
+
+test "BFGS optimize_map recovers perturbed regular solution L0 within 1 percent" {
+    let sys: ferrocal.model.CompiledSystem = build_synthetic_binary_sys()?
+    let true_l0: f64 = -14000.0
+    sys.set_param("VV0000", true_l0)?
+    sys.set_param("VV0001", 0.0)?
+
+    let opts: ferrocal.solver.SolverOptions = ferrocal.solver.SolverOptions.default()
+    let ds: EspeiDataset = EspeiDataset.empty()
+    let .Some(liq_idx) = sys.find_phase_idx("LIQUID") else {
+        assert false
+        return ()
+    }
+
+    for idx in 1..6 {
+        let xa: f64 = idx.to_f64() / 6.0
+        let xb: f64 = 1.0 - xa
+        let mp = ferrocal.solver.compute_mixing_props(sys, liq_idx, 1500.0, ferrocal.P_STD, [xa, xb])
+        ds.thermochemical.push(ThermochemicalDatum {
+            phase_name: "LIQUID",
+            property: "HM_MIX",
+            temperature: 1500.0,
+            pressure: ferrocal.P_STD,
+            site_fractions: [xa, xb],
+            value: mp.hm_mix,
+            weight: 1.0
+        })
+    }
+
+    // Add a 2-phase ZPF tie-line if present at T=1120K.
+    let eq_zpf = ferrocal.solver.solve_equilibrium(sys, 1120.0, ferrocal.P_STD, [0.5, 0.5], opts)?
+    if eq_zpf.phases.len() >= 2 {
+        ds.zpf.push(ZpfTieLineDatum {
+            temperature: 1120.0,
+            pressure: ferrocal.P_STD,
+            phase_names: [eq_zpf.phases[0].phase_name.clone(), eq_zpf.phases[1].phase_name.clone()],
+            phase_compositions: [eq_zpf.phases[0].composition.clone(), eq_zpf.phases[1].composition.clone()],
+            weight: 1.0
+        })
+    }
+
+    let params: Vec<ParameterSpec> = [
+        ParameterSpec {
+            name: "VV0000",
+            initial: -9500.0,
+            prior: .Normal { mean: -12000.0, std: 50000.0 }
+        }
+    ]
+    let lik_cfg: LikelihoodConfig = LikelihoodConfig {
+        thermo_sigma: 100.0,
+        activity_sigma: 0.05,
+        zpf_sigma: 150.0,
+        eq_gm_sigma: 200.0,
+        solver_opts: opts
+    }
+    let map_res: MapResult = optimize_map(mut sys, params, ds, lik_cfg, MapConfig.default())?
+    let rel_err: f64 = (map_res.params[0] - true_l0).abs() / true_l0.abs()
+    assert rel_err < 0.01
+}
+
+// ---------------------------------------------------------------------------
+// 6. Goodman-Weare Stretch & Hybrid DE MCMC Posterior Sampling
+// ---------------------------------------------------------------------------
+
+test "run_mcmc Stretch and Hybrid DE sample posterior around true parameter" {
+    let sys: ferrocal.model.CompiledSystem = build_synthetic_binary_sys()?
+    let true_l0: f64 = -14000.0
+    sys.set_param("VV0000", true_l0)?
+    sys.set_param("VV0001", 0.0)?
+
+    let ds: EspeiDataset = EspeiDataset.empty()
+    let .Some(liq_idx) = sys.find_phase_idx("LIQUID") else {
+        assert false
+        return ()
+    }
+    for idx in 1..6 {
+        let xa: f64 = idx.to_f64() / 6.0
+        let xb: f64 = 1.0 - xa
+        let mp = ferrocal.solver.compute_mixing_props(sys, liq_idx, 1500.0, ferrocal.P_STD, [xa, xb])
+        ds.thermochemical.push(ThermochemicalDatum {
+            phase_name: "LIQUID",
+            property: "HM_MIX",
+            temperature: 1500.0,
+            pressure: ferrocal.P_STD,
+            site_fractions: [xa, xb],
+            value: mp.hm_mix,
+            weight: 1.0
+        })
+    }
+
+    let params: Vec<ParameterSpec> = [
+        ParameterSpec {
+            name: "VV0000",
+            initial: -13800.0,
+            prior: .Normal { mean: -13500.0, std: 10000.0 }
+        }
+    ]
+    let lik_cfg: LikelihoodConfig = LikelihoodConfig {
+        thermo_sigma: 100.0,
+        activity_sigma: 0.05,
+        zpf_sigma: 500.0,
+        eq_gm_sigma: 500.0,
+        solver_opts: ferrocal.solver.SolverOptions.default()
+    }
+
+    let stretch_cfg: McmcConfig = McmcConfig {
+        n_walkers: 8,
+        n_steps: 120,
+        burn_in: 40,
+        seed: 77,
+        init_spread: 0.02,
+        move_kind: .Stretch(2.0)
+    }
+    let res_s: McmcResult = run_mcmc(mut sys, params, ds, lik_cfg, stretch_cfg)?
+    assert res_s.acceptance_rate >= 0.15
+    assert res_s.acceptance_rate <= 0.90
+    assert espei_approx(res_s.diagnostics.params[0].mean, true_l0, 250.0)
+
+    let hybrid_cfg: McmcConfig = McmcConfig {
+        n_walkers: 8,
+        n_steps: 120,
+        burn_in: 40,
+        seed: 99,
+        init_spread: 0.02,
+        move_kind: .Hybrid { stretch_prob: 0.5, stretch_a: 2.0, de_gamma: 0.0 }
+    }
+    let res_h: McmcResult = run_mcmc(mut sys, params, ds, lik_cfg, hybrid_cfg)?
+    assert res_h.acceptance_rate >= 0.15
+    assert res_h.acceptance_rate <= 0.90
+    assert espei_approx(res_h.diagnostics.params[0].mean, true_l0, 250.0)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Vehtari Split-Chain R-hat & Geyer IPS ESS Diagnostics
+// ---------------------------------------------------------------------------
+
+test "Vehtari split-chain R-hat and Geyer ESS detect converged vs diverged chains" {
+    let rng: Xoshiro256 = Xoshiro256.from_seed(123456)
+    let n_steps: u64 = 300
+    let n_walkers: u64 = 8
+
+    // Converged iid Gaussian chains: mean = 10.0, std = 2.0.
+    let conv_chain: Vec<Vec<Vec<f64>>> = Vec.with_capacity(n_steps)
+    for _ in 0..n_steps {
+        let step_w: Vec<Vec<f64>> = Vec.with_capacity(n_walkers)
+        for _ in 0..n_walkers {
+            step_w.push([10.0 + 2.0 * rng.next_normal()])
+        }
+        conv_chain.push(move step_w)
+    }
+
+    let diag_ok: ConvergenceDiagnostics = compute_diagnostics(conv_chain, ["L0"], 50)
+    assert diag_ok.converged
+    assert diag_ok.max_r_hat < 1.05
+    assert diag_ok.params[0].r_hat < 1.05
+    assert diag_ok.params[0].ess_bulk > 500.0
+    assert diag_ok.params[0].ess_tail > 200.0
+    assert espei_approx(diag_ok.params[0].mean, 10.0, 0.2)
+
+    // Non-converged offset chains: half at -10, half at +10.
+    let div_chain: Vec<Vec<Vec<f64>>> = Vec.with_capacity(n_steps)
+    for _ in 0..n_steps {
+        let step_w: Vec<Vec<f64>> = Vec.with_capacity(n_walkers)
+        for w in 0..n_walkers {
+            let offset: f64 = if w < 4 { -10.0 } else { 10.0 }
+            step_w.push([offset + 0.5 * rng.next_normal()])
+        }
+        div_chain.push(move step_w)
+    }
+
+    let diag_bad: ConvergenceDiagnostics = compute_diagnostics(div_chain, ["L0"], 50)
+    assert !diag_bad.converged
+    assert diag_bad.max_r_hat > 1.5
+    assert diag_bad.params[0].r_hat > 1.5
+}

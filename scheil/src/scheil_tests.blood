@@ -1,0 +1,517 @@
+namespace ferro_scheil
+
+// ---------------------------------------------------------------------------
+// Test Helpers & Synthetic TDB Systems
+// ---------------------------------------------------------------------------
+
+priv fn test_approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn max_mass_balance_error(res: ScheilResult, x0: Vec<f64>) -> f64 {
+    let max_err: f64 = 0.0
+    for s in 0..res.steps.len() {
+        let solid_sum: f64 = 0.0
+        for p in 0..res.steps[s].solid_phases.len() {
+            solid_sum += res.steps[s].solid_phases[p].fraction
+        }
+        let phase_err: f64 = (res.steps[s].fraction_liquid + solid_sum - 1.0).abs()
+        if phase_err > max_err {
+            max_err = phase_err
+        }
+        for k in 0..x0.len() {
+            let total_k: f64 = res.steps[s].fraction_liquid * res.steps[s].x_liquid[k]
+            for p in 0..res.steps[s].solid_phases.len() {
+                total_k += res.steps[s].solid_phases[p].fraction * res.steps[s].solid_phases[p].composition[k]
+            }
+            let err_k: f64 = (total_k - x0[k]).abs()
+            if err_k > max_err {
+                max_err = err_k
+            }
+        }
+    }
+    max_err
+}
+
+priv fn phase_final_amount(res: ScheilResult, phase_name: str) -> f64 {
+    if res.steps.is_empty() {
+        return 0.0
+    }
+    let last_idx: u64 = res.steps.len() - 1
+    for p in 0..res.steps[last_idx].solid_phases.len() {
+        if res.steps[last_idx].solid_phases[p].phase_name == phase_name {
+            return res.steps[last_idx].solid_phases[p].fraction
+        }
+    }
+    0.0
+}
+
+priv fn build_isomorphous_ab() -> ferrocal.model.CompiledSystem fails { ferrocal.FerrocalError } {
+    let tdb: str = """
+    ELEMENT /- ELECTRON_GAS 0.0 0.0 0.0 !
+    ELEMENT VA VACUUM       0.0 0.0 0.0 !
+    ELEMENT A  FCC_A1       50.0 0.0 0.0 !
+    ELEMENT B  FCC_A1       60.0 0.0 0.0 !
+
+    FUNCTION GHSERA 298.15 -25.0*T*LN(T); 3000 N !
+    FUNCTION GHSERB 298.15 -25.0*T*LN(T); 3000 N !
+
+    PHASE LIQUID % 1 1.0 !
+      CONSTITUENT LIQUID :A,B: !
+      PARAMETER G(LIQUID,A;0) 298.15 +10000.0-10.0*T+GHSERA#; 3000 N !
+      PARAMETER G(LIQUID,B;0) 298.15 +7000.0-10.0*T+GHSERB#;  3000 N !
+
+    PHASE FCC_A1 % 1 1.0 !
+      CONSTITUENT FCC_A1 :A,B: !
+      PARAMETER G(FCC_A1,A;0) 298.15 +GHSERA#; 3000 N !
+      PARAMETER G(FCC_A1,B;0) 298.15 +GHSERB#; 3000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb)?
+    ferrocal.model.compile_system(db, ["A", "B"], .Some(["LIQUID", "FCC_A1"]))?
+}
+
+priv fn build_eutectic_ab() -> ferrocal.model.CompiledSystem fails { ferrocal.FerrocalError } {
+    let tdb: str = """
+    ELEMENT /- ELECTRON_GAS 0.0 0.0 0.0 !
+    ELEMENT VA VACUUM       0.0 0.0 0.0 !
+    ELEMENT A  FCC_A1       26.981539 0.0 0.0 !
+    ELEMENT B  FCC_A1       63.546    0.0 0.0 !
+
+    FUNCTION GHSERA 298.15 -25.0*T*LN(T); 3000 N !
+    FUNCTION GHSERB 298.15 -25.0*T*LN(T); 3000 N !
+    FUNCTION GLIQA  298.15 +10000.0-10.0*T+GHSERA#; 3000 N !
+    FUNCTION GLIQB  298.15 +9000.0-10.0*T+GHSERB#;  3000 N !
+
+    PHASE LIQUID % 1 1.0 !
+      CONSTITUENT LIQUID :A,B: !
+      PARAMETER G(LIQUID,A;0) 298.15 +GLIQA#; 3000 N !
+      PARAMETER G(LIQUID,B;0) 298.15 +GLIQB#; 3000 N !
+
+    PHASE ALPHA % 1 1.0 !
+      CONSTITUENT ALPHA :A,B: !
+      PARAMETER G(ALPHA,A;0) 298.15 +GHSERA#;        3000 N !
+      PARAMETER G(ALPHA,B;0) 298.15 +4500.0+GHSERB#; 3000 N !
+
+    PHASE BETA % 1 1.0 !
+      CONSTITUENT BETA :A,B: !
+      PARAMETER G(BETA,A;0) 298.15 +4500.0+GHSERA#; 3000 N !
+      PARAMETER G(BETA,B;0) 298.15 +GHSERB#;        3000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb)?
+    ferrocal.model.compile_system(db, ["A", "B"], .Some(["LIQUID", "ALPHA", "BETA"]))?
+}
+
+priv fn build_quaternary_mobility() -> ferrocal.model.CompiledSystem fails { ferrocal.FerrocalError } {
+    let tdb: str = """
+    ELEMENT /- ELECTRON_GAS 0.0 0.0 0.0 !
+    ELEMENT VA VACUUM       0.0 0.0 0.0 !
+    ELEMENT FE BCC_A2       55.847 0.0 0.0 !
+    ELEMENT CR BCC_A2       51.996 0.0 0.0 !
+    ELEMENT NI FCC_A1       58.693 0.0 0.0 !
+    ELEMENT C  GRAPHITE     12.011 0.0 0.0 !
+
+    FUNCTION GHSERFE 298.15 -25.0*T*LN(T); 3000 N !
+    FUNCTION GHSERCR 298.15 -25.0*T*LN(T); 3000 N !
+    FUNCTION GHSERNI 298.15 -25.0*T*LN(T); 3000 N !
+    FUNCTION GHSERC  298.15 -25.0*T*LN(T); 3000 N !
+
+    PHASE LIQUID % 1 1.0 !
+      CONSTITUENT LIQUID :FE,CR,NI,C: !
+      PARAMETER G(LIQUID,FE;0) 298.15 +18000.0-10.0*T+GHSERFE#; 3000 N !
+      PARAMETER G(LIQUID,CR;0) 298.15 +14000.0-10.0*T+GHSERCR#; 3000 N !
+      PARAMETER G(LIQUID,NI;0) 298.15 +16000.0-10.0*T+GHSERNI#; 3000 N !
+      PARAMETER G(LIQUID,C;0)  298.15 +10000.0-10.0*T+GHSERC#;  3000 N !
+
+    PHASE FCC_A1 % 2 1.0 1.0 !
+      CONSTITUENT FCC_A1 :FE,CR,NI,C:VA: !
+      PARAMETER G(FCC_A1,FE:VA;0) 298.15 +GHSERFE#; 3000 N !
+      PARAMETER G(FCC_A1,CR:VA;0) 298.15 +GHSERCR#; 3000 N !
+      PARAMETER G(FCC_A1,NI:VA;0) 298.15 +GHSERNI#; 3000 N !
+      PARAMETER G(FCC_A1,C:VA;0)  298.15 +GHSERC#;  3000 N !
+      PARAMETER MQ(FCC_A1&FE,FE:VA;0) 298.15 -260000.0-80.0*T; 3000 N !
+      PARAMETER MQ(FCC_A1&FE,CR:VA;0) 298.15 -260000.0-80.0*T; 3000 N !
+      PARAMETER MQ(FCC_A1&FE,NI:VA;0) 298.15 -260000.0-80.0*T; 3000 N !
+      PARAMETER MQ(FCC_A1&FE,C:VA;0)  298.15 -260000.0-80.0*T; 3000 N !
+      PARAMETER MQ(FCC_A1&C,FE:VA;0)  298.15 -90000.0-80.0*T;  3000 N !
+      PARAMETER MQ(FCC_A1&C,CR:VA;0)  298.15 -90000.0-80.0*T;  3000 N !
+      PARAMETER MQ(FCC_A1&C,NI:VA;0)  298.15 -90000.0-80.0*T;  3000 N !
+      PARAMETER MQ(FCC_A1&C,C:VA;0)   298.15 -90000.0-80.0*T;  3000 N !
+    """
+    let db = ferrocal.tdb.parse_tdb(tdb)?
+    ferrocal.model.compile_system(db, ["FE", "CR", "NI", "C", "VA"], .Some(["LIQUID", "FCC_A1"]))?
+}
+
+priv fn find_elem_idx(elems: Vec<str>, name: str) -> u64 {
+    for i in 0..elems.len() {
+        if elems[i] == name {
+            return i
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// 1. Exact Analytical Gulliver-Scheil Power-Law Verification
+// ---------------------------------------------------------------------------
+
+test "gulliver scheil matches analytical power law on binary isomorphous alloy" {
+    let sys = build_isomorphous_ab()?
+    let x0: Vec<f64> = [0.95, 0.05]
+    let cfg: ScheilConfig = ScheilConfig.default("LIQUID", 680.0, 1.0)
+    let res: ScheilResult = simulate_solidification(sys, x0, cfg)?
+
+    assert res.converged
+    assert res.method == "scheil"
+    assert max_mass_balance_error(res, x0) < 1.0e-8
+
+    // Pure A melts at T_m = 1000 K; dilute B (x_B0 = 0.05) has partition coefficient
+    // k = exp((G_L^B - G_S^B) / (R * T)) = exp((7000 - 10*T) / (R * T)).
+    let t_m: f64 = 1000.0
+    let t_l: f64 = res.t_liquidus
+    assert t_l > 970.0 && t_l < t_m
+
+    let checked_points: u64 = 0
+    for i in 0..res.steps.len() {
+        let fl: f64 = res.steps[i].fraction_liquid
+        let t: f64 = res.steps[i].temperature
+        if fl > 0.15 && fl < 0.85 && t < t_l - 2.0 {
+            // Evaluate analytical k at midpoint temperature for local power-law check.
+            let t_mid: f64 = 0.5 * (t_l + t)
+            let k_part: f64 = ((7000.0 - 10.0 * t_mid) / (ferrocal.R_GAS * t_mid)).exp()
+            let fl_analytic: f64 = ((t_m - t) / (t_m - t_l)).pow(1.0 / (k_part - 1.0))
+            assert (fl - fl_analytic).abs() < 0.08
+            // Verify solute enrichment x_L(B) = x_0 * f_L^(k - 1).
+            let xl_b_analytic: f64 = x0[1] * fl.pow(k_part - 1.0)
+            assert (res.steps[i].x_liquid[1] - xl_b_analytic).abs() < 0.025
+            checked_points += 1
+        }
+    }
+    assert checked_points >= 3
+}
+
+// ---------------------------------------------------------------------------
+// 2. Equilibrium (Lever) vs Gulliver-Scheil Solidus & Eutectic Ordering
+// ---------------------------------------------------------------------------
+
+test "equilibrium lever rule vs gulliver scheil solidus and freezing range ordering" {
+    let sys = build_eutectic_ab()?
+    let x0: Vec<f64> = [0.75, 0.25]
+
+    let scheil: ScheilResult = simulate_scheil(sys, x0, "LIQUID", 650.0, 2.0)?
+    let lever: ScheilResult = simulate_equilibrium_solidification(sys, x0, "LIQUID", 650.0, 2.0)?
+
+    assert scheil.converged
+    assert lever.converged
+    assert scheil.method == "scheil"
+    assert lever.method == "equilibrium"
+    assert max_mass_balance_error(scheil, x0) < 1.0e-4
+    assert max_mass_balance_error(lever, x0) < 1.0e-4
+
+    // Both share the same liquidus temperature.
+    assert test_approx_eq(scheil.t_liquidus, lever.t_liquidus, 0.5)
+    // Gulliver-Scheil depresses solidus and widens freezing range vs Lever rule.
+    assert scheil.t_solidus < lever.t_solidus
+    assert scheil.freezing_range > lever.freezing_range
+    // Scheil forms more secondary eutectic BETA phase than Equilibrium.
+    assert phase_final_amount(scheil, "BETA") > phase_final_amount(lever, "BETA")
+}
+
+// ---------------------------------------------------------------------------
+// 3. Clyne-Kurz, Ohnaka (Plate/Columnar) & Brody-Flemings Monotonic Interpolation
+// ---------------------------------------------------------------------------
+
+test "clyne kurz and ohnaka back diffusion interpolate monotonically between scheil and lever" {
+    // Verify analytical beta formulas and asymptotic limits.
+    assert test_approx_eq(brody_flemings_beta(0.25), 0.5, 1.0e-12)
+    assert test_approx_eq(brody_flemings_beta(2.0), 1.0, 1.0e-12)
+    assert test_approx_eq(clyne_kurz_beta(0.0), 0.0, 1.0e-12)
+    assert test_approx_eq(clyne_kurz_beta(1.0e8), 1.0, 1.0e-6)
+    assert test_approx_eq(ohnaka_plate_beta(0.5), 0.5, 1.0e-12)
+    assert test_approx_eq(ohnaka_columnar_beta(0.25), 0.5, 1.0e-12)
+    assert test_approx_eq(fourier_alpha(1.0e-12, 100.0, 10.0, 10.0e-6), 0.4, 1.0e-12)
+
+    let sys = build_eutectic_ab()?
+    let x0: Vec<f64> = [0.75, 0.25]
+
+    let cfg_sc: ScheilConfig = ScheilConfig.default("LIQUID", 650.0, 2.0)
+    let res_sc: ScheilResult = simulate_solidification(sys, x0, cfg_sc)?
+
+    let cfg_ck: ScheilConfig = ScheilConfig.default("LIQUID", 650.0, 2.0)
+    cfg_ck.model = .ClyneKurz(0.5)
+    let res_ck: ScheilResult = simulate_solidification(sys, x0, cfg_ck)?
+
+    let cfg_op: ScheilConfig = ScheilConfig.default("LIQUID", 650.0, 2.0)
+    cfg_op.model = .OhnakaPlate(0.5)
+    let res_op: ScheilResult = simulate_solidification(sys, x0, cfg_op)?
+
+    let cfg_oc: ScheilConfig = ScheilConfig.default("LIQUID", 650.0, 2.0)
+    cfg_oc.model = .OhnakaColumnar(0.5)
+    let res_oc: ScheilResult = simulate_solidification(sys, x0, cfg_oc)?
+
+    let cfg_eq: ScheilConfig = ScheilConfig.default("LIQUID", 650.0, 2.0)
+    cfg_eq.model = .Equilibrium
+    let res_eq: ScheilResult = simulate_solidification(sys, x0, cfg_eq)?
+
+    assert res_sc.converged && res_ck.converged && res_op.converged && res_oc.converged && res_eq.converged
+    assert max_mass_balance_error(res_ck, x0) < 1.0e-8
+    assert max_mass_balance_error(res_op, x0) < 1.0e-8
+    assert max_mass_balance_error(res_oc, x0) < 1.0e-8
+
+    assert res_sc.t_solidus <= res_ck.t_solidus + 1.0e-3
+    assert res_ck.t_solidus <= res_eq.t_solidus + 1.0e-3
+    assert res_sc.t_solidus <= res_op.t_solidus + 1.0e-3
+    assert res_op.t_solidus <= res_oc.t_solidus + 1.0e-3
+    assert res_oc.t_solidus <= res_eq.t_solidus + 1.0e-3
+
+    assert phase_final_amount(res_sc, "BETA") + 1.0e-6 >= phase_final_amount(res_ck, "BETA")
+    assert phase_final_amount(res_ck, "BETA") + 1.0e-6 >= phase_final_amount(res_eq, "BETA")
+}
+
+// ---------------------------------------------------------------------------
+// 4. Dynamic Arrhenius D(T) + PerSolute Distinct Interstitial/Substitutional
+// ---------------------------------------------------------------------------
+
+test "dynamic arrhenius clyne kurz and per solute interstitial back diffusion" {
+    let sys_eut = build_eutectic_ab()?
+    let x0_eut: Vec<f64> = [0.75, 0.25]
+
+    let cfg_fast: ScheilConfig = ScheilConfig.default("LIQUID", 650.0, 2.0)
+    cfg_fast.model = .DynamicClyneKurz {
+        d0_m2_s: 1.0e-4,
+        q_j_mol: 120000.0,
+        lambda_m: 20.0e-6,
+        cooling_rate_k_s: 500.0
+    }
+    let res_fast: ScheilResult = simulate_solidification(sys_eut, x0_eut, cfg_fast)?
+
+    let cfg_slow: ScheilConfig = ScheilConfig.default("LIQUID", 650.0, 2.0)
+    cfg_slow.model = .DynamicClyneKurz {
+        d0_m2_s: 1.0e-4,
+        q_j_mol: 120000.0,
+        lambda_m: 20.0e-6,
+        cooling_rate_k_s: 0.2
+    }
+    let res_slow: ScheilResult = simulate_solidification(sys_eut, x0_eut, cfg_slow)?
+
+    assert res_fast.converged && res_slow.converged
+    assert res_fast.method == "dynamic-clyne-kurz"
+    assert res_slow.beta > res_fast.beta
+    assert res_slow.t_solidus > res_fast.t_solidus
+    assert max_mass_balance_error(res_fast, x0_eut) < 1.0e-4
+    assert max_mass_balance_error(res_slow, x0_eut) < 1.0e-4
+
+    // PerSolute test on Fe-Cr-Ni-C: fast interstitial C vs slow substitutional Cr.
+    let sys_q = build_quaternary_mobility()?
+    let n_el: u64 = sys_q.elements.len()
+    let comp: Vec<f64> = Vec.filled(n_el, 0.0)
+    let fe_idx: u64 = find_elem_idx(sys_q.elements, "FE")
+    let cr_idx: u64 = find_elem_idx(sys_q.elements, "CR")
+    let ni_idx: u64 = find_elem_idx(sys_q.elements, "NI")
+    let c_idx: u64 = find_elem_idx(sys_q.elements, "C")
+    comp[fe_idx] = 0.70
+    comp[cr_idx] = 0.18
+    comp[ni_idx] = 0.10
+    comp[c_idx] = 0.02
+
+    let cfg_ps: ScheilConfig = ScheilConfig.default("LIQUID", 1200.0, 10.0)
+    cfg_ps.start_t = .Some(1780.0)
+    cfg_ps.model = .PerSolute {
+        solutes: [
+            SoluteBackDiffusion.new(c_idx, 1.0e-5, 80000.0, 20.0e-6, 10.0),
+            SoluteBackDiffusion.new(cr_idx, 1.0e-5, 280000.0, 20.0e-6, 10.0)
+        ],
+        geometry: .ClyneKurz
+    }
+    let res_ps: ScheilResult = simulate_solidification(sys_q, comp, cfg_ps)?
+
+    let cfg_sc: ScheilConfig = ScheilConfig.default("LIQUID", 1200.0, 10.0)
+    cfg_sc.start_t = .Some(1780.0)
+    let res_sc: ScheilResult = simulate_solidification(sys_q, comp, cfg_sc)?
+
+    assert res_ps.converged && res_sc.converged
+    assert res_ps.method == "per-solute"
+    assert res_ps.solute_betas[c_idx] > 0.9
+    assert res_ps.solute_betas[cr_idx] < 0.05
+    assert max_mass_balance_error(res_ps, comp) < 1.0e-8
+
+    // Fast back-diffusing interstitial C enriches liquid less than pure Scheil.
+    let max_c_ps: f64 = 0.0
+    for i in 0..res_ps.steps.len() {
+        if res_ps.steps[i].fraction_liquid > 0.05 && res_ps.steps[i].x_liquid[c_idx] > max_c_ps {
+            max_c_ps = res_ps.steps[i].x_liquid[c_idx]
+        }
+    }
+    let max_c_sc: f64 = 0.0
+    for i in 0..res_sc.steps.len() {
+        if res_sc.steps[i].fraction_liquid > 0.05 && res_sc.steps[i].x_liquid[c_idx] > max_c_sc {
+            max_c_sc = res_sc.steps[i].x_liquid[c_idx]
+        }
+    }
+    assert max_c_ps < max_c_sc
+}
+
+// ---------------------------------------------------------------------------
+// 5. TdbMobility Reading MQ Directly from Compiled TDB
+// ---------------------------------------------------------------------------
+
+test "tdb mobility back diffusion reads MQ parameters from compiled TDB" {
+    let sys = build_quaternary_mobility()?
+    let n_el: u64 = sys.elements.len()
+    let comp: Vec<f64> = Vec.filled(n_el, 0.0)
+    let fe_idx: u64 = find_elem_idx(sys.elements, "FE")
+    let cr_idx: u64 = find_elem_idx(sys.elements, "CR")
+    let ni_idx: u64 = find_elem_idx(sys.elements, "NI")
+    let c_idx: u64 = find_elem_idx(sys.elements, "C")
+    comp[fe_idx] = 0.70
+    comp[cr_idx] = 0.18
+    comp[ni_idx] = 0.10
+    comp[c_idx] = 0.02
+
+    let cfg_ck: ScheilConfig = ScheilConfig.default("LIQUID", 1200.0, 10.0)
+    cfg_ck.start_t = .Some(1780.0)
+    cfg_ck.model = .TdbMobility {
+        lambda_m: 20.0e-6,
+        cooling_rate_k_s: 10.0,
+        geometry: .ClyneKurz,
+        fallback_d_m2_s: 0.0
+    }
+    let res_ck: ScheilResult = simulate_solidification(sys, comp, cfg_ck)?
+
+    let cfg_oc: ScheilConfig = ScheilConfig.default("LIQUID", 1200.0, 10.0)
+    cfg_oc.start_t = .Some(1780.0)
+    cfg_oc.model = .TdbMobility {
+        lambda_m: 20.0e-6,
+        cooling_rate_k_s: 10.0,
+        geometry: .OhnakaColumnar,
+        fallback_d_m2_s: 0.0
+    }
+    let res_oc: ScheilResult = simulate_solidification(sys, comp, cfg_oc)?
+
+    assert res_ck.converged && res_oc.converged
+    assert res_ck.method == "tdb-clyne-kurz"
+    assert res_oc.method == "tdb-ohnaka-columnar"
+    assert max_mass_balance_error(res_ck, comp) < 1.0e-8
+    assert max_mass_balance_error(res_oc, comp) < 1.0e-8
+
+    // C has much higher TDB mobility (MQ = -90 kJ/mol) than Fe (-260 kJ/mol).
+    assert res_ck.solute_betas[c_idx] > res_ck.solute_betas[fe_idx]
+    assert res_ck.solute_betas[c_idx] > 0.5
+    // CR and NI have no MQ parameters and fallback_d_m2_s == 0.0.
+    assert test_approx_eq(res_ck.solute_betas[cr_idx], 0.0, 1.0e-12)
+    assert test_approx_eq(res_ck.solute_betas[ni_idx], 0.0, 1.0e-12)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Kou (2015), Clyne-Davies (1975) & Latent Heat Curve Verification
+// ---------------------------------------------------------------------------
+
+test "kou clyne davies hot cracking metrics and latent heat cp_eff curve" {
+    // Part A: Analytical PCHIP verification on T(f_s) = 1000 - 250 * sqrt(f_s).
+    let synth_steps: Vec<ScheilStep> = []
+    let synth_temps: Vec<f64> = []
+    let synth_hm: Vec<f64> = []
+    let synth_fl: Vec<f64> = []
+    let synth_fs: Vec<f64> = []
+    let synth_xl: Vec<Vec<f64>> = []
+    for i in 0..101 {
+        let f_s: f64 = i.to_f64() / 100.0
+        let t: f64 = 1000.0 - 250.0 * f_s.sqrt()
+        let h: f64 = 30000.0 - 10000.0 * f_s + 25.0 * (t - 750.0)
+        synth_steps.push(ScheilStep {
+            temperature: t,
+            fraction_liquid: 1.0 - f_s,
+            fraction_solid: f_s,
+            x_liquid: [0.5, 0.5],
+            solid_phases: [],
+            enthalpy: h
+        })
+        synth_temps.push(t)
+        synth_hm.push(h)
+        synth_fl.push(1.0 - f_s)
+        synth_fs.push(f_s)
+        synth_xl.push([0.5, 0.5])
+    }
+
+    let synth_res: ScheilResult = ScheilResult {
+        elements: ["A", "B"],
+        liquid_phase: "LIQUID",
+        method: "synthetic",
+        beta: 0.0,
+        solute_betas: [0.0, 0.0],
+        steps: synth_steps,
+        temperatures: synth_temps,
+        fraction_liquid: synth_fl,
+        fraction_solid: synth_fs,
+        x_liquid: synth_xl,
+        hm_cumulative: synth_hm,
+        phase_amounts: [],
+        t_liquidus: 1000.0,
+        t_solidus: 750.0,
+        freezing_range: 250.0,
+        latent_heat_j_mol: 16250.0,
+        eutectic_fraction: 0.0,
+        invariant_temperature: .None,
+        converged: true,
+        message: .None
+    }
+
+    let hc: HotCrackingMetrics = compute_hot_cracking_metrics(synth_res)
+    assert (hc.kou_index - 250.0).abs() < 1.0
+    assert hc.kou_peak_fs >= KOU_FS_MIN && hc.kou_peak_fs <= KOU_FS_MAX
+    assert hc.t_vulnerable_k > 0.0 && hc.t_relaxation_k > 0.0
+    let expected_cd: f64 = (0.99f64.sqrt() - 0.90f64.sqrt()) / (0.90f64.sqrt() - 0.40f64.sqrt())
+    assert (hc.clyne_davies_csc - expected_cd).abs() < 1.0e-3
+
+    // Part B: Real CALPHAD solid-solution freezing curve latent heat & Cp_eff peak.
+    let sys = build_eutectic_ab()?
+    let x0: Vec<f64> = [0.88, 0.12]
+    let res: ScheilResult = simulate_equilibrium_solidification(sys, x0, "LIQUID", 700.0, 2.0)?
+    assert res.converged
+
+    let metrics: HotCrackingMetrics = compute_hot_cracking_metrics(res)
+    assert metrics.kou_index.is_finite() && metrics.kou_index > 0.0
+    assert metrics.clyne_davies_csc.is_finite() && metrics.clyne_davies_csc > 0.0
+
+    let lh: LatentHeatCurve = compute_latent_heat_curve(res)
+    assert lh.total_latent_heat_j_mol.is_finite() && lh.total_latent_heat_j_mol > 0.0
+    assert lh.cp_eff_j_mol_k.len() == res.temperatures.len()
+
+    let max_cp: f64 = 0.0
+    for i in 0..lh.cp_eff_j_mol_k.len() {
+        assert lh.cp_eff_j_mol_k[i].is_finite() && lh.cp_eff_j_mol_k[i] >= 0.0
+        if lh.cp_eff_j_mol_k[i] > max_cp {
+            max_cp = lh.cp_eff_j_mol_k[i]
+        }
+    }
+    // Latent heat release produces a Cp_eff peak significantly above baseline sensible Cp (25 J/mol/K).
+    assert max_cp > 40.0
+}
+
+// ---------------------------------------------------------------------------
+// 7. Batch Alloy Screening Across Compositions
+// ---------------------------------------------------------------------------
+
+test "screen alloys evaluates multiple compositions with consistent metrics" {
+    let sys = build_eutectic_ab()?
+    let cfg: ScheilConfig = ScheilConfig.default("LIQUID", 650.0, 5.0)
+    cfg.start_t = .Some(1020.0)
+    cfg.model = .ClyneKurz(0.2)
+
+    let comps: Vec<Vec<f64>> = [
+        [0.95, 0.05],
+        [0.85, 0.15],
+        [0.75, 0.25],
+        [0.65, 0.35],
+        [0.55, 0.45]
+    ]
+    let screened: Vec<AlloyScreenResult> = screen_alloys(sys, comps, cfg)?
+    assert screened.len() == 5
+
+    for i in 0..screened.len() {
+        assert screened[i].converged
+        assert screened[i].latent_heat_j_mol > 0.0
+        assert screened[i].t_liquidus > screened[i].t_solidus
+        assert screened[i].kou_index.is_finite()
+        assert max_mass_balance_error(screened[i].result, comps[i]) < 1.0e-8
+    }
+}

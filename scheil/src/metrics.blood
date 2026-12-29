@@ -1,0 +1,400 @@
+namespace ferro_scheil
+
+/// Lower solid fraction bound for Kou (2015) cracking susceptibility index.
+pub const KOU_FS_MIN: f64 = 0.87
+
+/// Upper solid fraction bound for Kou (2015) cracking susceptibility index.
+pub const KOU_FS_MAX: f64 = 0.99
+
+priv const KOU_GRID_POINTS: u64 = 481
+
+/// Clyne-Davies (1975) solid fraction limits for stress relaxation vs vulnerable regimes.
+pub const CD_FS_RELAX_START: f64 = 0.40
+pub const CD_FS_TRANSITION: f64 = 0.90
+pub const CD_FS_VULN_END: f64 = 0.99
+
+/// Solidification hot-cracking susceptibility metrics (Kou 2015 and Clyne-Davies 1975).
+@derive(Copy)
+pub struct HotCrackingMetrics {
+    /// Kou (2015) cracking index: `max_{0.87 <= f_s <= 0.99} |dT / d(f_s^0.5)|` [K].
+    pub kou_index: f64
+    /// Solid fraction `f_s` where the Kou peak slope occurs.
+    pub kou_peak_fs: f64
+    /// Temperature `T` [K] where the Kou peak slope occurs.
+    pub kou_peak_t: f64
+    /// Clyne-Davies (1975) CSC: `(T(0.90) - T(0.99)) / (T(0.40) - T(0.90))` [-].
+    pub clyne_davies_csc: f64
+    /// Vulnerable temperature interval `T(0.90) - T(0.99)` [K].
+    pub t_vulnerable_k: f64
+    /// Stress-relaxation temperature interval `T(0.40) - T(0.90)` [K].
+    pub t_relaxation_k: f64
+}
+
+/// Enthalpy release and effective heat capacity curve along solidification.
+pub struct LatentHeatCurve {
+    pub temperatures: Vec<f64>
+    pub enthalpy_j_mol: Vec<f64>
+    pub cp_eff_j_mol_k: Vec<f64>
+    pub total_latent_heat_j_mol: f64
+}
+
+/// Monotone piecewise cubic Hermite interpolator (Fritsch-Carlson PCHIP).
+/// Guarantees monotonicity without overshoot on non-increasing `T(f_s)` curves and
+/// yields exact zero slope on flat eutectic plateaus.
+pub struct PchipCurve {
+    x: Vec<f64>
+    y: Vec<f64>
+    m: Vec<f64>
+}
+
+priv fn metrics_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn metrics_min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn metrics_max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn metrics_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn signum_f64(x: f64) -> f64 {
+    if x > 0.0 {
+        1.0
+    } else if x < 0.0 {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
+priv fn copysign_f64(mag: f64, sgn: f64) -> f64 {
+    if sgn < 0.0 {
+        -mag.abs()
+    } else {
+        mag.abs()
+    }
+}
+
+priv fn pchip_endpoint_slope(h1: f64, h2: f64, d1: f64, d2: f64) -> f64 {
+    let d: f64 = ((2.0 * h1 + h2) * d1 - h1 * d2) / (h1 + h2)
+    if signum_f64(d) != signum_f64(d1) {
+        d = 0.0
+    } else if signum_f64(d1) != signum_f64(d2) && d.abs() > (3.0 * d1).abs() {
+        d = 3.0 * d1
+    }
+    d
+}
+
+/// Constructs a Fritsch-Carlson PCHIP curve from strictly increasing `x` knots and matching `y` values.
+pub fn PchipCurve.new(x: Vec<f64>, y: Vec<f64>) -> Option<PchipCurve> {
+    let n: u64 = x.len()
+    if n < 2 || n != y.len() {
+        return .None
+    }
+    for i in 0..(n - 1) {
+        if !x[i].is_finite() || !x[i + 1].is_finite() || x[i + 1] <= x[i] {
+            return .None
+        }
+        if !y[i].is_finite() {
+            return .None
+        }
+    }
+    if !y[n - 1].is_finite() {
+        return .None
+    }
+
+    let h: Vec<f64> = []
+    let delta: Vec<f64> = []
+    for i in 0..(n - 1) {
+        let hi: f64 = x[i + 1] - x[i]
+        h.push(hi)
+        delta.push((y[i + 1] - y[i]) / hi)
+    }
+
+    let m: Vec<f64> = Vec.filled(n, 0.0)
+    if n == 2 {
+        m[0] = delta[0]
+        m[1] = delta[0]
+        return .Some(PchipCurve { x: x.clone(), y: y.clone(), m: m })
+    }
+
+    for k in 1..(n - 1) {
+        let d0: f64 = delta[k - 1]
+        let d1: f64 = delta[k]
+        if d0 == 0.0 || d1 == 0.0 || signum_f64(d0) != signum_f64(d1) {
+            m[k] = 0.0
+        } else {
+            let w1: f64 = 2.0 * h[k] + h[k - 1]
+            let w2: f64 = h[k] + 2.0 * h[k - 1]
+            m[k] = (w1 + w2) / (w1 / d0 + w2 / d1)
+        }
+    }
+
+    m[0] = pchip_endpoint_slope(h[0], h[1], delta[0], delta[1])
+    m[n - 1] = pchip_endpoint_slope(h[n - 2], h[n - 3], delta[n - 2], delta[n - 3])
+
+    .Some(PchipCurve { x: x.clone(), y: y.clone(), m: m })
+}
+
+pub fn PchipCurve.x_min(c: PchipCurve) -> f64 {
+    c.x[0]
+}
+
+pub fn PchipCurve.x_max(c: PchipCurve) -> f64 {
+    c.x[c.x.len() - 1]
+}
+
+/// Evaluates `(value, dy_dx)` at `xq`, clamped to `[x_min, x_max]`.
+pub fn PchipCurve.eval_and_deriv(c: PchipCurve, xq_raw: f64) -> (f64, f64) {
+    let n: u64 = c.x.len()
+    let xq: f64 = metrics_clamp_f64(xq_raw, c.x[0], c.x[n - 1])
+
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while hi - lo > 1 {
+        let mid: u64 = (lo + hi) / 2
+        if c.x[mid] <= xq {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+
+    let h: f64 = c.x[hi] - c.x[lo]
+    let t: f64 = (xq - c.x[lo]) / h
+    let t2: f64 = t * t
+    let t3: f64 = t2 * t
+
+    let h00: f64 = 2.0 * t3 - 3.0 * t2 + 1.0
+    let h10: f64 = t3 - 2.0 * t2 + t
+    let h01: f64 = -2.0 * t3 + 3.0 * t2
+    let h11: f64 = t3 - t2
+
+    let dh00: f64 = 6.0 * t2 - 6.0 * t
+    let dh10: f64 = 3.0 * t2 - 4.0 * t + 1.0
+    let dh01: f64 = -6.0 * t2 + 6.0 * t
+    let dh11: f64 = 3.0 * t2 - 2.0 * t
+
+    let val: f64 = h00 * c.y[lo]
+        + h10 * h * c.m[lo]
+        + h01 * c.y[hi]
+        + h11 * h * c.m[hi]
+    let dydx: f64 = (dh00 * c.y[lo] + dh01 * c.y[hi]) / h
+        + dh10 * c.m[lo]
+        + dh11 * c.m[hi]
+    (val, dydx)
+}
+
+pub fn PchipCurve.eval(c: PchipCurve, xq: f64) -> f64 {
+    let (val, _) = c.eval_and_deriv(xq)
+    val
+}
+
+/// Builds a strictly increasing `(f_s, T)` monotone PCHIP curve from solidification steps.
+pub fn build_t_of_fs_curve(steps: Vec<ScheilStep>) -> Option<PchipCurve> {
+    if steps.len() < 2 {
+        return .None
+    }
+
+    let raw_fs: Vec<f64> = []
+    let raw_t: Vec<f64> = []
+    for i in 0..steps.len() {
+        let fs_val: f64 = steps[i].fraction_solid
+        let t_val: f64 = steps[i].temperature
+        if fs_val.is_finite() && t_val.is_finite() {
+            raw_fs.push(metrics_clamp_f64(fs_val, 0.0, 1.0))
+            raw_t.push(t_val)
+        }
+    }
+    let m: u64 = raw_fs.len()
+    if m < 2 {
+        return .None
+    }
+
+    // Insertion sort by ascending f_s, and for equal f_s place higher temperature first.
+    for i in 1..m {
+        let kf: f64 = raw_fs[i]
+        let kt: f64 = raw_t[i]
+        let j: u64 = i
+        while j > 0 && (raw_fs[j - 1] > kf || (raw_fs[j - 1] == kf && raw_t[j - 1] < kt)) {
+            raw_fs[j] = raw_fs[j - 1]
+            raw_t[j] = raw_t[j - 1]
+            j -= 1
+        }
+        raw_fs[j] = kf
+        raw_t[j] = kt
+    }
+
+    let dedup_tol: f64 = 1.0e-10
+    let fs: Vec<f64> = []
+    let temps: Vec<f64> = []
+
+    for i in 0..m {
+        let f: f64 = raw_fs[i]
+        let t: f64 = raw_t[i]
+        if !fs.is_empty() {
+            let last_idx: u64 = fs.len() - 1
+            if (f - fs[last_idx]).abs() <= dedup_tol {
+                if f <= dedup_tol {
+                    // For f_s == 0, retain the lowest temperature (true liquidus).
+                    if t < temps[last_idx] {
+                        temps[last_idx] = t
+                    }
+                } else if f >= 1.0 - dedup_tol {
+                    // For f_s == 1, retain the highest temperature (true solidus / invariant).
+                    if t > temps[last_idx] {
+                        temps[last_idx] = t
+                    }
+                } else if t < temps[last_idx] {
+                    temps[last_idx] = t
+                }
+                continue
+            }
+        }
+        let t_mono: f64 = if !temps.is_empty() {
+            metrics_min_f64(t, temps[temps.len() - 1])
+        } else {
+            t
+        }
+        fs.push(f)
+        temps.push(t_mono)
+    }
+
+    PchipCurve.new(fs, temps)
+}
+
+/// Computes Kou (2015) and Clyne-Davies (1975) solidification hot-cracking metrics.
+pub fn compute_hot_cracking_metrics(res: ScheilResult) -> HotCrackingMetrics {
+    let .Some(curve) = build_t_of_fs_curve(res.steps) else {
+        return HotCrackingMetrics {
+            kou_index: 0.0,
+            kou_peak_fs: 0.0,
+            kou_peak_t: 0.0,
+            clyne_davies_csc: 0.0,
+            t_vulnerable_k: 0.0,
+            t_relaxation_k: 0.0
+        }
+    }
+
+    // Kou (2015): max_{0.87 <= f_s <= 0.99} |dT / d(f_s^0.5)| = max |2 * sqrt(f_s) * dT/df_s|.
+    let lo: f64 = metrics_max_f64(KOU_FS_MIN, curve.x_min())
+    let hi: f64 = metrics_min_f64(KOU_FS_MAX, curve.x_max())
+    let kou_index: f64 = 0.0
+    let kou_peak_fs: f64 = lo
+    let kou_peak_t: f64 = curve.eval(lo)
+
+    if hi > lo {
+        for i in 0..KOU_GRID_POINTS {
+            let alpha: f64 = i.to_f64() / (KOU_GRID_POINTS - 1).to_f64()
+            let f_s: f64 = lo + alpha * (hi - lo)
+            let (t_val, dt_dfs) = curve.eval_and_deriv(f_s)
+            let slope: f64 = (2.0 * f_s.sqrt() * dt_dfs).abs()
+            if slope.is_finite() && slope > kou_index {
+                kou_index = slope
+                kou_peak_fs = f_s
+                kou_peak_t = t_val
+            }
+        }
+    }
+
+    // Clyne-Davies (1975): (T(0.90) - T(0.99)) / (T(0.40) - T(0.90)).
+    let t_vulnerable_k: f64 = 0.0
+    let t_relaxation_k: f64 = 0.0
+    let clyne_davies_csc: f64 = 0.0
+    if curve.x_min() <= CD_FS_RELAX_START + 1.0e-9 && curve.x_max() >= CD_FS_VULN_END - 1.0e-9 {
+        let t_40: f64 = curve.eval(CD_FS_RELAX_START)
+        let t_90: f64 = curve.eval(CD_FS_TRANSITION)
+        let t_99: f64 = curve.eval(CD_FS_VULN_END)
+        t_vulnerable_k = metrics_max_f64(t_90 - t_99, 0.0)
+        t_relaxation_k = metrics_max_f64(t_40 - t_90, 0.0)
+        if t_relaxation_k > 1.0e-12 {
+            clyne_davies_csc = t_vulnerable_k / t_relaxation_k
+        } else if t_vulnerable_k > 1.0e-12 {
+            clyne_davies_csc = std.f64.INFINITY
+        } else {
+            clyne_davies_csc = 0.0
+        }
+    }
+
+    HotCrackingMetrics {
+        kou_index: kou_index,
+        kou_peak_fs: kou_peak_fs,
+        kou_peak_t: kou_peak_t,
+        clyne_davies_csc: clyne_davies_csc,
+        t_vulnerable_k: t_vulnerable_k,
+        t_relaxation_k: t_relaxation_k
+    }
+}
+
+/// Computes effective molar heat capacity `cp_eff(T) = dH/dT` [J/(mol-atom * K)]
+/// using safe finite differences along a cooling path.
+pub fn compute_cp_eff(temperatures: Vec<f64>, enthalpy: Vec<f64>) -> Vec<f64> {
+    let n: u64 = metrics_min_u64(temperatures.len(), enthalpy.len())
+    if n == 0 {
+        return []
+    }
+    if n == 1 {
+        return [0.0]
+    }
+
+    let min_dt: f64 = 1.0e-6
+    let cp: Vec<f64> = Vec.filled(n, 0.0)
+
+    for i in 0..n {
+        let t_a: f64 = 0.0
+        let h_a: f64 = 0.0
+        let t_b: f64 = 0.0
+        let h_b: f64 = 0.0
+        if i == 0 {
+            t_a = temperatures[0]
+            h_a = enthalpy[0]
+            t_b = temperatures[1]
+            h_b = enthalpy[1]
+        } else if i == n - 1 {
+            t_a = temperatures[n - 2]
+            h_a = enthalpy[n - 2]
+            t_b = temperatures[n - 1]
+            h_b = enthalpy[n - 1]
+        } else {
+            t_a = temperatures[i - 1]
+            h_a = enthalpy[i - 1]
+            t_b = temperatures[i + 1]
+            h_b = enthalpy[i + 1]
+        }
+
+        let dt: f64 = t_a - t_b
+        let dh: f64 = h_a - h_b
+        if dt.abs() >= min_dt && dh.is_finite() {
+            cp[i] = metrics_max_f64(dh / dt, 0.0)
+        } else if dh.is_finite() && dt.abs() > 0.0 {
+            cp[i] = metrics_max_f64(dh / copysign_f64(min_dt, dt), 0.0)
+        } else {
+            cp[i] = if i > 0 { cp[i - 1] } else { 0.0 }
+        }
+    }
+
+    cp
+}
+
+/// Computes enthalpy release and effective heat capacity `Cp_eff(T) = dH/dT` curve.
+pub fn compute_latent_heat_curve(res: ScheilResult) -> LatentHeatCurve {
+    let cp_eff: Vec<f64> = compute_cp_eff(res.temperatures, res.hm_cumulative)
+    LatentHeatCurve {
+        temperatures: res.temperatures.clone(),
+        enthalpy_j_mol: res.hm_cumulative.clone(),
+        cp_eff_j_mol_k: cp_eff,
+        total_latent_heat_j_mol: res.latent_heat_j_mol
+    }
+}

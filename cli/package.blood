@@ -1,0 +1,13 @@
+Package {
+    name: "ferrocal_cli"
+    version: "0.1.0"
+    entry: "ferrocal_cli.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Random, .Scheduler]
+    src: "src"
+    deps: [
+        Dep { name: "ferrocal", source: .Path { path: ".." }, caps: [] }
+        Dep { name: "ferro_scheil", source: .Path { path: "../scheil" }, caps: [] }
+        Dep { name: "ferro_espei", source: .Path { path: "../espei" }, caps: [] }
+        Dep { name: "ferro_kawin", source: .Path { path: "../kawin" }, caps: [] }
+    ]
+}

@@ -1,0 +1,245 @@
+namespace ferro_kawin
+
+priv const SHAPE_PI: f64 = 3.14159265358979323846
+priv const SHAPE_HALF_PI: f64 = 1.57079632679489661923
+
+/// Precipitate morphology geometry.
+@derive(Copy)
+pub enum PrecipitateShape {
+    /// Isotropic sphere (`aspect_ratio = 1`).
+    Sphere
+    /// Prolate spheroid / rod with semi-axes `(r, r, ar * r)` where `ar >= 1`.
+    Needle(f64)
+    /// Oblate spheroid / disc with semi-axes `(ar * r, ar * r, r)` where `ar >= 1`.
+    Plate(f64)
+    /// Square-cross-section prism `(2 * ar * r) x (2 * ar * r) x (2 * r)` where `ar >= 1`.
+    Cuboidal(f64)
+}
+
+/// Thermodynamic, kinetic, and geometric shape factors in the equivalent-spherical-radius
+/// (`R_eq`) formulation where `V = (4/3) * pi * R_eq^3`.
+@derive(Copy)
+pub struct ShapeFactors {
+    pub kinetic_factor: f64
+    pub eq_radius_factor: f64
+    pub aspect_ratio: f64
+    pub normal_factor: f64
+    pub volume_factor: f64
+}
+
+/// Coherent-to-incoherent elastic misfit strain energy model.
+@derive(Copy)
+pub struct StrainEnergySpec {
+    pub misfit: f64
+    pub shear_modulus_pa: f64
+    pub poisson_ratio: f64
+    pub r_coherent_m: Option<f64>
+}
+
+/// Clamps an `f64` to `[lo, hi]`.
+priv fn shape_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+/// Full-precision `atan(t)` for `t >= 0` using 4 half-angle reductions and an
+/// alternating Taylor series (truncation error < 1e-18).
+priv fn f64_atan_nonneg(t_in: f64) -> f64 {
+    if t_in <= 0.0 {
+        return 0.0
+    }
+    let recip: bool = t_in > 1.0
+    let t: f64 = if recip { 1.0 / t_in } else { t_in }
+
+    // Four half-angle reductions: atan(t) = 16 * atan(u), with u <= tan(pi/64) ~ 0.0491.
+    let u: f64 = t
+    for _ in 0..4 {
+        u = u / (1.0 + (1.0 + u * u).sqrt())
+    }
+    let u2: f64 = u * u
+    let u3: f64 = u * u2
+    let u5: f64 = u3 * u2
+    let u7: f64 = u5 * u2
+    let u9: f64 = u7 * u2
+    let u11: f64 = u9 * u2
+    let series: f64 = u - u3 / 3.0 + u5 / 5.0 - u7 / 7.0 + u9 / 9.0 - u11 / 11.0
+    let angle: f64 = 16.0 * series
+    if recip {
+        SHAPE_HALF_PI - angle
+    } else {
+        angle
+    }
+}
+
+/// Full-precision `asin(x)` for `x in [-1, 1]`.
+priv fn f64_asin(x: f64) -> f64 {
+    let xc: f64 = shape_clamp(x, -1.0, 1.0)
+    let neg: bool = xc < 0.0
+    let ax: f64 = xc.abs()
+    if ax >= 1.0 {
+        return if neg { -SHAPE_HALF_PI } else { SHAPE_HALF_PI }
+    }
+    let denom: f64 = (1.0 - ax * ax).sqrt()
+    let val: f64 = f64_atan_nonneg(ax / denom)
+    if neg { -val } else { val }
+}
+
+/// Full-precision `acos(x)` for `x in [-1, 1]`.
+priv fn f64_acos(x: f64) -> f64 {
+    SHAPE_HALF_PI - f64_asin(x)
+}
+
+/// Diffusion-controlled kinetic growth factor for an oblate spheroid (plate).
+priv fn plate_kinetic_factor(aspect_ratio: f64) -> f64 {
+    let ar: f64 = if aspect_ratio.is_finite() && aspect_ratio > 1.0 {
+        aspect_ratio
+    } else {
+        1.0
+    }
+    if ar <= 1.0 + 1.0e-7 {
+        return 1.0
+    }
+    let s: f64 = (ar * ar - 1.0).sqrt()
+    s / (ar.pow(2.0 / 3.0) * f64_acos(1.0 / ar))
+}
+
+/// Computes exact analytic prolate/oblate spheroid and cuboidal shape factors
+/// matching Kawin / `ferro-kawin`.
+pub fn compute_shape_factors(shape: PrecipitateShape) -> ShapeFactors {
+    match shape {
+        .Sphere => ShapeFactors {
+            kinetic_factor: 1.0,
+            eq_radius_factor: 1.0,
+            aspect_ratio: 1.0,
+            normal_factor: 1.0,
+            volume_factor: (4.0 / 3.0) * SHAPE_PI
+        }
+        .Needle(raw_ar) => {
+            let ar: f64 = if raw_ar.is_finite() && raw_ar > 1.0 { raw_ar } else { 1.0 }
+            let eq_r: f64 = ar.pow(1.0 / 3.0)
+            let vol: f64 = (4.0 / 3.0) * SHAPE_PI * ar
+            let norm: f64 = if ar <= 1.0 + 1.0e-7 {
+                1.0
+            } else {
+                let ecc: f64 = (1.0 - 1.0 / (ar * ar)).sqrt()
+                (1.0 + (ar / ecc) * f64_asin(ecc)) / (2.0 * ar.pow(2.0 / 3.0))
+            }
+            let kin: f64 = if ar <= 1.0 + 1.0e-7 {
+                1.0
+            } else {
+                let s: f64 = (ar * ar - 1.0).sqrt()
+                s / (eq_r * (ar + s).ln())
+            }
+            ShapeFactors {
+                kinetic_factor: kin,
+                eq_radius_factor: eq_r,
+                aspect_ratio: ar,
+                normal_factor: norm,
+                volume_factor: vol
+            }
+        }
+        .Plate(raw_ar) => {
+            let ar: f64 = if raw_ar.is_finite() && raw_ar > 1.0 { raw_ar } else { 1.0 }
+            let eq_r: f64 = ar.pow(2.0 / 3.0)
+            let vol: f64 = (4.0 / 3.0) * SHAPE_PI * ar * ar
+            let norm: f64 = if ar <= 1.0 + 1.0e-7 {
+                1.0
+            } else {
+                let ecc: f64 = (1.0 - 1.0 / (ar * ar)).sqrt()
+                let atanh_ecc: f64 = 0.5 * ((1.0 + ecc) / (1.0 - ecc)).ln()
+                eq_r * (1.0 + ((1.0 - ecc * ecc) / ecc) * atanh_ecc) / 2.0
+            }
+            let kin: f64 = plate_kinetic_factor(ar)
+            ShapeFactors {
+                kinetic_factor: kin,
+                eq_radius_factor: eq_r,
+                aspect_ratio: ar,
+                normal_factor: norm,
+                volume_factor: vol
+            }
+        }
+        .Cuboidal(raw_ar) => {
+            let ar: f64 = if raw_ar.is_finite() && raw_ar > 1.0 { raw_ar } else { 1.0 }
+            let ratio_v: f64 = 6.0 * ar * ar / SHAPE_PI
+            let eq_r: f64 = ratio_v.pow(1.0 / 3.0)
+            let vol: f64 = 8.0 * ar * ar
+            let area_over_r2: f64 = 8.0 * ar * (ar + 2.0)
+            let eq_area_over_r2: f64 = 4.0 * SHAPE_PI * ratio_v.pow(2.0 / 3.0)
+            let norm: f64 = area_over_r2 / eq_area_over_r2
+            let kin: f64 = 1.0643 * plate_kinetic_factor(ar)
+            ShapeFactors {
+                kinetic_factor: kin,
+                eq_radius_factor: eq_r,
+                aspect_ratio: ar,
+                normal_factor: norm,
+                volume_factor: vol
+            }
+        }
+    }
+}
+
+/// Computes fully coherent Eshelby elastic misfit strain energy density (J / m^3):
+/// `dG_el_0 = 2 * G * ((1 + nu) / (1 - nu)) * misfit^2`.
+pub fn coherent_strain_energy(spec: StrainEnergySpec) -> f64 {
+    if !spec.misfit.is_finite() || !spec.shear_modulus_pa.is_finite() || !spec.poisson_ratio.is_finite() {
+        return 0.0
+    }
+    if spec.shear_modulus_pa <= 0.0 {
+        return 0.0
+    }
+    let nu: f64 = shape_clamp(spec.poisson_ratio, -0.99, 0.4999)
+    let val: f64 = 2.0 * spec.shear_modulus_pa * ((1.0 + nu) / (1.0 - nu)) * spec.misfit * spec.misfit
+    if val.is_finite() && val > 0.0 { val } else { 0.0 }
+}
+
+/// Evaluates radius-dependent coherency-loss elastic strain energy (J / m^3).
+/// Returns full coherent strain energy when `r_coherent_m` is `.None`, or smoothly
+/// reduces `dG_el` via `0.5 * (1 - tanh((r - r_c) / (0.15 * r_c)))` when `r > r_c`.
+pub fn eval_strain_energy(spec: StrainEnergySpec, radius_m: f64) -> f64 {
+    let dg0: f64 = coherent_strain_energy(spec)
+    if dg0 <= 0.0 {
+        return 0.0
+    }
+    match spec.r_coherent_m {
+        .None => dg0
+        .Some(r_c) => {
+            if !r_c.is_finite() || r_c <= 0.0 || !radius_m.is_finite() {
+                return dg0
+            }
+            let w: f64 = (0.15 * r_c).max(1.0e-30)
+            let z: f64 = shape_clamp((radius_m - r_c) / w, -40.0, 40.0)
+            dg0 * 0.5 * (1.0 - z.tanh())
+        }
+    }
+}
+
+/// Evaluates effective elastic strain energy (J / m^3) for CNT nucleation at `r_star`.
+pub fn eval_nucleation_strain_energy(
+    spec: StrainEnergySpec,
+    dg_mol: f64,
+    gamma: f64,
+    vm_beta: f64,
+    shape: PrecipitateShape
+) -> f64 {
+    match spec.r_coherent_m {
+        .None => coherent_strain_energy(spec)
+        .Some(_) => {
+            let dg_el_0: f64 = eval_strain_energy(spec, 0.0)
+            if !dg_mol.is_finite() || !gamma.is_finite() || gamma <= 0.0 || !vm_beta.is_finite() || vm_beta <= 0.0 {
+                return dg_el_0
+            }
+            let dg_vol_0: f64 = dg_mol / vm_beta - dg_el_0
+            if dg_vol_0 <= 1.0e-12 {
+                return dg_el_0
+            }
+            let sf: ShapeFactors = compute_shape_factors(shape)
+            let r_star: f64 = 2.0 * gamma * sf.normal_factor / dg_vol_0
+            eval_strain_energy(spec, r_star)
+        }
+    }
+}

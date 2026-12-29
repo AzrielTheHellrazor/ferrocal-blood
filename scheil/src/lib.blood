@@ -1,0 +1,4 @@
+namespace ferro_scheil
+
+/// Version string of ferro-scheil.
+pub const VERSION: str = "0.1.0"

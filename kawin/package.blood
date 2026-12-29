@@ -1,0 +1,9 @@
+Package {
+    name: "ferro_kawin"
+    version: "0.1.0"
+    caps: []
+    src: "src"
+    deps: [
+        Dep { name: "ferrocal", source: .Path { path: ".." }, caps: [] }
+    ]
+}

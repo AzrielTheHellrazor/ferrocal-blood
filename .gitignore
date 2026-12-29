@@ -1,0 +1,7 @@
+.blood/
+*.blood-db/
+ferrocal-blood
+*.o
+*.dylib
+*.so
+.DS_Store

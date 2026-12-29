@@ -1,0 +1,4 @@
+namespace ferro_espei
+
+/// Version string of ferro-espei.
+pub const VERSION: str = "0.1.0"

@@ -1,0 +1,2331 @@
+namespace ferrocal.model
+
+/// Reference pressure for molar volume integration (1 bar in Pa).
+pub const P0_REF: f64 = 100000.0
+
+/// Lower cutoff for ideal-mixing site fraction logarithms.
+pub const IDMIX_SITEFRAC_LIMIT: f64 = 1.0e-12
+
+/// Molar mass of liquid water (H2O) in kg / mol.
+pub const WATER_MOLAR_MASS_KG: f64 = 0.01801528
+
+/// Universal Pitzer Debye-Huckel distance parameter b in kg^(1/2) / mol^(1/2).
+pub const PITZER_B: f64 = 1.2
+
+/// Pitzer decay constant alpha for 1-1, 1-2, and 2-1 electrolytes.
+pub const PITZER_ALPHA_11: f64 = 2.0
+
+/// Pitzer decay constant alpha for 2-2 and higher electrolytes.
+pub const PITZER_ALPHA_22: f64 = 1.4
+
+priv const MAX_FUNC_DEPTH: u64 = 32
+
+// ---------------------------------------------------------------------------
+// Compiled Expression Pool (Arena-Indexed)
+// ---------------------------------------------------------------------------
+
+/// Arena-indexed compiled expression node (zero string lookups during evaluation).
+@derive(Copy)
+pub enum CompiledExpr {
+    Const { v: f64 }
+    VarT
+    VarP
+    FuncIdx { idx: u64 }
+    ParamIdx { idx: u64 }
+    Neg { a: u64 }
+    Add { a: u64, b: u64 }
+    Sub { a: u64, b: u64 }
+    Mul { a: u64, b: u64 }
+    Div { a: u64, b: u64 }
+    PowInt { base: u64, exp: i64 }
+    Pow { base: u64, exp: u64 }
+    Ln { a: u64 }
+    Exp { a: u64 }
+    Abs { a: u64 }
+}
+
+/// Flat arena storing compiled expression nodes referenced by `u64` indices.
+pub struct CompiledExprPool {
+    pub nodes: Vec<CompiledExpr>
+}
+
+pub fn CompiledExprPool.new() -> CompiledExprPool {
+    CompiledExprPool { nodes: [] }
+}
+
+pub fn CompiledExprPool.push(mut p: CompiledExprPool, node: CompiledExpr) -> u64 {
+    let id: u64 = p.nodes.len()
+    p.nodes.push(node)
+    id
+}
+
+pub fn CompiledExprPool.const_node(mut p: CompiledExprPool, v: f64) -> u64 {
+    p.push(CompiledExpr.Const { v: v })
+}
+
+/// One temperature-interval branch `[t_min, t_max)` bound to a compiled expression node.
+@derive(Copy)
+pub struct CompiledBranch {
+    pub t_min: f64
+    pub t_max: f64
+    pub expr_id: u64
+}
+
+/// Piecewise temperature-dependent compiled expression.
+pub struct CompiledPiecewise {
+    pub branches: Vec<CompiledBranch>
+}
+
+// ---------------------------------------------------------------------------
+// Custom Runtime Energy Expression AST & Parser
+// ---------------------------------------------------------------------------
+
+/// Arena-indexed node for user-injected runtime phase energy expressions `Delta G(T, P, y)`.
+@derive(Copy)
+pub enum CustomExprNode {
+    Const { v: f64 }
+    Temp
+    Press
+    SiteFrac { idx: u64 }
+    Neg { a: u64 }
+    Add { a: u64, b: u64 }
+    Sub { a: u64, b: u64 }
+    Mul { a: u64, b: u64 }
+    Div { a: u64, b: u64 }
+    Pow { base: u64, exp: u64 }
+    Ln { a: u64 }
+    Exp { a: u64 }
+    Sqrt { a: u64 }
+    Abs { a: u64 }
+}
+
+/// Parsed runtime custom energy expression.
+pub struct CustomEnergyExpr {
+    pub nodes: Vec<CustomExprNode>
+    pub root: u64
+}
+
+/// Named custom runtime energy term attached to a `CompiledPhase`.
+pub struct CustomEnergyTerm {
+    pub name: str
+    pub expr: CustomEnergyExpr
+}
+
+priv struct CustomExprParser {
+    src: str
+    pos: u64
+    max_dof: u64
+    nodes: Vec<CustomExprNode>
+}
+
+priv fn CustomExprParser.push(mut p: CustomExprParser, node: CustomExprNode) -> u64 {
+    let id: u64 = p.nodes.len()
+    p.nodes.push(node)
+    id
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn CustomExprParser.skip_ws(mut p: CustomExprParser) {
+    while p.pos < p.src.len() && is_ascii_ws(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+}
+
+priv fn CustomExprParser.peek(mut p: CustomExprParser) -> Option<u8> {
+    p.skip_ws()
+    if p.pos < p.src.len() {
+        .Some(p.src.byte(p.pos))
+    } else {
+        .None
+    }
+}
+
+priv fn CustomExprParser.parse_add(mut p: CustomExprParser) -> u64 fails { ferrocal.FerrocalError } {
+    let lhs: u64 = p.parse_mul()?
+    while true {
+        let ch = p.peek()
+        if ch is .Some(43) {
+            p.pos += 1
+            let rhs: u64 = p.parse_mul()?
+            lhs = p.push(CustomExprNode.Add { a: lhs, b: rhs })
+        } else if ch is .Some(45) {
+            p.pos += 1
+            let rhs: u64 = p.parse_mul()?
+            lhs = p.push(CustomExprNode.Sub { a: lhs, b: rhs })
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn CustomExprParser.parse_mul(mut p: CustomExprParser) -> u64 fails { ferrocal.FerrocalError } {
+    let lhs: u64 = p.parse_unary()?
+    while true {
+        let ch = p.peek()
+        if ch is .Some(42) {
+            if p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) == 42 {
+                break
+            }
+            p.pos += 1
+            let rhs: u64 = p.parse_unary()?
+            lhs = p.push(CustomExprNode.Mul { a: lhs, b: rhs })
+        } else if ch is .Some(47) {
+            p.pos += 1
+            let rhs: u64 = p.parse_unary()?
+            lhs = p.push(CustomExprNode.Div { a: lhs, b: rhs })
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn CustomExprParser.parse_unary(mut p: CustomExprParser) -> u64 fails { ferrocal.FerrocalError } {
+    let ch = p.peek()
+    if ch is .Some(43) {
+        p.pos += 1
+        return p.parse_unary()?
+    }
+    if ch is .Some(45) {
+        p.pos += 1
+        let inner: u64 = p.parse_unary()?
+        return p.push(CustomExprNode.Neg { a: inner })
+    }
+    p.parse_power()?
+}
+
+priv fn CustomExprParser.parse_power(mut p: CustomExprParser) -> u64 fails { ferrocal.FerrocalError } {
+    let base: u64 = p.parse_primary()?
+    let ch = p.peek()
+    if ch is .Some(94) {
+        p.pos += 1
+        let exp: u64 = p.parse_unary()?
+        return p.push(CustomExprNode.Pow { base: base, exp: exp })
+    }
+    if ch is .Some(42) {
+        if p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) == 42 {
+            p.pos += 2
+            let exp: u64 = p.parse_unary()?
+            return p.push(CustomExprNode.Pow { base: base, exp: exp })
+        }
+    }
+    base
+}
+
+priv fn CustomExprParser.parse_number(mut p: CustomExprParser) -> u64 fails { ferrocal.FerrocalError } {
+    let start: u64 = p.pos
+    while p.pos < p.src.len() && is_ascii_digit(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+    if p.pos < p.src.len() && p.src.byte(p.pos) == 46 {
+        p.pos += 1
+        while p.pos < p.src.len() && is_ascii_digit(p.src.byte(p.pos)) {
+            p.pos += 1
+        }
+    }
+    if p.pos < p.src.len() {
+        let eb: u8 = p.src.byte(p.pos)
+        if eb == 101 || eb == 69 {
+            p.pos += 1
+            if p.pos < p.src.len() {
+                let sb: u8 = p.src.byte(p.pos)
+                if sb == 43 || sb == 45 {
+                    p.pos += 1
+                }
+            }
+            while p.pos < p.src.len() && is_ascii_digit(p.src.byte(p.pos)) {
+                p.pos += 1
+            }
+        }
+    }
+    let slice: str = p.src[start..p.pos].clone()
+    let val: f64 = std.num.parse_f64(slice) catch {
+        _ => fail .InvalidInput { message: "invalid number '$slice' in custom energy expression" }
+    }
+    p.push(CustomExprNode.Const { v: val })
+}
+
+priv fn CustomExprParser.parse_primary(mut p: CustomExprParser) -> u64 fails { ferrocal.FerrocalError } {
+    let ch = p.peek()
+    let .Some(b) = ch else {
+        fail .InvalidInput { message: "unexpected end of custom energy expression" }
+    }
+    if b == 40 {
+        p.pos += 1
+        let inner: u64 = p.parse_add()?
+        let close = p.peek()
+        if close is .Some(41) {
+            p.pos += 1
+            return inner
+        }
+        fail .InvalidInput { message: "missing closing ')' in custom energy expression" }
+    }
+    if is_ascii_digit(b) || b == 46 {
+        return p.parse_number()?
+    }
+    if is_ascii_alpha(b) {
+        let start: u64 = p.pos
+        while p.pos < p.src.len() && (is_ascii_alpha(p.src.byte(p.pos)) || is_ascii_digit(p.src.byte(p.pos))) {
+            p.pos += 1
+        }
+        let ident_raw: str = p.src[start..p.pos].clone()
+        let ident: str = std.text.ascii_upper_str(ident_raw)
+
+        // Check for indexed y[k] syntax.
+        if ident == "Y" {
+            let next_ch = p.peek()
+            if next_ch is .Some(91) {
+                p.pos += 1
+                p.skip_ws()
+                let idx_start: u64 = p.pos
+                while p.pos < p.src.len() && is_ascii_digit(p.src.byte(p.pos)) {
+                    p.pos += 1
+                }
+                let idx_str: str = p.src[idx_start..p.pos].clone()
+                if idx_str.is_empty() {
+                    fail .InvalidInput { message: "expected integer index inside y[...]" }
+                }
+                let close_br = p.peek()
+                if close_br is .Some(93) {
+                    p.pos += 1
+                } else {
+                    fail .InvalidInput { message: "missing closing ']' in y[...]" }
+                }
+                let idx: u64 = std.num.parse_u64(idx_str) catch {
+                    _ => fail .InvalidInput { message: "invalid site fraction index '$idx_str'" }
+                }
+                if idx >= p.max_dof {
+                    fail .InvalidInput { message: "site fraction index y[$idx] out of bounds (dof=${p.max_dof})" }
+                }
+                return p.push(CustomExprNode.SiteFrac { idx: idx })
+            }
+        }
+
+        // Check for function calls: ln, log, exp, sqrt, abs.
+        let after = p.peek()
+        if after is .Some(40) {
+            p.pos += 1
+            let arg: u64 = p.parse_add()?
+            let close_fn = p.peek()
+            if close_fn is .Some(41) {
+                p.pos += 1
+            } else {
+                fail .InvalidInput { message: "missing closing ')' after function '$ident'" }
+            }
+            if ident == "LN" || ident == "LOG" {
+                return p.push(CustomExprNode.Ln { a: arg })
+            }
+            if ident == "EXP" {
+                return p.push(CustomExprNode.Exp { a: arg })
+            }
+            if ident == "SQRT" {
+                return p.push(CustomExprNode.Sqrt { a: arg })
+            }
+            if ident == "ABS" {
+                return p.push(CustomExprNode.Abs { a: arg })
+            }
+            fail .InvalidInput { message: "unknown function '$ident' in custom energy expression" }
+        }
+
+        if ident == "T" {
+            return p.push(CustomExprNode.Temp)
+        }
+        if ident == "P" {
+            return p.push(CustomExprNode.Press)
+        }
+        if ident == "R" {
+            return p.push(CustomExprNode.Const { v: ferrocal.R_GAS })
+        }
+
+        // Check for y0..yN syntax.
+        if ident.len() >= 2 && ident.byte(0) == 89 {
+            let suffix: str = ident[1..ident.len()].clone()
+            let idx: u64 = std.num.parse_u64(suffix) catch {
+                _ => fail .InvalidInput { message: "unknown identifier '$ident_raw' in custom energy expression" }
+            }
+            if idx >= p.max_dof {
+                fail .InvalidInput { message: "site fraction y$idx out of bounds (dof=${p.max_dof})" }
+            }
+            return p.push(CustomExprNode.SiteFrac { idx: idx })
+        }
+
+        fail .InvalidInput { message: "unknown identifier '$ident_raw' in custom energy expression" }
+    }
+    fail .InvalidInput { message: "unexpected character at byte ${p.pos} in custom energy expression" }
+}
+
+/// Parses a runtime custom energy expression `Delta G(T, P, y)` supporting `T`, `P`, `R`,
+/// `y0..yN` / `y[0]..y[N]`, `+ - * / ^ **`, and `ln`/`log`/`exp`/`sqrt`/`abs`.
+pub fn parse_custom_energy_expr(text: str, max_dof: u64) -> CustomEnergyExpr fails { ferrocal.FerrocalError } {
+    let parser: CustomExprParser = CustomExprParser {
+        src: text.clone(),
+        pos: 0,
+        max_dof: max_dof,
+        nodes: []
+    }
+    let root: u64 = parser.parse_add()?
+    if parser.peek() is .Some(_) {
+        fail .InvalidInput { message: "trailing tokens at byte ${parser.pos} in custom energy expression" }
+    }
+    CustomEnergyExpr {
+        nodes: move parser.nodes,
+        root: root
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compiled Term & Model Configurations
+// ---------------------------------------------------------------------------
+
+/// Classification of polynomial interaction attached to a `CompiledTerm`.
+@derive(Copy, Eq)
+pub enum InteractionKind {
+    Endmember
+    Binary
+    TernaryMuggianu
+    Reciprocal
+}
+
+/// Excess polynomial interaction form attached to a `CompiledTerm`.
+@derive(Copy)
+pub struct TermInteraction {
+    pub kind: InteractionKind
+    pub i: u64
+    pub j: u64
+    pub k: u64
+    pub j0: u64
+    pub j1: u64
+    pub order: i64
+    pub apply_correction: bool
+}
+
+/// Wildcard `*` sublattice range `(offset, len)` for exact `sum_{k in subl} y_{s,k}` expansion.
+@derive(Copy)
+pub struct WildcardSubl {
+    pub offset: u64
+    pub len: u64
+}
+
+/// Single compiled thermodynamic parameter term.
+pub struct CompiledTerm {
+    pub param_type: ferrocal.tdb.ParameterType
+    pub order: u64
+    pub single_indices: Vec<u64>
+    pub multi_indices: Vec<u64>
+    pub wildcard_sublattices: Vec<WildcardSubl>
+    pub interaction: TermInteraction
+    pub body: CompiledPiecewise
+    pub offset_param_idx: Option<u64>
+    pub ionic_neutral_scale: bool
+}
+
+/// Compiled Kohler-Toop asymmetric excess term (`QKT`, Pelton 2001 Eqs. 15 and 17).
+pub struct CompiledQktTerm {
+    pub subl_idx: u64
+    pub species_indices: Vec<u64>
+    pub exponents: Vec<u64>
+    pub other_single_indices: Vec<u64>
+    pub xi_ij_indices: Vec<u64>
+    pub xi_ji_indices: Vec<u64>
+    pub body: CompiledPiecewise
+    pub offset_param_idx: Option<u64>
+}
+
+/// Multi-temperature Einstein phonon mode (`LNTHETA` + `THETAF`).
+pub struct EinsteinMode {
+    pub lntheta_terms: Vec<CompiledTerm>
+    pub weight_terms: Vec<CompiledTerm>
+}
+
+/// Compiled DICTRA atomic mobility parameters (`MQ`, `MF`, `DQ`) for one diffusing element.
+pub struct MobilityModel {
+    pub element: str
+    pub mq_terms: Vec<CompiledTerm>
+    pub mf_terms: Vec<CompiledTerm>
+    pub dq_terms: Vec<CompiledTerm>
+}
+
+/// Inden-Hillert-Jarl (IHJ) or Xiong (2012) magnetic model configuration.
+@derive(Copy)
+pub struct MagneticConfig {
+    pub afm_factor: f64
+    pub p_factor: f64
+    pub a_coeff: f64
+    pub d_coeff: f64
+    pub is_xiong: bool
+    pub formula_units: f64
+}
+
+pub fn MagneticConfig.new(afm_factor: f64, p_factor: f64, formula_units: f64) -> MagneticConfig {
+    let a_coeff: f64 = (518.0 / 1125.0) + (11692.0 / 15975.0) * (1.0 / p_factor - 1.0)
+    let d_coeff: f64 = 0.33471979 + 0.49649686 * (1.0 / p_factor - 1.0)
+    MagneticConfig {
+        afm_factor: afm_factor,
+        p_factor: p_factor,
+        a_coeff: a_coeff,
+        d_coeff: d_coeff,
+        is_xiong: afm_factor == 0.0,
+        formula_units: formula_units
+    }
+}
+
+/// Weighted mapping from an ordered site-fraction index to a disordered quasi mole fraction.
+@derive(Copy)
+pub struct QuasiWeight {
+    pub ord_idx: u64
+    pub weight: f64
+}
+
+/// Source kind for mapping a disordered phase site fraction from ordered coordinates.
+@derive(Copy, Eq)
+pub enum DisorderedYSourceKind {
+    Quasi
+    Ordered
+    ConstOne
+}
+
+/// One disordered site-fraction coordinate mapping entry.
+@derive(Copy)
+pub struct DisorderedYEntry {
+    pub kind: DisorderedYSourceKind
+    pub idx: u64
+}
+
+/// Order-disorder (`DIS_PART`) partitioning configuration attached to an ordered phase.
+pub struct OrderDisorderConfig {
+    pub disordered_phase_idx: u64
+    pub ordering_sublattices: Vec<u64>
+    pub formula_units_ratio: f64
+    pub never_disorder: bool
+    pub num_disordered_species: u64
+    pub quasi_map: Vec<Vec<QuasiWeight>>
+    pub ordered_to_quasi_idx: Vec<Option<u64>>
+    pub disordered_y_map: Vec<DisorderedYEntry>
+}
+
+/// Configuration for the 2-sublattice ionic liquid model (`:Y`).
+pub struct IonicLiquid2SLConfig {
+    pub subl0_abs_charges: Vec<f64>
+    pub subl1_abs_charges: Vec<f64>
+    pub subl1_va_flat: Option<u64>
+    pub species_num_atoms: Vec<f64>
+    pub species_stoich_matrix: Vec<f64>
+}
+
+/// Configuration for an ionic solid (`:I`) with electroneutrality constraint `sum_j (a_s * z_j) * y_j = 0`.
+pub struct IonicSolidConfig {
+    pub charges_per_dof: Vec<f64>
+    pub weighted_charges: Vec<f64>
+}
+
+/// Compiled Pitzer virial interaction pair `(c, a)` for `:A` aqueous electrolyte solutions.
+pub struct AqueousPitzerPair {
+    pub cation_idx: u64
+    pub anion_idx: u64
+    pub alpha: f64
+    pub two_sqrt_zc_za: f64
+    pub b0_body: Option<CompiledPiecewise>
+    pub b1_body: Option<CompiledPiecewise>
+    pub c0_body: Option<CompiledPiecewise>
+}
+
+/// Configuration for an aqueous electrolyte solution phase (`:A`).
+pub struct AqueousConfig {
+    pub water_idx: u64
+    pub site_ratio: f64
+    pub charges: Vec<f64>
+    pub pitzer_pairs: Vec<AqueousPitzerPair>
+}
+
+/// Excess mixing polynomial code for MQMQA (`SUBG`/`SUBQ`) phases.
+@derive(Copy, Eq)
+pub enum MqmqaMixingCode {
+    G
+    Q
+    B
+    R
+}
+
+/// Weighted index entry for MQMQA distribution and chi sums.
+@derive(Copy)
+pub struct MqmqaWeightEntry {
+    pub idx: u64
+    pub weight: f64
+}
+
+/// Compiled MQMQA quadruplet `(a, b, x, y)` in canonical order (`a <= b`, `x <= y`).
+pub struct CompiledQuadruplet {
+    pub a: u64
+    pub b: u64
+    pub x: u64
+    pub y: u64
+    pub z_a: f64
+    pub z_b: f64
+    pub z_x: f64
+    pub z_y: f64
+    pub c_ijkl: f64
+    pub ln_c_ijkl: f64
+    pub g_ref_p0: u64
+    pub g_ref_w0: f64
+    pub g_ref_p1: u64
+    pub g_ref_w1: f64
+    pub g_ref_p2: u64
+    pub g_ref_w2: f64
+    pub g_ref_p3: u64
+    pub g_ref_w3: f64
+}
+
+/// Compiled MQMQA cation-anion pair `(a, x)`.
+pub struct CompiledMqmqaPair {
+    pub a: u64
+    pub x: u64
+    pub zeta: f64
+    pub nu_a: f64
+    pub nu_x: f64
+    pub body: CompiledPiecewise
+}
+
+/// Compiled MQMQA excess interaction term (`G`, `Q`, `B`, `R`).
+pub struct CompiledMqmqaExcess {
+    pub quad_idx: u64
+    pub is_recip_const: bool
+    pub is_pure_quad: bool
+    pub cation_mixing: bool
+    pub mixing_code: MqmqaMixingCode
+    pub exp0: i64
+    pub exp1: i64
+    pub common_ion: u64
+    pub pair_i_idx: u64
+    pub pair_j_idx: u64
+    pub xi_i_pair_indices: Vec<u64>
+    pub xi_j_pair_indices: Vec<u64>
+    pub chi_num_i: Vec<MqmqaWeightEntry>
+    pub chi_num_j: Vec<MqmqaWeightEntry>
+    pub chi_den: Vec<MqmqaWeightEntry>
+    pub dist_entries: Vec<MqmqaWeightEntry>
+    pub body: CompiledPiecewise
+}
+
+/// Compiled MQMQA (`SUBG`/`SUBQ`) molten salt phase configuration.
+pub struct MqmqaCompiledConfig {
+    pub is_subq: bool
+    pub pow_x_ik: f64
+    pub pow_y_i: f64
+    pub num_cations: u64
+    pub num_anions: u64
+    pub cation_names: Vec<str>
+    pub anion_names: Vec<str>
+    pub quadruplets: Vec<CompiledQuadruplet>
+    pub pairs: Vec<CompiledMqmqaPair>
+    pub excess_terms: Vec<CompiledMqmqaExcess>
+    pub cat_per_quad: Vec<f64>
+    pub an_per_quad: Vec<f64>
+}
+
+/// Compiled phase ready for zero-allocation-overhead AD evaluation.
+pub struct CompiledPhase {
+    pub name: str
+    pub model_hint: ferrocal.tdb.ModelHint
+    pub subl_offsets: Vec<u64>
+    pub subl_counts: Vec<u64>
+    pub site_ratios: Vec<f64>
+    pub dof: u64
+    pub site_species: Vec<str>
+    pub is_vacancy: Vec<bool>
+    pub stoich_matrix: Vec<f64>
+    pub moles_per_dof: Vec<f64>
+    pub g_terms: Vec<CompiledTerm>
+    pub tc_terms: Vec<CompiledTerm>
+    pub bmagn_terms: Vec<CompiledTerm>
+    pub nt_terms: Vec<CompiledTerm>
+    pub v0_terms: Vec<CompiledTerm>
+    pub va_terms: Vec<CompiledTerm>
+    pub vk_terms: Vec<CompiledTerm>
+    pub gd_terms: Vec<CompiledTerm>
+    pub theta_terms: Vec<CompiledTerm>
+    pub einstein_modes: Vec<EinsteinMode>
+    pub qkt_terms: Vec<CompiledQktTerm>
+    pub mobility_models: Vec<MobilityModel>
+    pub magnetic: Option<MagneticConfig>
+    pub order_disorder: Option<OrderDisorderConfig>
+    pub ionic_liquid: Option<IonicLiquid2SLConfig>
+    pub ionic_solid: Option<IonicSolidConfig>
+    pub aqueous: Option<AqueousConfig>
+    pub mqmqa: Option<MqmqaCompiledConfig>
+    pub custom_terms: Vec<CustomEnergyTerm>
+}
+
+/// Fully compiled multi-phase thermodynamic system.
+pub struct CompiledSystem {
+    pub elements: Vec<str>
+    pub has_va: bool
+    pub phases: Vec<CompiledPhase>
+    pub func_names: Vec<str>
+    pub funcs: Vec<CompiledPiecewise>
+    pub param_names: Vec<str>
+    pub param_values: Vec<f64>
+    pub expr_pool: CompiledExprPool
+}
+
+// ---------------------------------------------------------------------------
+// Public System Mutation & Query APIs
+// ---------------------------------------------------------------------------
+
+/// Find a compiled phase index by case-insensitive name.
+pub fn CompiledSystem.find_phase_idx(sys: CompiledSystem, name: str) -> Option<u64> {
+    let target: str = std.text.ascii_upper_str(name)
+    for i in 0..sys.phases.len() {
+        if sys.phases[i].name == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Set or create a named symbolic parameter override value.
+pub fn CompiledSystem.set_param(mut sys: CompiledSystem, name: str, val: f64) fails { ferrocal.FerrocalError } {
+    let key: str = std.text.ascii_upper_str(name)
+    for i in 0..sys.param_names.len() {
+        if sys.param_names[i] == key {
+            sys.param_values[i] = val
+            return ()
+        }
+    }
+    fail .InvalidInput { message: "unknown parameter '$name'" }
+}
+
+/// Register a named additive runtime offset parameter for all terms matching `(param_type, phase, order)`.
+pub fn CompiledSystem.register_term_param(
+    mut sys: CompiledSystem,
+    param_type: ferrocal.tdb.ParameterType,
+    phase: str,
+    order: u64,
+    name: str
+) -> u64 fails { ferrocal.FerrocalError } {
+    let .Some(p_idx) = sys.find_phase_idx(phase) else {
+        fail .InvalidInput { message: "unknown phase '$phase'" }
+    }
+    let key: str = std.text.ascii_upper_str(name)
+    let param_idx: u64 = find_or_insert_param(mut sys, key)
+    let matched: u64 = attach_term_param(mut sys.phases[p_idx], param_type, order, param_idx)
+    if matched == 0 {
+        fail .InvalidInput { message: "no matching term found in phase '$phase' for order $order" }
+    }
+    param_idx
+}
+
+/// Parse and attach a custom runtime energy expression `Delta G(T, P, y)` to a phase.
+pub fn CompiledSystem.add_phase_energy_expr(
+    mut sys: CompiledSystem,
+    phase: str,
+    expr: str,
+    name: str
+) -> u64 fails { ferrocal.FerrocalError } {
+    let .Some(p_idx) = sys.find_phase_idx(phase) else {
+        fail .InvalidInput { message: "unknown phase '$phase'" }
+    }
+    let dof: u64 = sys.phases[p_idx].dof
+    let parsed: CustomEnergyExpr = parse_custom_energy_expr(expr, dof)?
+    let idx: u64 = sys.phases[p_idx].custom_terms.len()
+    sys.phases[p_idx].custom_terms.push(CustomEnergyTerm {
+        name: name.clone(),
+        expr: move parsed
+    })
+    idx
+}
+
+/// Remove all custom runtime energy expressions from a phase.
+pub fn CompiledSystem.clear_phase_energy_exprs(
+    mut sys: CompiledSystem,
+    phase: str
+) fails { ferrocal.FerrocalError } {
+    let .Some(p_idx) = sys.find_phase_idx(phase) else {
+        fail .InvalidInput { message: "unknown phase '$phase'" }
+    }
+    sys.phases[p_idx].custom_terms.clear()
+}
+
+priv fn find_or_insert_param(mut sys: CompiledSystem, key: str) -> u64 {
+    for i in 0..sys.param_names.len() {
+        if sys.param_names[i] == key {
+            return i
+        }
+    }
+    let idx: u64 = sys.param_names.len()
+    sys.param_names.push(key.clone())
+    sys.param_values.push(0.0)
+    idx
+}
+
+priv fn attach_term_list_param(mut terms: Vec<CompiledTerm>, order: u64, param_idx: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..terms.len() {
+        if terms[i].order == order {
+            terms[i].offset_param_idx = .Some(param_idx)
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn attach_term_param(
+    mut ph: CompiledPhase,
+    pt: ferrocal.tdb.ParameterType,
+    order: u64,
+    param_idx: u64
+) -> u64 {
+    match pt {
+        .G | .L => attach_term_list_param(mut ph.g_terms, order, param_idx)
+        .TC => attach_term_list_param(mut ph.tc_terms, order, param_idx)
+        .BMAGN => attach_term_list_param(mut ph.bmagn_terms, order, param_idx)
+        .NT => attach_term_list_param(mut ph.nt_terms, order, param_idx)
+        .V0 => attach_term_list_param(mut ph.v0_terms, order, param_idx)
+        .VA => attach_term_list_param(mut ph.va_terms, order, param_idx)
+        .VK => attach_term_list_param(mut ph.vk_terms, order, param_idx)
+        .GD => attach_term_list_param(mut ph.gd_terms, order, param_idx)
+        .THETA => attach_term_list_param(mut ph.theta_terms, order, param_idx)
+        _ => 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Compiler Helpers
+// ---------------------------------------------------------------------------
+
+priv struct CompileCtx {
+    func_names: Vec<str>
+    funcs: Vec<CompiledPiecewise>
+    param_names: Vec<str>
+    param_values: Vec<f64>
+    expr_pool: CompiledExprPool
+}
+
+priv fn CompileCtx.new() -> CompileCtx {
+    CompileCtx {
+        func_names: [],
+        funcs: [],
+        param_names: [],
+        param_values: [],
+        expr_pool: CompiledExprPool.new()
+    }
+}
+
+priv fn CompileCtx.intern_param(mut ctx: CompileCtx, name: str) -> u64 {
+    let key: str = std.text.ascii_upper_str(name)
+    for i in 0..ctx.param_names.len() {
+        if ctx.param_names[i] == key {
+            return i
+        }
+    }
+    let idx: u64 = ctx.param_names.len()
+    ctx.param_names.push(key)
+    ctx.param_values.push(0.0)
+    idx
+}
+
+priv fn CompileCtx.compile_func(
+    mut ctx: CompileCtx,
+    db: ferrocal.tdb.TdbDatabase,
+    name: str,
+    depth: u64
+) -> u64 {
+    let key: str = std.text.ascii_upper_str(name)
+    for i in 0..ctx.func_names.len() {
+        if ctx.func_names[i] == key {
+            return i
+        }
+    }
+    let idx: u64 = ctx.func_names.len()
+    ctx.func_names.push(key.clone())
+    ctx.funcs.push(CompiledPiecewise { branches: [] })
+    if depth < MAX_FUNC_DEPTH {
+        if db.find_function(key) is .Some(fdef) {
+            let compiled_pw: CompiledPiecewise = ctx.compile_piecewise(db, fdef.body, depth + 1)
+            ctx.funcs[idx] = move compiled_pw
+        }
+    }
+    idx
+}
+
+priv fn CompileCtx.compile_expr(
+    mut ctx: CompileCtx,
+    db: ferrocal.tdb.TdbDatabase,
+    node_id: u64,
+    depth: u64
+) -> u64 {
+    if node_id >= db.expr_pool.nodes.len() || depth > MAX_FUNC_DEPTH {
+        return ctx.expr_pool.const_node(0.0)
+    }
+    match db.expr_pool.nodes[node_id] {
+        .Const { v } => ctx.expr_pool.const_node(v)
+        .VarT => ctx.expr_pool.push(CompiledExpr.VarT)
+        .VarP => ctx.expr_pool.push(CompiledExpr.VarP)
+        .FuncRef { name } => {
+            let upper: str = std.text.ascii_upper_str(name)
+            if upper == "R" {
+                return ctx.expr_pool.const_node(ferrocal.R_GAS)
+            }
+            if upper == "ZERO" || upper == "UN_ASS" {
+                return ctx.expr_pool.const_node(0.0)
+            }
+            if upper == "RTLNP" {
+                // Built-in RTLNP = R_GAS * T * ln(1e-5 * P)
+                let c_r: u64 = ctx.expr_pool.const_node(ferrocal.R_GAS)
+                let vt: u64 = ctx.expr_pool.push(CompiledExpr.VarT)
+                let rt: u64 = ctx.expr_pool.push(CompiledExpr.Mul { a: c_r, b: vt })
+                let c_inv_p0: u64 = ctx.expr_pool.const_node(1.0e-5)
+                let vp: u64 = ctx.expr_pool.push(CompiledExpr.VarP)
+                let p_bar: u64 = ctx.expr_pool.push(CompiledExpr.Mul { a: c_inv_p0, b: vp })
+                let lnp: u64 = ctx.expr_pool.push(CompiledExpr.Ln { a: p_bar })
+                return ctx.expr_pool.push(CompiledExpr.Mul { a: rt, b: lnp })
+            }
+            let f_idx: u64 = ctx.compile_func(db, upper, depth)
+            ctx.expr_pool.push(CompiledExpr.FuncIdx { idx: f_idx })
+        }
+        .Symbol { name } => {
+            let p_idx: u64 = ctx.intern_param(name)
+            ctx.expr_pool.push(CompiledExpr.ParamIdx { idx: p_idx })
+        }
+        .Neg { a } => {
+            let ca: u64 = ctx.compile_expr(db, a, depth)
+            ctx.expr_pool.push(CompiledExpr.Neg { a: ca })
+        }
+        .Add { a, b } => {
+            let ca: u64 = ctx.compile_expr(db, a, depth)
+            let cb: u64 = ctx.compile_expr(db, b, depth)
+            ctx.expr_pool.push(CompiledExpr.Add { a: ca, b: cb })
+        }
+        .Sub { a, b } => {
+            let ca: u64 = ctx.compile_expr(db, a, depth)
+            let cb: u64 = ctx.compile_expr(db, b, depth)
+            ctx.expr_pool.push(CompiledExpr.Sub { a: ca, b: cb })
+        }
+        .Mul { a, b } => {
+            let ca: u64 = ctx.compile_expr(db, a, depth)
+            let cb: u64 = ctx.compile_expr(db, b, depth)
+            ctx.expr_pool.push(CompiledExpr.Mul { a: ca, b: cb })
+        }
+        .Div { a, b } => {
+            let ca: u64 = ctx.compile_expr(db, a, depth)
+            let cb: u64 = ctx.compile_expr(db, b, depth)
+            ctx.expr_pool.push(CompiledExpr.Div { a: ca, b: cb })
+        }
+        .PowInt { base, exp } => {
+            let cb: u64 = ctx.compile_expr(db, base, depth)
+            ctx.expr_pool.push(CompiledExpr.PowInt { base: cb, exp: exp })
+        }
+        .Pow { base, exp } => {
+            let cb: u64 = ctx.compile_expr(db, base, depth)
+            let ce: u64 = ctx.compile_expr(db, exp, depth)
+            ctx.expr_pool.push(CompiledExpr.Pow { base: cb, exp: ce })
+        }
+        .Ln { a } => {
+            let ca: u64 = ctx.compile_expr(db, a, depth)
+            ctx.expr_pool.push(CompiledExpr.Ln { a: ca })
+        }
+        .Exp { a } => {
+            let ca: u64 = ctx.compile_expr(db, a, depth)
+            ctx.expr_pool.push(CompiledExpr.Exp { a: ca })
+        }
+        .Abs { a } => {
+            let ca: u64 = ctx.compile_expr(db, a, depth)
+            ctx.expr_pool.push(CompiledExpr.Abs { a: ca })
+        }
+    }
+}
+
+priv fn CompileCtx.compile_piecewise(
+    mut ctx: CompileCtx,
+    db: ferrocal.tdb.TdbDatabase,
+    pw: ferrocal.tdb.PiecewiseExpr,
+    depth: u64
+) -> CompiledPiecewise {
+    let out: Vec<CompiledBranch> = []
+    for i in 0..pw.branches.len() {
+        let br: ferrocal.tdb.PiecewiseBranch = pw.branches[i]
+        let eid: u64 = ctx.compile_expr(db, br.expr_id, depth)
+        out.push(CompiledBranch {
+            t_min: br.t_min,
+            t_max: br.t_max,
+            expr_id: eid
+        })
+    }
+    CompiledPiecewise { branches: move out }
+}
+
+priv fn clone_f64_vec(v: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..v.len() {
+        out.push(v[i])
+    }
+    out
+}
+
+priv fn vec_contains_str(v: Vec<str>, s: str) -> bool {
+    for i in 0..v.len() {
+        if v[i] == s {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vec_index_of_str(v: Vec<str>, s: str) -> Option<u64> {
+    for i in 0..v.len() {
+        if v[i] == s {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_species_def(db: ferrocal.tdb.TdbDatabase, name: str) -> Option<view ferrocal.tdb.SpeciesDef> {
+    let target: str = std.text.ascii_upper_str(name)
+    for i in 0..db.species.len() {
+        if db.species[i].name == target {
+            return db.species.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Returns true if species `sp` is active given the active elements list and `has_va`.
+priv fn is_species_active(
+    db: ferrocal.tdb.TdbDatabase,
+    sp: str,
+    elements: Vec<str>,
+    has_va: bool
+) -> bool {
+    let upper: str = std.text.ascii_upper_str(sp)
+    if upper == "VA" {
+        return has_va
+    }
+    if vec_contains_str(elements, upper) {
+        return true
+    }
+    if find_species_def(db, upper) is .Some(sdef) {
+        if sdef.stoichiometry.is_empty() {
+            return false
+        }
+        for i in 0..sdef.stoichiometry.len() {
+            let el: str = std.text.ascii_upper_str(sdef.stoichiometry[i].element)
+            if el == "/-" || el == "VA" {
+                continue
+            }
+            if !vec_contains_str(elements, el) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn species_charge(db: ferrocal.tdb.TdbDatabase, sp: str) -> f64 {
+    let upper: str = std.text.ascii_upper_str(sp)
+    if find_species_def(db, upper) is .Some(sdef) {
+        return sdef.charge
+    }
+    0.0
+}
+
+priv fn species_elem_count(db: ferrocal.tdb.TdbDatabase, sp: str, elem: str) -> f64 {
+    let upper: str = std.text.ascii_upper_str(sp)
+    if upper == "VA" {
+        return 0.0
+    }
+    if find_species_def(db, upper) is .Some(sdef) {
+        let total: f64 = 0.0
+        for i in 0..sdef.stoichiometry.len() {
+            if std.text.ascii_upper_str(sdef.stoichiometry[i].element) == elem {
+                total += sdef.stoichiometry[i].count
+            }
+        }
+        return total
+    }
+    if upper == elem {
+        return 1.0
+    }
+    0.0
+}
+
+priv fn find_subl_species_flat(
+    site_species: Vec<str>,
+    offset: u64,
+    count: u64,
+    sp: str
+) -> Option<u64> {
+    for k in 0..count {
+        if site_species[offset + k] == sp {
+            return .Some(offset + k)
+        }
+    }
+    .None
+}
+
+priv fn make_endmember_interaction() -> TermInteraction {
+    TermInteraction {
+        kind: InteractionKind.Endmember,
+        i: 0,
+        j: 0,
+        k: 0,
+        j0: 0,
+        j1: 0,
+        order: 0,
+        apply_correction: false
+    }
+}
+
+/// Compile a single parameter into a `CompiledTerm` if all its constituents are active in the phase.
+priv fn compile_single_term(
+    mut ctx: CompileCtx,
+    db: ferrocal.tdb.TdbDatabase,
+    pdef: ferrocal.tdb.ParameterDef,
+    subl_offsets: Vec<u64>,
+    subl_counts: Vec<u64>,
+    site_species: Vec<str>,
+    is_ionic_liquid: bool,
+    il_subl1_abs_charges: Vec<f64>,
+    has_ternary_higher_order: bool
+) -> Option<CompiledTerm> {
+    let n_subl: u64 = subl_offsets.len()
+    if pdef.constituents.len() != n_subl {
+        return .None
+    }
+
+    let single_indices: Vec<u64> = []
+    let multi_indices: Vec<u64> = []
+    let wildcard_sublattices: Vec<WildcardSubl> = []
+    let multi_subl_count: u64 = 0
+    let multi_subl_0_indices: Vec<u64> = []
+    let multi_subl_1_indices: Vec<u64> = []
+
+    let has_cation: bool = false
+    let has_anion: bool = false
+
+    for s in 0..n_subl {
+        let off: u64 = subl_offsets[s]
+        let cnt: u64 = subl_counts[s]
+        let p_sub_len: u64 = pdef.constituents[s].len()
+        if p_sub_len == 0 {
+            return .None
+        }
+        if p_sub_len == 1 && pdef.constituents[s][0] == "*" {
+            wildcard_sublattices.push(WildcardSubl { offset: off, len: cnt })
+            continue
+        }
+        if p_sub_len == 1 {
+            let sp: str = std.text.ascii_upper_str(pdef.constituents[s][0])
+            let .Some(flat_idx) = find_subl_species_flat(site_species, off, cnt, sp) else {
+                return .None
+            }
+            single_indices.push(flat_idx)
+            if is_ionic_liquid {
+                if s == 0 {
+                    has_cation = true
+                } else if s == 1 {
+                    let local_j: u64 = flat_idx - off
+                    if local_j < il_subl1_abs_charges.len() && il_subl1_abs_charges[local_j] > 0.0 {
+                        has_anion = true
+                    }
+                }
+            }
+        } else {
+            let local_flats: Vec<u64> = []
+            for m in 0..p_sub_len {
+                let sp: str = std.text.ascii_upper_str(pdef.constituents[s][m])
+                let .Some(flat_idx) = find_subl_species_flat(site_species, off, cnt, sp) else {
+                    return .None
+                }
+                local_flats.push(flat_idx)
+                multi_indices.push(flat_idx)
+                if is_ionic_liquid {
+                    if s == 0 {
+                        has_cation = true
+                    } else if s == 1 {
+                        let local_j: u64 = flat_idx - off
+                        if local_j < il_subl1_abs_charges.len() && il_subl1_abs_charges[local_j] > 0.0 {
+                            has_anion = true
+                        }
+                    }
+                }
+            }
+            if multi_subl_count == 0 {
+                multi_subl_0_indices = move local_flats
+            } else if multi_subl_count == 1 {
+                multi_subl_1_indices = move local_flats
+            }
+            multi_subl_count += 1
+        }
+    }
+
+    let interaction: TermInteraction = make_endmember_interaction()
+    if multi_subl_count == 1 {
+        if multi_subl_0_indices.len() == 2 {
+            interaction = TermInteraction {
+                kind: InteractionKind.Binary,
+                i: multi_subl_0_indices[0],
+                j: multi_subl_0_indices[1],
+                k: 0,
+                j0: 0,
+                j1: 0,
+                order: pdef.order.to_i64(),
+                apply_correction: true
+            }
+        } else if multi_subl_0_indices.len() == 3 {
+            let apply_corr: bool = pdef.order > 0 || has_ternary_higher_order
+            interaction = TermInteraction {
+                kind: InteractionKind.TernaryMuggianu,
+                i: multi_subl_0_indices[0],
+                j: multi_subl_0_indices[1],
+                k: multi_subl_0_indices[2],
+                j0: 0,
+                j1: 0,
+                order: pdef.order.to_i64(),
+                apply_correction: apply_corr
+            }
+        }
+    } else if multi_subl_count == 2 && multi_subl_0_indices.len() == 2 && multi_subl_1_indices.len() == 2 {
+        interaction = TermInteraction {
+            kind: InteractionKind.Reciprocal,
+            i: multi_subl_0_indices[0],
+            j: multi_subl_0_indices[1],
+            k: 0,
+            j0: multi_subl_1_indices[0],
+            j1: multi_subl_1_indices[1],
+            order: pdef.order.to_i64(),
+            apply_correction: true
+        }
+    }
+
+    let body: CompiledPiecewise = ctx.compile_piecewise(db, pdef.body, 0)
+    let ionic_neutral: bool = is_ionic_liquid && (!has_cation || !has_anion)
+
+    if is_ionic_liquid && has_cation && !has_anion {
+        let filtered_singles: Vec<u64> = []
+        for si in 0..single_indices.len() {
+            let idx: u64 = single_indices[si]
+            if site_species[idx] != "VA" {
+                filtered_singles.push(idx)
+            }
+        }
+        single_indices = move filtered_singles
+        if multi_subl_count == 1 {
+            let has_va_in_multi: bool = for mi in 0..multi_subl_0_indices.len() {
+                if site_species[multi_subl_0_indices[mi]] == "VA" {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_va_in_multi {
+                let merged: Vec<u64> = []
+                for si in 0..single_indices.len() {
+                    merged.push(single_indices[si])
+                }
+                for mi in 0..multi_subl_0_indices.len() {
+                    let idx: u64 = multi_subl_0_indices[mi]
+                    if site_species[idx] != "VA" {
+                        merged.push(idx)
+                    }
+                }
+                single_indices = []
+                multi_indices = merged.clone()
+                if merged.len() == 2 {
+                    interaction = TermInteraction {
+                        kind: InteractionKind.Binary,
+                        i: merged[0],
+                        j: merged[1],
+                        k: 0,
+                        j0: 0,
+                        j1: 0,
+                        order: pdef.order.to_i64(),
+                        apply_correction: true
+                    }
+                } else if merged.len() == 3 {
+                    let apply_corr: bool = pdef.order > 0 || has_ternary_higher_order
+                    interaction = TermInteraction {
+                        kind: InteractionKind.TernaryMuggianu,
+                        i: merged[0],
+                        j: merged[1],
+                        k: merged[2],
+                        j0: 0,
+                        j1: 0,
+                        order: pdef.order.to_i64(),
+                        apply_correction: apply_corr
+                    }
+                }
+            }
+        }
+    }
+
+    .Some(CompiledTerm {
+        param_type: pdef.param_type,
+        order: pdef.order,
+        single_indices: move single_indices,
+        multi_indices: move multi_indices,
+        wildcard_sublattices: move wildcard_sublattices,
+        interaction: interaction,
+        body: move body,
+        offset_param_idx: .None,
+        ionic_neutral_scale: ionic_neutral
+    })
+}
+
+priv fn same_ternary_constituents(a: Vec<Vec<str>>, b: Vec<Vec<str>>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for s in 0..a.len() {
+        if a[s].len() != b[s].len() {
+            return false
+        }
+        for k in 0..a[s].len() {
+            if std.text.ascii_upper_str(a[s][k]) != std.text.ascii_upper_str(b[s][k]) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn phase_has_ternary_higher_order(
+    db: ferrocal.tdb.TdbDatabase,
+    pdef: ferrocal.tdb.ParameterDef
+) -> bool {
+    for i in 0..db.parameters.len() {
+        let other = db.parameters.get_view(i)
+        if other is .Some(op) {
+            if op.phase == pdef.phase && op.param_type == pdef.param_type && op.order > 0 {
+                if same_ternary_constituents(op.constituents, pdef.constituents) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Compile a `QKT` Kohler-Toop parameter.
+priv fn compile_qkt_term(
+    mut ctx: CompileCtx,
+    db: ferrocal.tdb.TdbDatabase,
+    pdef: ferrocal.tdb.ParameterDef,
+    subl_offsets: Vec<u64>,
+    subl_counts: Vec<u64>,
+    site_species: Vec<str>
+) -> Option<CompiledQktTerm> {
+    let n_subl: u64 = subl_offsets.len()
+    if pdef.constituents.len() != n_subl {
+        return .None
+    }
+    let mix_subl: u64 = 0
+    let found_mix: bool = false
+    let species_indices: Vec<u64> = []
+    let other_single: Vec<u64> = []
+
+    for s in 0..n_subl {
+        let off: u64 = subl_offsets[s]
+        let cnt: u64 = subl_counts[s]
+        let p_sub_len: u64 = pdef.constituents[s].len()
+        if p_sub_len == 1 {
+            let sp: str = std.text.ascii_upper_str(pdef.constituents[s][0])
+            let .Some(fi) = find_subl_species_flat(site_species, off, cnt, sp) else {
+                return .None
+            }
+            other_single.push(fi)
+        } else if p_sub_len == 2 || p_sub_len == 3 {
+            mix_subl = s
+            found_mix = true
+            for k in 0..p_sub_len {
+                let sp: str = std.text.ascii_upper_str(pdef.constituents[s][k])
+                let .Some(fi) = find_subl_species_flat(site_species, off, cnt, sp) else {
+                    return .None
+                }
+                species_indices.push(fi)
+            }
+        } else {
+            return .None
+        }
+    }
+    if !found_mix {
+        return .None
+    }
+    let exponents: Vec<u64> = if species_indices.len() == 2 {
+        [pdef.order, 0]
+    } else {
+        [pdef.order, 0, 0]
+    }
+    let xi_ij: Vec<u64> = [species_indices[0]]
+    let xi_ji: Vec<u64> = [species_indices[1]]
+    let body: CompiledPiecewise = ctx.compile_piecewise(db, pdef.body, 0)
+    .Some(CompiledQktTerm {
+        subl_idx: mix_subl,
+        species_indices: move species_indices,
+        exponents: move exponents,
+        other_single_indices: move other_single,
+        xi_ij_indices: move xi_ij,
+        xi_ji_indices: move xi_ji,
+        body: move body,
+        offset_param_idx: .None
+    })
+}
+
+/// Compile an MQMQA (`SUBG`/`SUBQ`) phase from `PhaseDef` + `MqmqaPhaseDef`.
+priv fn compile_mqmqa_phase(
+    mut ctx: CompileCtx,
+    db: ferrocal.tdb.TdbDatabase,
+    pdef: ferrocal.tdb.PhaseDef,
+    elements: Vec<str>,
+    has_va: bool
+) -> Option<CompiledPhase> fails { ferrocal.FerrocalError } {
+    let .Some(mq) = pdef.mqmqa else {
+        return .None
+    }
+    if pdef.constituents.len() != 2 {
+        fail .Compile { message: "MQMQA phase '${pdef.name}' requires 2 sublattices" }
+    }
+
+    let cations: Vec<str> = []
+    for i in 0..pdef.constituents[0].len() {
+        let sp: str = std.text.ascii_upper_str(pdef.constituents[0][i])
+        if is_species_active(db, sp, elements, has_va) && !vec_contains_str(cations, sp) {
+            cations.push(sp)
+        }
+    }
+    let anions: Vec<str> = []
+    for i in 0..pdef.constituents[1].len() {
+        let sp: str = std.text.ascii_upper_str(pdef.constituents[1][i])
+        if is_species_active(db, sp, elements, has_va) && !vec_contains_str(anions, sp) {
+            anions.push(sp)
+        }
+    }
+    if cations.is_empty() || anions.is_empty() {
+        return .None
+    }
+
+    let nc: u64 = cations.len()
+    let na: u64 = anions.len()
+
+    // Compile pair definitions indexed by a * na + x.
+    let pairs: Vec<CompiledMqmqaPair> = []
+    for a in 0..nc {
+        for x in 0..na {
+            let found_zeta: f64 = 2.0
+            let found_nu_a: f64 = 1.0
+            let found_nu_x: f64 = 1.0
+            let found_body: CompiledPiecewise = CompiledPiecewise { branches: [] }
+            for pi in 0..mq.pairs.len() {
+                let mp_c: str = std.text.ascii_upper_str(mq.pairs[pi].cation)
+                let mp_a: str = std.text.ascii_upper_str(mq.pairs[pi].anion)
+                if mp_c == cations[a] && mp_a == anions[x] {
+                    found_zeta = mq.pairs[pi].zeta
+                    if mq.pairs[pi].stoichiometry.len() >= 2 {
+                        found_nu_a = mq.pairs[pi].stoichiometry[0]
+                        found_nu_x = mq.pairs[pi].stoichiometry[1]
+                    }
+                    found_body = ctx.compile_piecewise(db, mq.pairs[pi].body, 0)
+                    break
+                }
+            }
+            pairs.push(CompiledMqmqaPair {
+                a: a,
+                x: x,
+                zeta: found_zeta,
+                nu_a: found_nu_a,
+                nu_x: found_nu_x,
+                body: move found_body
+            })
+        }
+    }
+
+    // Build canonical quadruplets (a <= b, x <= y).
+    let quadruplets: Vec<CompiledQuadruplet> = []
+    let quad_names: Vec<str> = []
+    for a in 0..nc {
+        for b in a..nc {
+            for x in 0..na {
+                for y in x..na {
+                    let z_a: f64 = 6.0
+                    let z_b: f64 = 6.0
+                    let z_x: f64 = 6.0
+                    let z_y: f64 = 6.0
+                    // Match coordination numbers from MqmqaQuadruplet if present.
+                    for qi in 0..mq.quadruplets.len() {
+                        let qd = mq.quadruplets.get_view(qi)
+                        if qd is .Some(qref) {
+                            if qref.cations.len() >= 2 && qref.anions.len() >= 2 && qref.coordinations.len() >= 4 {
+                                let qc0: str = std.text.ascii_upper_str(qref.cations[0])
+                                let qc1: str = std.text.ascii_upper_str(qref.cations[1])
+                                let qa0: str = std.text.ascii_upper_str(qref.anions[0])
+                                let qa1: str = std.text.ascii_upper_str(qref.anions[1])
+                                let match_cat: bool = (qc0 == cations[a] && qc1 == cations[b]) || (qc0 == cations[b] && qc1 == cations[a])
+                                let match_an: bool = (qa0 == anions[x] && qa1 == anions[y]) || (qa0 == anions[y] && qa1 == anions[x])
+                                if match_cat && match_an {
+                                    z_a = qref.coordinations[0]
+                                    z_b = qref.coordinations[1]
+                                    z_x = qref.coordinations[2]
+                                    z_y = qref.coordinations[3]
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    let c_ab: f64 = if a == b { 1.0 } else { 2.0 }
+                    let c_xy: f64 = if x == y { 1.0 } else { 2.0 }
+                    let c_ijkl: f64 = c_ab * c_xy
+                    let p_ax: u64 = a * na + x
+                    let p_bx: u64 = b * na + x
+                    let p_ay: u64 = a * na + y
+                    let p_by: u64 = b * na + y
+                    let w_ax: f64 = 1.0 / pairs[p_ax].zeta
+                    let w_bx: f64 = 1.0 / pairs[p_bx].zeta
+                    let w_ay: f64 = 1.0 / pairs[p_ay].zeta
+                    let w_by: f64 = 1.0 / pairs[p_by].zeta
+                    quadruplets.push(CompiledQuadruplet {
+                        a: a,
+                        b: b,
+                        x: x,
+                        y: y,
+                        z_a: z_a,
+                        z_b: z_b,
+                        z_x: z_x,
+                        z_y: z_y,
+                        c_ijkl: c_ijkl,
+                        ln_c_ijkl: c_ijkl.ln(),
+                        g_ref_p0: p_ax,
+                        g_ref_w0: 0.25 * w_ax,
+                        g_ref_p1: p_bx,
+                        g_ref_w1: 0.25 * w_bx,
+                        g_ref_p2: p_ay,
+                        g_ref_w2: 0.25 * w_ay,
+                        g_ref_p3: p_by,
+                        g_ref_w3: 0.25 * w_by
+                    })
+                    let qn: str = "${cations[a]}_${cations[b]}_${anions[x]}_${anions[y]}"
+                    quad_names.push(qn)
+                }
+            }
+        }
+    }
+
+    let dof: u64 = quadruplets.len()
+    let cat_per_quad: Vec<f64> = Vec.filled(nc * dof, 0.0)
+    let an_per_quad: Vec<f64> = Vec.filled(na * dof, 0.0)
+    for qi in 0..dof {
+        let q: CompiledQuadruplet = quadruplets[qi]
+        let inv_za: f64 = if q.z_a > 0.0 { 1.0 / q.z_a } else { 0.0 }
+        let inv_zb: f64 = if q.z_b > 0.0 { 1.0 / q.z_b } else { 0.0 }
+        let inv_zx: f64 = if q.z_x > 0.0 { 1.0 / q.z_x } else { 0.0 }
+        let inv_zy: f64 = if q.z_y > 0.0 { 1.0 / q.z_y } else { 0.0 }
+        cat_per_quad[q.a * dof + qi] += inv_za
+        cat_per_quad[q.b * dof + qi] += inv_zb
+        an_per_quad[q.x * dof + qi] += inv_zx
+        an_per_quad[q.y * dof + qi] += inv_zy
+    }
+
+    // Build element stoichiometry matrix (n_elem x dof) and moles_per_dof.
+    let n_el: u64 = elements.len()
+    let stoich_matrix: Vec<f64> = Vec.filled(n_el * dof, 0.0)
+    let moles_per_dof: Vec<f64> = Vec.filled(dof, 0.0)
+    for qi in 0..dof {
+        let m_tot: f64 = 0.0
+        for el_i in 0..n_el {
+            let el: str = elements[el_i].clone()
+            let s_val: f64 = 0.0
+            for c_i in 0..nc {
+                let c_amt: f64 = cat_per_quad[c_i * dof + qi]
+                if c_amt != 0.0 {
+                    s_val += c_amt * species_elem_count(db, cations[c_i], el)
+                }
+            }
+            for a_i in 0..na {
+                let a_amt: f64 = an_per_quad[a_i * dof + qi]
+                if a_amt != 0.0 {
+                    s_val += a_amt * species_elem_count(db, anions[a_i], el)
+                }
+            }
+            stoich_matrix[el_i * dof + qi] = s_val
+            m_tot += s_val
+        }
+        moles_per_dof[qi] = m_tot
+    }
+
+    // Compile MQMQA excess terms.
+    let excess_terms: Vec<CompiledMqmqaExcess> = []
+    for ei in 0..mq.excess_terms.len() {
+        let et_opt = mq.excess_terms.get_view(ei)
+        let .Some(et) = et_opt else { continue }
+        if et.cations.len() < 2 || et.anions.len() < 2 {
+            continue
+        }
+        let c0_opt = vec_index_of_str(cations, std.text.ascii_upper_str(et.cations[0]))
+        let c1_opt = vec_index_of_str(cations, std.text.ascii_upper_str(et.cations[1]))
+        let a0_opt = vec_index_of_str(anions, std.text.ascii_upper_str(et.anions[0]))
+        let a1_opt = vec_index_of_str(anions, std.text.ascii_upper_str(et.anions[1]))
+        let .Some(a_raw) = c0_opt else { continue }
+        let .Some(b_raw) = c1_opt else { continue }
+        let .Some(x_raw) = a0_opt else { continue }
+        let .Some(y_raw) = a1_opt else { continue }
+
+        let ac: u64 = if a_raw <= b_raw { a_raw } else { b_raw }
+        let bc: u64 = if a_raw <= b_raw { b_raw } else { a_raw }
+        let xc: u64 = if x_raw <= y_raw { x_raw } else { y_raw }
+        let yc: u64 = if x_raw <= y_raw { y_raw } else { x_raw }
+
+        let q_idx: u64 = 0
+        for qi in 0..dof {
+            let q: CompiledQuadruplet = quadruplets[qi]
+            if q.a == ac && q.b == bc && q.x == xc && q.y == yc {
+                q_idx = qi
+                break
+            }
+        }
+
+        let mc_str: str = std.text.ascii_upper_str(et.mixing_code)
+        let mc: MqmqaMixingCode = if mc_str == "Q" {
+            MqmqaMixingCode.Q
+        } else if mc_str == "B" {
+            MqmqaMixingCode.B
+        } else if mc_str == "R" {
+            MqmqaMixingCode.R
+        } else {
+            MqmqaMixingCode.G
+        }
+
+        let exp0: i64 = if et.exponents.len() > 0 { et.exponents[0].to_i64() } else { 0 }
+        let exp1: i64 = if et.exponents.len() > 1 { et.exponents[1].to_i64() } else { 0 }
+        let compiled_eid: u64 = ctx.compile_expr(db, et.expr_id, 0)
+        let body: CompiledPiecewise = CompiledPiecewise {
+            branches: [CompiledBranch { t_min: 0.0, t_max: 1.0e9, expr_id: compiled_eid }]
+        }
+
+        let is_recip: bool = a_raw != b_raw && x_raw != y_raw
+        let is_pure: bool = a_raw == b_raw && x_raw == y_raw
+        let cat_mix: bool = a_raw != b_raw && x_raw == y_raw
+
+        let common_ion: u64 = if cat_mix { x_raw } else { a_raw }
+        let pair_i: u64 = if cat_mix { a_raw * na + common_ion } else { common_ion * na + x_raw }
+        let pair_j: u64 = if cat_mix { b_raw * na + common_ion } else { common_ion * na + y_raw }
+
+        let xi_i: Vec<u64> = [pair_i]
+        let xi_j: Vec<u64> = [pair_j]
+        let chi_num_i: Vec<MqmqaWeightEntry> = []
+        let chi_num_j: Vec<MqmqaWeightEntry> = []
+        let chi_den: Vec<MqmqaWeightEntry> = []
+        if mc == MqmqaMixingCode.G && !is_recip && !is_pure {
+            for qi in 0..dof {
+                let q: CompiledQuadruplet = quadruplets[qi]
+                let n_com: f64 = if cat_mix {
+                    (if q.x == common_ion { 1.0 } else { 0.0 }) + (if q.y == common_ion { 1.0 } else { 0.0 })
+                } else {
+                    (if q.a == common_ion { 1.0 } else { 0.0 }) + (if q.b == common_ion { 1.0 } else { 0.0 })
+                }
+                if n_com > 0.0 {
+                    let w: f64 = 0.5 * n_com
+                    let has_i: bool = if cat_mix { q.a == a_raw && q.b == a_raw } else { q.x == x_raw && q.y == x_raw }
+                    let has_j: bool = if cat_mix { q.a == b_raw && q.b == b_raw } else { q.x == y_raw && q.y == y_raw }
+                    let in_both: bool = if cat_mix {
+                        (q.a == a_raw || q.a == b_raw) && (q.b == a_raw || q.b == b_raw)
+                    } else {
+                        (q.x == x_raw || q.x == y_raw) && (q.y == x_raw || q.y == y_raw)
+                    }
+                    if has_i { chi_num_i.push(MqmqaWeightEntry { idx: qi, weight: w }) }
+                    if has_j { chi_num_j.push(MqmqaWeightEntry { idx: qi, weight: w }) }
+                    if in_both { chi_den.push(MqmqaWeightEntry { idx: qi, weight: w }) }
+                }
+            }
+        }
+
+        let dist_entries: Vec<MqmqaWeightEntry> = []
+        if mc != MqmqaMixingCode.B {
+            if is_recip {
+                dist_entries.push(MqmqaWeightEntry { idx: q_idx, weight: 1.0 })
+            } else {
+                dist_entries.push(MqmqaWeightEntry { idx: q_idx, weight: 0.5 })
+            }
+        }
+
+        excess_terms.push(CompiledMqmqaExcess {
+            quad_idx: q_idx,
+            is_recip_const: is_recip,
+            is_pure_quad: is_pure,
+            cation_mixing: cat_mix,
+            mixing_code: mc,
+            exp0: exp0,
+            exp1: exp1,
+            common_ion: common_ion,
+            pair_i_idx: pair_i,
+            pair_j_idx: pair_j,
+            xi_i_pair_indices: move xi_i,
+            xi_j_pair_indices: move xi_j,
+            chi_num_i: move chi_num_i,
+            chi_num_j: move chi_num_j,
+            chi_den: move chi_den,
+            dist_entries: move dist_entries,
+            body: move body
+        })
+    }
+
+    let pow_x_ik: f64 = if mq.is_subq { 0.75 } else { 1.0 }
+    let pow_y_i: f64 = if mq.is_subq { 0.5 } else { 1.0 }
+
+    let cfg: MqmqaCompiledConfig = MqmqaCompiledConfig {
+        is_subq: mq.is_subq,
+        pow_x_ik: pow_x_ik,
+        pow_y_i: pow_y_i,
+        num_cations: nc,
+        num_anions: na,
+        cation_names: move cations,
+        anion_names: move anions,
+        quadruplets: move quadruplets,
+        pairs: move pairs,
+        excess_terms: move excess_terms,
+        cat_per_quad: move cat_per_quad,
+        an_per_quad: move an_per_quad
+    }
+
+    .Some(CompiledPhase {
+        name: pdef.name.clone(),
+        model_hint: pdef.model_hint,
+        subl_offsets: [0],
+        subl_counts: [dof],
+        site_ratios: [1.0],
+        dof: dof,
+        site_species: move quad_names,
+        is_vacancy: Vec.filled(dof, false),
+        stoich_matrix: move stoich_matrix,
+        moles_per_dof: move moles_per_dof,
+        g_terms: [],
+        tc_terms: [],
+        bmagn_terms: [],
+        nt_terms: [],
+        v0_terms: [],
+        va_terms: [],
+        vk_terms: [],
+        gd_terms: [],
+        theta_terms: [],
+        einstein_modes: [],
+        qkt_terms: [],
+        mobility_models: [],
+        magnetic: .None,
+        order_disorder: .None,
+        ionic_liquid: .None,
+        ionic_solid: .None,
+        aqueous: .None,
+        mqmqa: .Some(move cfg),
+        custom_terms: []
+    })
+}
+
+/// Compile a standard (CEF, Gas, IonicLiquid2SL, IonicSolid, Aqueous) phase.
+priv fn compile_standard_phase(
+    mut ctx: CompileCtx,
+    db: ferrocal.tdb.TdbDatabase,
+    pdef: ferrocal.tdb.PhaseDef,
+    elements: Vec<str>,
+    has_va: bool
+) -> Option<CompiledPhase> fails { ferrocal.FerrocalError } {
+    let n_subl: u64 = pdef.constituents.len()
+    if n_subl == 0 || pdef.site_ratios.len() != n_subl {
+        return .None
+    }
+
+    let subl_offsets: Vec<u64> = []
+    let subl_counts: Vec<u64> = []
+    let site_species: Vec<str> = []
+    let is_vacancy: Vec<bool> = []
+    let offset: u64 = 0
+
+    for s in 0..n_subl {
+        let active_s: Vec<str> = []
+        for k in 0..pdef.constituents[s].len() {
+            let sp: str = std.text.ascii_upper_str(pdef.constituents[s][k])
+            if is_species_active(db, sp, elements, has_va) && !vec_contains_str(active_s, sp) {
+                active_s.push(sp)
+            }
+        }
+        if active_s.is_empty() {
+            return .None
+        }
+        subl_offsets.push(offset)
+        subl_counts.push(active_s.len())
+        for k in 0..active_s.len() {
+            let sp: str = active_s[k].clone()
+            is_vacancy.push(sp == "VA")
+            site_species.push(move sp)
+        }
+        offset += active_s.len()
+    }
+
+    let dof: u64 = offset
+    let n_el: u64 = elements.len()
+    let stoich_matrix: Vec<f64> = Vec.filled(n_el * dof, 0.0)
+    let moles_per_dof: Vec<f64> = Vec.filled(dof, 0.0)
+    let species_stoich_matrix: Vec<f64> = Vec.filled(n_el * dof, 0.0)
+    let species_num_atoms: Vec<f64> = Vec.filled(dof, 0.0)
+
+    for s in 0..n_subl {
+        let ratio: f64 = pdef.site_ratios[s]
+        let off: u64 = subl_offsets[s]
+        let cnt: u64 = subl_counts[s]
+        for k in 0..cnt {
+            let j: u64 = off + k
+            let sp: str = site_species[j].clone()
+            let sp_atoms: f64 = 0.0
+            for el_i in 0..n_el {
+                let c_el: f64 = species_elem_count(db, sp, elements[el_i])
+                species_stoich_matrix[el_i * dof + j] = c_el
+                stoich_matrix[el_i * dof + j] = ratio * c_el
+                sp_atoms += c_el
+            }
+            species_num_atoms[j] = sp_atoms
+            moles_per_dof[j] = ratio * sp_atoms
+        }
+    }
+
+    // Ionic Liquid 2SL (:Y) config.
+    let is_ionic_liquid: bool = pdef.model_hint == ferrocal.tdb.ModelHint.IonicLiquid2SL && n_subl == 2
+    let il_subl1_abs_charges: Vec<f64> = []
+    let ionic_liquid: Option<IonicLiquid2SLConfig> = if is_ionic_liquid {
+        let subl0_abs: Vec<f64> = []
+        let n0: u64 = subl_counts[0]
+        for i in 0..n0 {
+            subl0_abs.push(species_charge(db, site_species[i]).abs())
+        }
+        let n1: u64 = subl_counts[1]
+        let off1: u64 = subl_offsets[1]
+        let va_flat: Option<u64> = .None
+        for j in 0..n1 {
+            let sp: str = site_species[off1 + j].clone()
+            if sp == "VA" {
+                va_flat = .Some(off1 + j)
+                il_subl1_abs_charges.push(0.0)
+            } else {
+                il_subl1_abs_charges.push(species_charge(db, sp).abs())
+            }
+        }
+        .Some(IonicLiquid2SLConfig {
+            subl0_abs_charges: move subl0_abs,
+            subl1_abs_charges: clone_f64_vec(il_subl1_abs_charges),
+            subl1_va_flat: va_flat,
+            species_num_atoms: move species_num_atoms,
+            species_stoich_matrix: move species_stoich_matrix
+        })
+    } else {
+        .None
+    }
+
+    // Ionic Solid (:I) or any non-:Y, non-:A phase containing charged species (pycalphad parity).
+    let ionic_solid: Option<IonicSolidConfig> = if ionic_liquid is .None && pdef.model_hint != ferrocal.tdb.ModelHint.Aqueous {
+        let charges_per_dof: Vec<f64> = Vec.filled(dof, 0.0)
+        let weighted_charges: Vec<f64> = Vec.filled(dof, 0.0)
+        let has_nonzero_charge: bool = false
+        for s in 0..n_subl {
+            let ratio: f64 = pdef.site_ratios[s]
+            let off: u64 = subl_offsets[s]
+            let cnt: u64 = subl_counts[s]
+            for k in 0..cnt {
+                let j: u64 = off + k
+                let z: f64 = species_charge(db, site_species[j])
+                charges_per_dof[j] = z
+                weighted_charges[j] = ratio * z
+                if z.abs() > 1.0e-12 {
+                    has_nonzero_charge = true
+                }
+            }
+        }
+        if has_nonzero_charge || pdef.model_hint == ferrocal.tdb.ModelHint.IonicSolid {
+            .Some(IonicSolidConfig {
+                charges_per_dof: move charges_per_dof,
+                weighted_charges: move weighted_charges
+            })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    // Aqueous (:A) config.
+    let aqueous: Option<AqueousConfig> = if pdef.model_hint == ferrocal.tdb.ModelHint.Aqueous {
+        let water_idx: u64 = 0
+        let found_water: bool = false
+        let charges: Vec<f64> = Vec.filled(dof, 0.0)
+        for j in 0..dof {
+            let sp: str = site_species[j].clone()
+            if sp == "H2O" {
+                water_idx = j
+                found_water = true
+            }
+            charges[j] = species_charge(db, sp)
+        }
+        if !found_water {
+            fail .Compile { message: "aqueous phase '${pdef.name}' has no H2O solvent constituent" }
+        }
+        let pitzer_pairs: Vec<AqueousPitzerPair> = []
+        for pi in 0..db.parameters.len() {
+            let pop = db.parameters.get_view(pi)
+            let .Some(pp) = pop else { continue }
+            if pp.phase != pdef.name {
+                continue
+            }
+            let is_pitzer: bool = pp.param_type == ferrocal.tdb.ParameterType.B0
+                || pp.param_type == ferrocal.tdb.ParameterType.B1
+                || pp.param_type == ferrocal.tdb.ParameterType.C0
+            if !is_pitzer || pp.constituents.len() != 1 || pp.constituents[0].len() != 2 {
+                continue
+            }
+            let sp0: str = std.text.ascii_upper_str(pp.constituents[0][0])
+            let sp1: str = std.text.ascii_upper_str(pp.constituents[0][1])
+            let .Some(i0) = find_subl_species_flat(site_species, 0, dof, sp0) else { continue }
+            let .Some(i1) = find_subl_species_flat(site_species, 0, dof, sp1) else { continue }
+            let z0: f64 = charges[i0]
+            let z1: f64 = charges[i1]
+            let c_idx: u64 = if z0 > 0.0 && z1 < 0.0 { i0 } else if z1 > 0.0 && z0 < 0.0 { i1 } else { continue }
+            let a_idx: u64 = if c_idx == i0 { i1 } else { i0 }
+            let z_prod: f64 = (charges[c_idx] * charges[a_idx]).abs()
+            let alpha: f64 = if z_prod >= 4.0 { PITZER_ALPHA_22 } else { PITZER_ALPHA_11 }
+            let two_sqrt: f64 = 2.0 * z_prod.sqrt()
+            let body: CompiledPiecewise = ctx.compile_piecewise(db, pp.body, 0)
+
+            let pair_pos: Option<u64> = .None
+            for k in 0..pitzer_pairs.len() {
+                if pitzer_pairs[k].cation_idx == c_idx && pitzer_pairs[k].anion_idx == a_idx {
+                    pair_pos = .Some(k)
+                    break
+                }
+            }
+            let idx_use: u64 = match pair_pos {
+                .Some(k) => k
+                .None => {
+                    let ni: u64 = pitzer_pairs.len()
+                    pitzer_pairs.push(AqueousPitzerPair {
+                        cation_idx: c_idx,
+                        anion_idx: a_idx,
+                        alpha: alpha,
+                        two_sqrt_zc_za: two_sqrt,
+                        b0_body: .None,
+                        b1_body: .None,
+                        c0_body: .None
+                    })
+                    ni
+                }
+            }
+            if pp.param_type == ferrocal.tdb.ParameterType.B0 {
+                pitzer_pairs[idx_use].b0_body = .Some(move body)
+            } else if pp.param_type == ferrocal.tdb.ParameterType.B1 {
+                pitzer_pairs[idx_use].b1_body = .Some(move body)
+            } else {
+                pitzer_pairs[idx_use].c0_body = .Some(move body)
+            }
+        }
+        .Some(AqueousConfig {
+            water_idx: water_idx,
+            site_ratio: pdef.site_ratios[0],
+            charges: move charges,
+            pitzer_pairs: move pitzer_pairs
+        })
+    } else {
+        .None
+    }
+
+    // Compile all phase parameters by type.
+    let g_terms: Vec<CompiledTerm> = []
+    let tc_terms: Vec<CompiledTerm> = []
+    let bmagn_terms: Vec<CompiledTerm> = []
+    let nt_terms: Vec<CompiledTerm> = []
+    let v0_terms: Vec<CompiledTerm> = []
+    let va_terms: Vec<CompiledTerm> = []
+    let vk_terms: Vec<CompiledTerm> = []
+    let gd_terms: Vec<CompiledTerm> = []
+    let theta_terms: Vec<CompiledTerm> = []
+    let lntheta_terms: Vec<CompiledTerm> = []
+    let thetaf_terms: Vec<CompiledTerm> = []
+    let qkt_terms: Vec<CompiledQktTerm> = []
+    let mobility_models: Vec<MobilityModel> = []
+
+    for pi in 0..db.parameters.len() {
+        let pop = db.parameters.get_view(pi)
+        let .Some(pp) = pop else { continue }
+        if pp.phase != pdef.name {
+            continue
+        }
+        if pp.param_type == ferrocal.tdb.ParameterType.B0
+            || pp.param_type == ferrocal.tdb.ParameterType.B1
+            || pp.param_type == ferrocal.tdb.ParameterType.C0
+            || pp.param_type == ferrocal.tdb.ParameterType.MQMG
+            || pp.param_type == ferrocal.tdb.ParameterType.MQMX
+        {
+            continue
+        }
+        if pp.param_type == ferrocal.tdb.ParameterType.QKT {
+            if compile_qkt_term(mut ctx, db, pp, subl_offsets, subl_counts, site_species) is .Some(qt) {
+                qkt_terms.push(move qt)
+            }
+            continue
+        }
+
+        let has_tern_hi: bool = if pp.order == 0 {
+            phase_has_ternary_higher_order(db, pp)
+        } else {
+            true
+        }
+
+        let compiled_opt = compile_single_term(
+            mut ctx,
+            db,
+            pp,
+            subl_offsets,
+            subl_counts,
+            site_species,
+            is_ionic_liquid,
+            il_subl1_abs_charges,
+            has_tern_hi
+        )
+        let .Some(term) = compiled_opt else { continue }
+
+        match pp.param_type {
+            .G | .L => g_terms.push(move term)
+            .TC => tc_terms.push(move term)
+            .BMAGN => bmagn_terms.push(move term)
+            .NT => nt_terms.push(move term)
+            .V0 => v0_terms.push(move term)
+            .VA => va_terms.push(move term)
+            .VK => vk_terms.push(move term)
+            .GD => gd_terms.push(move term)
+            .THETA => theta_terms.push(move term)
+            .LNTHETA => lntheta_terms.push(move term)
+            .THETAF => thetaf_terms.push(move term)
+            .MQ | .MF | .DQ => {
+                if pp.mobility_species is .Some(msp) {
+                    let msp_owned: str = msp.clone()
+                    let elem_key: str = std.text.ascii_upper_str(msp_owned)
+                    let m_idx: Option<u64> = .None
+                    for mi in 0..mobility_models.len() {
+                        if mobility_models[mi].element == elem_key {
+                            m_idx = .Some(mi)
+                            break
+                        }
+                    }
+                    let target_idx: u64 = match m_idx {
+                        .Some(mi) => mi
+                        .None => {
+                            let ni: u64 = mobility_models.len()
+                            mobility_models.push(MobilityModel {
+                                element: elem_key,
+                                mq_terms: [],
+                                mf_terms: [],
+                                dq_terms: []
+                            })
+                            ni
+                        }
+                    }
+                    if pp.param_type == ferrocal.tdb.ParameterType.MQ {
+                        mobility_models[target_idx].mq_terms.push(move term)
+                    } else if pp.param_type == ferrocal.tdb.ParameterType.MF {
+                        mobility_models[target_idx].mf_terms.push(move term)
+                    } else {
+                        mobility_models[target_idx].dq_terms.push(move term)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let einstein_modes: Vec<EinsteinMode> = []
+    if !lntheta_terms.is_empty() {
+        einstein_modes.push(EinsteinMode {
+            lntheta_terms: move lntheta_terms,
+            weight_terms: move thetaf_terms
+        })
+    }
+
+    let magnetic: Option<MagneticConfig> = if pdef.has_magnetic && pdef.magnetic_p > 0.0 {
+        .Some(MagneticConfig.new(pdef.magnetic_afm, pdef.magnetic_p, 1.0))
+    } else {
+        .None
+    }
+
+    .Some(CompiledPhase {
+        name: pdef.name.clone(),
+        model_hint: pdef.model_hint,
+        subl_offsets: move subl_offsets,
+        subl_counts: move subl_counts,
+        site_ratios: clone_f64_vec(pdef.site_ratios),
+        dof: dof,
+        site_species: move site_species,
+        is_vacancy: move is_vacancy,
+        stoich_matrix: move stoich_matrix,
+        moles_per_dof: move moles_per_dof,
+        g_terms: move g_terms,
+        tc_terms: move tc_terms,
+        bmagn_terms: move bmagn_terms,
+        nt_terms: move nt_terms,
+        v0_terms: move v0_terms,
+        va_terms: move va_terms,
+        vk_terms: move vk_terms,
+        gd_terms: move gd_terms,
+        theta_terms: move theta_terms,
+        einstein_modes: move einstein_modes,
+        qkt_terms: move qkt_terms,
+        mobility_models: move mobility_models,
+        magnetic: magnetic,
+        order_disorder: .None,
+        ionic_liquid: move ionic_liquid,
+        ionic_solid: move ionic_solid,
+        aqueous: move aqueous,
+        mqmqa: .None,
+        custom_terms: []
+    })
+}
+
+/// Wire order-disorder (`DIS_PART`) links after all active phases are compiled.
+priv fn wire_order_disorder(
+    mut phases: Vec<CompiledPhase>,
+    db: ferrocal.tdb.TdbDatabase
+) {
+    let n_phases: u64 = phases.len()
+    for p_idx in 0..n_phases {
+        let p_name: str = phases[p_idx].name.clone()
+        let .Some(pdef) = db.find_phase(p_name) else { continue }
+        let .Some(dis_name_raw) = pdef.disordered_part else { continue }
+        let dis_raw_owned: str = dis_name_raw.clone()
+        let dis_name: str = std.text.ascii_upper_str(dis_raw_owned)
+
+        let dis_idx_opt: Option<u64> = .None
+        for j in 0..n_phases {
+            if phases[j].name == dis_name {
+                dis_idx_opt = .Some(j)
+                break
+            }
+        }
+        let .Some(dis_idx) = dis_idx_opt else { continue }
+        if dis_idx == p_idx {
+            continue
+        }
+
+        // Disordered sublattice 0 species.
+        let dis_off0: u64 = phases[dis_idx].subl_offsets[0]
+        let dis_cnt0: u64 = phases[dis_idx].subl_counts[0]
+        let dis_sp0: Vec<str> = []
+        for k in 0..dis_cnt0 {
+            dis_sp0.push(phases[dis_idx].site_species[dis_off0 + k].clone())
+        }
+
+        // Identify ordering sublattices in ordered phase (those whose constituents are subsets of dis_sp0).
+        let n_ord_subl: u64 = phases[p_idx].subl_counts.len()
+        let ordering_sublattices: Vec<u64> = []
+        let ord_ratio_sum: f64 = 0.0
+        for s in 0..n_ord_subl {
+            let off: u64 = phases[p_idx].subl_offsets[s]
+            let cnt: u64 = phases[p_idx].subl_counts[s]
+            let all_in_dis0: bool = for k in 0..cnt {
+                if !vec_contains_str(dis_sp0, phases[p_idx].site_species[off + k]) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_in_dis0 {
+                ordering_sublattices.push(s)
+                ord_ratio_sum += phases[p_idx].site_ratios[s]
+            }
+        }
+        if ordering_sublattices.is_empty() || ord_ratio_sum <= 0.0 {
+            continue
+        }
+
+        let dis_ratio0: f64 = phases[dis_idx].site_ratios[0]
+        let fu_ratio: f64 = if dis_ratio0 > 0.0 { ord_ratio_sum / dis_ratio0 } else { 1.0 }
+
+        // Build quasi_map: for each disordered subl-0 species d, weighted average over ordering sublattices.
+        let quasi_map: Vec<Vec<QuasiWeight>> = []
+        for d in 0..dis_cnt0 {
+            let target_sp: str = dis_sp0[d].clone()
+            let weights: Vec<QuasiWeight> = []
+            for oi in 0..ordering_sublattices.len() {
+                let s: u64 = ordering_sublattices[oi]
+                let off: u64 = phases[p_idx].subl_offsets[s]
+                let cnt: u64 = phases[p_idx].subl_counts[s]
+                let w: f64 = phases[p_idx].site_ratios[s] / ord_ratio_sum
+                for k in 0..cnt {
+                    if phases[p_idx].site_species[off + k] == target_sp {
+                        weights.push(QuasiWeight { ord_idx: off + k, weight: w })
+                    }
+                }
+            }
+            quasi_map.push(move weights)
+        }
+
+        // Build ordered_to_quasi_idx for every ordered DOF.
+        let ord_dof: u64 = phases[p_idx].dof
+        let ordered_to_quasi_idx: Vec<Option<u64>> = Vec.filled(ord_dof, .None)
+        for oi in 0..ordering_sublattices.len() {
+            let s: u64 = ordering_sublattices[oi]
+            let off: u64 = phases[p_idx].subl_offsets[s]
+            let cnt: u64 = phases[p_idx].subl_counts[s]
+            for k in 0..cnt {
+                let sp: str = phases[p_idx].site_species[off + k].clone()
+                if vec_index_of_str(dis_sp0, sp) is .Some(d) {
+                    ordered_to_quasi_idx[off + k] = .Some(d)
+                }
+            }
+        }
+
+        // Build disordered_y_map for every disordered DOF.
+        let dis_dof: u64 = phases[dis_idx].dof
+        let disordered_y_map: Vec<DisorderedYEntry> = []
+        for dj in 0..dis_dof {
+            if dj < dis_cnt0 {
+                disordered_y_map.push(DisorderedYEntry { kind: DisorderedYSourceKind.Quasi, idx: dj })
+            } else {
+                // Match interstitial species in ordered non-ordering sublattices.
+                let dsp: str = phases[dis_idx].site_species[dj].clone()
+                let mapped: Option<u64> = .None
+                for s in 0..n_ord_subl {
+                    let is_ord_s: bool = for oi in 0..ordering_sublattices.len() {
+                        if ordering_sublattices[oi] == s {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if is_ord_s { continue }
+                    let off: u64 = phases[p_idx].subl_offsets[s]
+                    let cnt: u64 = phases[p_idx].subl_counts[s]
+                    for k in 0..cnt {
+                        if phases[p_idx].site_species[off + k] == dsp {
+                            mapped = .Some(off + k)
+                            break
+                        }
+                    }
+                    if mapped is .Some(_) { break }
+                }
+                match mapped {
+                    .Some(oj) => disordered_y_map.push(DisorderedYEntry { kind: DisorderedYSourceKind.Ordered, idx: oj })
+                    .None => disordered_y_map.push(DisorderedYEntry { kind: DisorderedYSourceKind.ConstOne, idx: 0 })
+                }
+            }
+        }
+
+        // Propagate magnetic config from disordered phase if ordered phase lacks one.
+        if phases[p_idx].magnetic is .None {
+            if phases[dis_idx].magnetic is .Some(dmag) {
+                phases[p_idx].magnetic = .Some(MagneticConfig.new(dmag.afm_factor, dmag.p_factor, fu_ratio))
+            }
+        } else if phases[p_idx].magnetic is .Some(omag) {
+            phases[p_idx].magnetic = .Some(MagneticConfig.new(omag.afm_factor, omag.p_factor, fu_ratio))
+        }
+
+        phases[p_idx].order_disorder = .Some(OrderDisorderConfig {
+            disordered_phase_idx: dis_idx,
+            ordering_sublattices: move ordering_sublattices,
+            formula_units_ratio: fu_ratio,
+            never_disorder: pdef.never_disorder,
+            num_disordered_species: dis_cnt0,
+            quasi_map: move quasi_map,
+            ordered_to_quasi_idx: move ordered_to_quasi_idx,
+            disordered_y_map: move disordered_y_map
+        })
+    }
+}
+
+/// Compile a parsed `TdbDatabase` into a dense, arena-indexed `CompiledSystem` for the given components.
+pub fn compile_system(
+    db: ferrocal.tdb.TdbDatabase,
+    components: Vec<str>,
+    phase_filter: Option<Vec<str>>
+) -> CompiledSystem fails { ferrocal.FerrocalError } {
+    let elements: Vec<str> = []
+    let has_va: bool = false
+    for i in 0..components.len() {
+        let up: str = std.text.ascii_upper_str(components[i])
+        if up == "VA" {
+            has_va = true
+        } else if up == "/-" {
+            continue
+        } else if !vec_contains_str(elements, up) {
+            elements.push(up)
+        }
+    }
+    // Automatically enable VA if the database declares VA as an element.
+    if db.find_element("VA") is .Some(_) {
+        has_va = true
+    }
+    if elements.is_empty() {
+        fail .Compile { message: "compile_system requires at least one non-vacancy component" }
+    }
+
+    // Build normalized phase filter set if provided, automatically including disordered partners.
+    let allowed_phases: Vec<str> = []
+    let use_filter: bool = false
+    if phase_filter is .Some(pf) {
+        use_filter = true
+        for i in 0..pf.len() {
+            let up: str = std.text.ascii_upper_str(pf[i])
+            if !vec_contains_str(allowed_phases, up) {
+                allowed_phases.push(up.clone())
+            }
+            if db.find_phase(up) is .Some(pdef) {
+                if pdef.disordered_part is .Some(dp) {
+                    let dp_owned: str = dp.clone()
+                    let dp_up: str = std.text.ascii_upper_str(dp_owned)
+                    if !vec_contains_str(allowed_phases, dp_up) {
+                        allowed_phases.push(dp_up)
+                    }
+                }
+            }
+        }
+    }
+
+    let ctx: CompileCtx = CompileCtx.new()
+    let phases: Vec<CompiledPhase> = []
+
+    for i in 0..db.phases.len() {
+        let pdef_opt = db.phases.get_view(i)
+        let .Some(pdef) = pdef_opt else { continue }
+        if use_filter && !vec_contains_str(allowed_phases, pdef.name) {
+            continue
+        }
+        let is_mqmqa: bool = pdef.mqmqa is .Some(_)
+        let compiled_opt = if is_mqmqa {
+            compile_mqmqa_phase(mut ctx, db, pdef, elements, has_va)?
+        } else {
+            compile_standard_phase(mut ctx, db, pdef, elements, has_va)?
+        }
+        if compiled_opt is .Some(cp) {
+            phases.push(move cp)
+        }
+    }
+
+    if phases.is_empty() {
+        fail .Compile { message: "no active phases found for requested components" }
+    }
+
+    wire_order_disorder(mut phases, db)
+
+    CompiledSystem {
+        elements: move elements,
+        has_va: has_va,
+        phases: move phases,
+        func_names: move ctx.func_names,
+        funcs: move ctx.funcs,
+        param_names: move ctx.param_names,
+        param_values: move ctx.param_values,
+        expr_pool: move ctx.expr_pool
+    }
+}

@@ -1,0 +1,428 @@
+namespace ferrocal.math
+
+/// First-order forward-mode dual number `val + der * eps`.
+@derive(Copy)
+pub struct Dual {
+    pub val: f64
+    pub der: f64
+}
+
+/// Second-order univariate dual number representing `val + d1 * eps + 0.5 * d2 * eps^2`.
+@derive(Copy)
+pub struct Dual2 {
+    pub val: f64
+    pub d1: f64
+    pub d2: f64
+}
+
+/// Bivariate hyper-dual number `f0 + f1 * e1 + f2 * e2 + f12 * e1 * e2`.
+/// Computes exact first partials (`f1`, `f2`) and exact mixed second partial (`f12`).
+@derive(Copy)
+pub struct HyperDual {
+    pub f0: f64
+    pub f1: f64
+    pub f2: f64
+    pub f12: f64
+}
+
+/// Exact integer power of an `f64` via exponentiation by squaring.
+priv fn f64_pow_u64(base: f64, exp: u64) -> f64 {
+    let result: f64 = 1.0
+    let b: f64 = base
+    let e: u64 = exp
+    while e > 0 {
+        if e % 2 == 1 {
+            result *= b
+        }
+        e /= 2
+        if e > 0 {
+            b *= b
+        }
+    }
+    result
+}
+
+/// Exact signed integer power of an `f64`.
+priv fn f64_pow_i64(base: f64, exp: i64) -> f64 {
+    if exp == 0 {
+        return 1.0
+    }
+    if exp > 0 {
+        return f64_pow_u64(base, exp.to_u64())
+    }
+    1.0 / f64_pow_u64(base, (-exp).to_u64())
+}
+
+// ---------------------------------------------------------------------------
+// Dual (first-order)
+// ---------------------------------------------------------------------------
+
+pub fn Dual.from_const(v: f64) -> Dual {
+    Dual { val: v, der: 0.0 }
+}
+
+pub fn Dual.var(v: f64) -> Dual {
+    Dual { val: v, der: 1.0 }
+}
+
+pub fn Dual.new(val: f64, der: f64) -> Dual {
+    Dual { val: val, der: der }
+}
+
+pub fn Dual.add(a: Dual, b: Dual) -> Dual {
+    Dual {
+        val: a.val + b.val,
+        der: a.der + b.der,
+    }
+}
+
+pub fn Dual.sub(a: Dual, b: Dual) -> Dual {
+    Dual {
+        val: a.val - b.val,
+        der: a.der - b.der,
+    }
+}
+
+pub fn Dual.neg(a: Dual) -> Dual {
+    Dual {
+        val: -a.val,
+        der: -a.der,
+    }
+}
+
+pub fn Dual.mul(a: Dual, b: Dual) -> Dual {
+    Dual {
+        val: a.val * b.val,
+        der: a.der * b.val + a.val * b.der,
+    }
+}
+
+pub fn Dual.div(a: Dual, b: Dual) -> Dual {
+    let q: f64 = a.val / b.val
+    Dual {
+        val: q,
+        der: (a.der - q * b.der) / b.val,
+    }
+}
+
+pub fn Dual.ln(a: Dual) -> Dual {
+    Dual {
+        val: a.val.ln(),
+        der: a.der / a.val,
+    }
+}
+
+pub fn Dual.exp(a: Dual) -> Dual {
+    let e: f64 = a.val.exp()
+    Dual {
+        val: e,
+        der: e * a.der,
+    }
+}
+
+pub fn Dual.sqrt(a: Dual) -> Dual {
+    let s: f64 = a.val.sqrt()
+    Dual {
+        val: s,
+        der: a.der / (2.0 * s),
+    }
+}
+
+pub fn Dual.pow_f64(a: Dual, p: f64) -> Dual {
+    if p == 0.0 {
+        return Dual.from_const(1.0)
+    }
+    if p == 1.0 {
+        return a
+    }
+    Dual {
+        val: a.val.pow(p),
+        der: p * a.val.pow(p - 1.0) * a.der,
+    }
+}
+
+pub fn Dual.pow_i64(a: Dual, p: i64) -> Dual {
+    if p == 0 {
+        return Dual.from_const(1.0)
+    }
+    if p == 1 {
+        return a
+    }
+    Dual {
+        val: f64_pow_i64(a.val, p),
+        der: p.to_f64() * f64_pow_i64(a.val, p - 1) * a.der,
+    }
+}
+
+pub fn Dual.abs(a: Dual) -> Dual {
+    if a.val < 0.0 {
+        Dual { val: -a.val, der: -a.der }
+    } else {
+        a
+    }
+}
+
+pub fn Dual.tanh(a: Dual) -> Dual {
+    let t: f64 = a.val.tanh()
+    let sech2: f64 = 1.0 - t * t
+    Dual {
+        val: t,
+        der: sech2 * a.der,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dual2 (second-order univariate)
+// ---------------------------------------------------------------------------
+
+priv fn dual2_chain(u: Dual2, g0: f64, g1: f64, g2: f64) -> Dual2 {
+    Dual2 {
+        val: g0,
+        d1: g1 * u.d1,
+        d2: g2 * u.d1 * u.d1 + g1 * u.d2,
+    }
+}
+
+pub fn Dual2.from_const(v: f64) -> Dual2 {
+    Dual2 { val: v, d1: 0.0, d2: 0.0 }
+}
+
+pub fn Dual2.var(v: f64) -> Dual2 {
+    Dual2 { val: v, d1: 1.0, d2: 0.0 }
+}
+
+pub fn Dual2.new(val: f64, d1: f64, d2: f64) -> Dual2 {
+    Dual2 { val: val, d1: d1, d2: d2 }
+}
+
+pub fn Dual2.add(a: Dual2, b: Dual2) -> Dual2 {
+    Dual2 {
+        val: a.val + b.val,
+        d1: a.d1 + b.d1,
+        d2: a.d2 + b.d2,
+    }
+}
+
+pub fn Dual2.sub(a: Dual2, b: Dual2) -> Dual2 {
+    Dual2 {
+        val: a.val - b.val,
+        d1: a.d1 - b.d1,
+        d2: a.d2 - b.d2,
+    }
+}
+
+pub fn Dual2.neg(a: Dual2) -> Dual2 {
+    Dual2 {
+        val: -a.val,
+        d1: -a.d1,
+        d2: -a.d2,
+    }
+}
+
+pub fn Dual2.mul(a: Dual2, b: Dual2) -> Dual2 {
+    Dual2 {
+        val: a.val * b.val,
+        d1: a.d1 * b.val + a.val * b.d1,
+        d2: a.d2 * b.val + 2.0 * a.d1 * b.d1 + a.val * b.d2,
+    }
+}
+
+pub fn Dual2.div(a: Dual2, b: Dual2) -> Dual2 {
+    let q0: f64 = a.val / b.val
+    let q1: f64 = (a.d1 - q0 * b.d1) / b.val
+    let q2: f64 = (a.d2 - 2.0 * q1 * b.d1 - q0 * b.d2) / b.val
+    Dual2 { val: q0, d1: q1, d2: q2 }
+}
+
+pub fn Dual2.ln(a: Dual2) -> Dual2 {
+    let inv: f64 = 1.0 / a.val
+    dual2_chain(a, a.val.ln(), inv, -inv * inv)
+}
+
+pub fn Dual2.exp(a: Dual2) -> Dual2 {
+    let e: f64 = a.val.exp()
+    dual2_chain(a, e, e, e)
+}
+
+pub fn Dual2.sqrt(a: Dual2) -> Dual2 {
+    let s: f64 = a.val.sqrt()
+    let g1: f64 = 0.5 / s
+    let g2: f64 = -0.25 / (s * s * s)
+    dual2_chain(a, s, g1, g2)
+}
+
+pub fn Dual2.pow_f64(a: Dual2, p: f64) -> Dual2 {
+    if p == 0.0 {
+        return Dual2.from_const(1.0)
+    }
+    if p == 1.0 {
+        return a
+    }
+    let g0: f64 = a.val.pow(p)
+    let g1: f64 = p * a.val.pow(p - 1.0)
+    let g2: f64 = p * (p - 1.0) * a.val.pow(p - 2.0)
+    dual2_chain(a, g0, g1, g2)
+}
+
+pub fn Dual2.pow_i64(a: Dual2, p: i64) -> Dual2 {
+    if p == 0 {
+        return Dual2.from_const(1.0)
+    }
+    if p == 1 {
+        return a
+    }
+    let pf: f64 = p.to_f64()
+    let g0: f64 = f64_pow_i64(a.val, p)
+    let g1: f64 = pf * f64_pow_i64(a.val, p - 1)
+    let g2: f64 = pf * (pf - 1.0) * f64_pow_i64(a.val, p - 2)
+    dual2_chain(a, g0, g1, g2)
+}
+
+pub fn Dual2.abs(a: Dual2) -> Dual2 {
+    if a.val < 0.0 {
+        Dual2 { val: -a.val, d1: -a.d1, d2: -a.d2 }
+    } else {
+        a
+    }
+}
+
+pub fn Dual2.tanh(a: Dual2) -> Dual2 {
+    let t: f64 = a.val.tanh()
+    let sech2: f64 = 1.0 - t * t
+    dual2_chain(a, t, sech2, -2.0 * t * sech2)
+}
+
+// ---------------------------------------------------------------------------
+// HyperDual (exact mixed and diagonal second partial derivatives)
+// ---------------------------------------------------------------------------
+
+priv fn hyper_chain(u: HyperDual, g0: f64, g1: f64, g2: f64) -> HyperDual {
+    HyperDual {
+        f0: g0,
+        f1: g1 * u.f1,
+        f2: g1 * u.f2,
+        f12: g1 * u.f12 + g2 * u.f1 * u.f2,
+    }
+}
+
+pub fn HyperDual.from_const(v: f64) -> HyperDual {
+    HyperDual { f0: v, f1: 0.0, f2: 0.0, f12: 0.0 }
+}
+
+pub fn HyperDual.var1(v: f64) -> HyperDual {
+    HyperDual { f0: v, f1: 1.0, f2: 0.0, f12: 0.0 }
+}
+
+pub fn HyperDual.var2(v: f64) -> HyperDual {
+    HyperDual { f0: v, f1: 0.0, f2: 1.0, f12: 0.0 }
+}
+
+pub fn HyperDual.var_both(v: f64) -> HyperDual {
+    HyperDual { f0: v, f1: 1.0, f2: 1.0, f12: 0.0 }
+}
+
+pub fn HyperDual.new(f0: f64, f1: f64, f2: f64, f12: f64) -> HyperDual {
+    HyperDual { f0: f0, f1: f1, f2: f2, f12: f12 }
+}
+
+pub fn HyperDual.add(a: HyperDual, b: HyperDual) -> HyperDual {
+    HyperDual {
+        f0: a.f0 + b.f0,
+        f1: a.f1 + b.f1,
+        f2: a.f2 + b.f2,
+        f12: a.f12 + b.f12,
+    }
+}
+
+pub fn HyperDual.sub(a: HyperDual, b: HyperDual) -> HyperDual {
+    HyperDual {
+        f0: a.f0 - b.f0,
+        f1: a.f1 - b.f1,
+        f2: a.f2 - b.f2,
+        f12: a.f12 - b.f12,
+    }
+}
+
+pub fn HyperDual.neg(a: HyperDual) -> HyperDual {
+    HyperDual {
+        f0: -a.f0,
+        f1: -a.f1,
+        f2: -a.f2,
+        f12: -a.f12,
+    }
+}
+
+pub fn HyperDual.mul(a: HyperDual, b: HyperDual) -> HyperDual {
+    HyperDual {
+        f0: a.f0 * b.f0,
+        f1: a.f1 * b.f0 + a.f0 * b.f1,
+        f2: a.f2 * b.f0 + a.f0 * b.f2,
+        f12: a.f12 * b.f0 + a.f1 * b.f2 + a.f2 * b.f1 + a.f0 * b.f12,
+    }
+}
+
+pub fn HyperDual.div(a: HyperDual, b: HyperDual) -> HyperDual {
+    let q0: f64 = a.f0 / b.f0
+    let q1: f64 = (a.f1 - q0 * b.f1) / b.f0
+    let q2: f64 = (a.f2 - q0 * b.f2) / b.f0
+    let q12: f64 = (a.f12 - q1 * b.f2 - q2 * b.f1 - q0 * b.f12) / b.f0
+    HyperDual { f0: q0, f1: q1, f2: q2, f12: q12 }
+}
+
+pub fn HyperDual.ln(a: HyperDual) -> HyperDual {
+    let inv: f64 = 1.0 / a.f0
+    hyper_chain(a, a.f0.ln(), inv, -inv * inv)
+}
+
+pub fn HyperDual.exp(a: HyperDual) -> HyperDual {
+    let e: f64 = a.f0.exp()
+    hyper_chain(a, e, e, e)
+}
+
+pub fn HyperDual.sqrt(a: HyperDual) -> HyperDual {
+    let s: f64 = a.f0.sqrt()
+    let g1: f64 = 0.5 / s
+    let g2: f64 = -0.25 / (s * s * s)
+    hyper_chain(a, s, g1, g2)
+}
+
+pub fn HyperDual.pow_f64(a: HyperDual, p: f64) -> HyperDual {
+    if p == 0.0 {
+        return HyperDual.from_const(1.0)
+    }
+    if p == 1.0 {
+        return a
+    }
+    let g0: f64 = a.f0.pow(p)
+    let g1: f64 = p * a.f0.pow(p - 1.0)
+    let g2: f64 = p * (p - 1.0) * a.f0.pow(p - 2.0)
+    hyper_chain(a, g0, g1, g2)
+}
+
+pub fn HyperDual.pow_i64(a: HyperDual, p: i64) -> HyperDual {
+    if p == 0 {
+        return HyperDual.from_const(1.0)
+    }
+    if p == 1 {
+        return a
+    }
+    let pf: f64 = p.to_f64()
+    let g0: f64 = f64_pow_i64(a.f0, p)
+    let g1: f64 = pf * f64_pow_i64(a.f0, p - 1)
+    let g2: f64 = pf * (pf - 1.0) * f64_pow_i64(a.f0, p - 2)
+    hyper_chain(a, g0, g1, g2)
+}
+
+pub fn HyperDual.abs(a: HyperDual) -> HyperDual {
+    if a.f0 < 0.0 {
+        HyperDual { f0: -a.f0, f1: -a.f1, f2: -a.f2, f12: -a.f12 }
+    } else {
+        a
+    }
+}
+
+pub fn HyperDual.tanh(a: HyperDual) -> HyperDual {
+    let t: f64 = a.f0.tanh()
+    let sech2: f64 = 1.0 - t * t
+    hyper_chain(a, t, sech2, -2.0 * t * sech2)
+}

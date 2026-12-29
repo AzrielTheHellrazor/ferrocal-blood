@@ -1,0 +1,1696 @@
+namespace ferrocal.tdb
+
+priv struct RawStatement {
+    index: u64
+    text: str
+}
+
+priv struct PendingConstituents {
+    phase_name: str
+    constituents: Vec<Vec<str>>
+}
+
+priv struct PendingTypeDef {
+    code: u8
+    target_phase: Option<str>
+    is_magnetic: bool
+    afm_factor: f64
+    p_factor: f64
+    is_dis_part: bool
+    disordered_phase: str
+    never_disorder: bool
+}
+
+priv enum ExprToken {
+    Number { v: f64 }
+    Ident { name: str, has_hash: bool }
+    Plus
+    Minus
+    Star
+    Slash
+    Pow
+    LParen
+    RParen
+    Eof
+}
+
+priv struct ExprParser {
+    tokens: Vec<ExprToken>
+    pos: u64
+    stmt_idx: u64
+    context: str
+}
+
+/// Parse a complete SGTE / Thermo-Calc / OpenCALPHAD / MatCalc `.tdb` database from text.
+pub fn parse_tdb(text: str) -> TdbDatabase fails { ferrocal.FerrocalError } {
+    let stmts = tokenize_statements(text)
+    let db = TdbDatabase.new()
+    let pending_consts: Vec<PendingConstituents> = []
+    let pending_tdefs: Vec<PendingTypeDef> = []
+
+    for i in 0..stmts.len() {
+        let raw_text = stmts[i].text.trim()
+        let stmt_idx = stmts[i].index
+
+        // Skip standalone quoted comment/reference statements ("..." !)
+        if raw_text.len() >= 2 && raw_text.starts_with("\"") && raw_text.ends_with("\"") {
+            continue
+        }
+        // Strip stray leading quotes before real directives (e.g. !" PARAMETER ...)
+        let cleaned = strip_leading_char(raw_text, '"').trim_start()
+        if cleaned.is_empty() {
+            continue
+        }
+
+        let (raw_kw, rest) = split_first_token(cleaned)
+        if raw_kw.is_empty() {
+            continue
+        }
+        let kw = std.text.ascii_upper_str(raw_kw).replace("-", "_")
+
+        if is_ignored_keyword(kw) {
+            continue
+        } else if kw.starts_with("ELEM") {
+            let elem = parse_element(stmt_idx, rest)?
+            upsert_element(mut db, move elem)
+        } else if kw.starts_with("SPEC") {
+            let sp = parse_species(stmt_idx, rest)?
+            upsert_species(mut db, move sp)
+        } else if kw.starts_with("FUN") {
+            let func = parse_function(mut db.expr_pool, stmt_idx, rest)?
+            upsert_function(mut db, move func)
+        } else if kw.starts_with("TYPE_DEF") || kw == "TYPE" {
+            parse_type_definition(mut pending_tdefs, stmt_idx, rest)?
+        } else if kw.starts_with("PHAS") {
+            let phase = parse_phase(stmt_idx, rest)?
+            upsert_phase(mut db, move phase)
+        } else if kw.starts_with("CONS") {
+            let pc = parse_constituent(stmt_idx, rest)?
+            pending_consts.push(move pc)
+        } else if kw.starts_with("PAR") {
+            if parse_parameter(mut db.expr_pool, stmt_idx, rest)? is .Some(param) {
+                db.parameters.push(move param)
+            }
+        } else {
+            fail .TdbParse {
+                statement: stmt_idx,
+                message: "unrecognized TDB keyword '$raw_kw'"
+            }
+        }
+    }
+
+    // Apply all CONSTITUENT blocks to their target phases.
+    for i in 0..pending_consts.len() {
+        let target = pending_consts[i].phase_name.clone()
+        for p in 0..db.phases.len() {
+            if db.phases[p].name == target {
+                db.phases[p].constituents = pending_consts[i].constituents.clone()
+                break
+            }
+        }
+    }
+
+    // Apply TYPE_DEFINITION magnetic and order-disorder actions to matching phases.
+    for i in 0..pending_tdefs.len() {
+        let td_code = pending_tdefs[i].code
+        for p in 0..db.phases.len() {
+            let matches_phase = match pending_tdefs[i].target_phase {
+                .Some(tp) => db.phases[p].name == tp
+                .None => str_contains_byte(db.phases[p].type_defs, td_code)
+            }
+            if matches_phase {
+                if pending_tdefs[i].is_magnetic {
+                    db.phases[p].magnetic_afm = pending_tdefs[i].afm_factor
+                    db.phases[p].magnetic_p = pending_tdefs[i].p_factor
+                    db.phases[p].has_magnetic = true
+                }
+                if pending_tdefs[i].is_dis_part {
+                    db.phases[p].disordered_part = .Some(pending_tdefs[i].disordered_phase.clone())
+                    if pending_tdefs[i].never_disorder {
+                        db.phases[p].never_disorder = true
+                    }
+                }
+            }
+        }
+    }
+
+    db
+}
+
+priv fn upsert_element(mut db: TdbDatabase, move elem: ElementDef) {
+    for i in 0..db.elements.len() {
+        if db.elements[i].name == elem.name {
+            db.elements[i] = move elem
+            return
+        }
+    }
+    db.elements.push(move elem)
+}
+
+priv fn upsert_species(mut db: TdbDatabase, move sp: SpeciesDef) {
+    for i in 0..db.species.len() {
+        if db.species[i].name == sp.name {
+            db.species[i] = move sp
+            return
+        }
+    }
+    db.species.push(move sp)
+}
+
+priv fn upsert_function(mut db: TdbDatabase, move func: FunctionDef) {
+    for i in 0..db.functions.len() {
+        if db.functions[i].name == func.name {
+            db.functions[i] = move func
+            return
+        }
+    }
+    db.functions.push(move func)
+}
+
+priv fn upsert_phase(mut db: TdbDatabase, move phase: PhaseDef) {
+    for i in 0..db.phases.len() {
+        if db.phases[i].name == phase.name {
+            db.phases[i] = move phase
+            return
+        }
+    }
+    db.phases.push(move phase)
+}
+
+priv fn is_ignored_keyword(kw: str) -> bool {
+    kw.starts_with("DEFINE_SYS")
+        || kw.starts_with("DEF_SYS")
+        || kw.starts_with("DEFAULT_COM")
+        || kw.starts_with("DEF_COM")
+        || kw.starts_with("LIST_OF_REF")
+        || kw.starts_with("DATABASE")
+        || kw.starts_with("REFERENCE")
+        || kw == "REF"
+        || kw.starts_with("ADD_COMP")
+        || kw.starts_with("ATTACH_CONTRIB")
+        || kw.starts_with("VERSION_DATE")
+        || kw.starts_with("ASSESSED_SYS")
+        || kw.starts_with("TEMP_LIM")
+        || kw.starts_with("TEMPERATURE_LIM")
+}
+
+// ---------------------------------------------------------------------------
+// Lexer: strip '$' comments, join lines, split on '!', ignore trailing bib
+// ---------------------------------------------------------------------------
+
+priv fn tokenize_statements(input: str) -> Vec<RawStatement> {
+    let lines = input.lines()
+    let b = std.text.Builder.with_capacity(input.len())
+    let has_content: bool = false
+
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        let code: str = match (try std.text.find(line, "$")).ok() {
+            .Some(pos) => line[0..pos].clone()
+            .None => move line
+        }
+        let trimmed = code.trim()
+        if !trimmed.is_empty() {
+            if has_content {
+                b.push_byte(' ')
+            }
+            b.push_str(trimmed)
+            has_content = true
+        }
+    }
+
+    let cleaned = b.finish()
+    let body: str = match (try std.text.rfind(cleaned, "!")).ok() {
+        .Some(pos) => cleaned[0..(pos + 1)].clone()
+        .None => move cleaned
+    }
+
+    let parts = body.split("!")
+    let out: Vec<RawStatement> = []
+    let next_idx: u64 = 1
+
+    for i in 0..parts.len() {
+        let collapsed = collapse_whitespace(parts[i])
+        if !collapsed.is_empty() {
+            out.push(RawStatement { index: next_idx, text: move collapsed })
+            next_idx += 1
+        }
+    }
+
+    out
+}
+
+priv fn collapse_whitespace(s: str) -> str {
+    let b = std.text.Builder.with_capacity(s.len())
+    let in_ws: bool = true
+    let has_out: bool = false
+    let n = s.len()
+    for i in 0..n {
+        let ch = s.byte(i)
+        if is_ws_byte(ch) {
+            in_ws = true
+        } else {
+            if in_ws && has_out {
+                b.push_byte(' ')
+            }
+            if ch < 128 {
+                b.push_byte(ch)
+            } else {
+                // Skip non-ASCII bytes safely (e.g. Latin-1 degree sign in comments)
+                b.push_byte(' ')
+            }
+            in_ws = false
+            has_out = true
+        }
+    }
+    b.finish()
+}
+
+priv fn is_ws_byte(ch: u8) -> bool {
+    ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
+}
+
+priv fn is_digit_byte(ch: u8) -> bool {
+    ch >= '0' && ch <= '9'
+}
+
+priv fn is_alpha_byte(ch: u8) -> bool {
+    (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+}
+
+priv fn str_contains_byte(s: str, target: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == target { return true }
+    }
+    false
+}
+
+priv fn strip_leading_char(s: str, target: u8) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == target {
+        i += 1
+    }
+    s[i..]
+}
+
+priv fn strip_trailing_char(s: str, target: u8) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == target {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn split_first_token(s: str) -> (str, str) {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return ("", "")
+    }
+    let i: u64 = 0
+    while i < trimmed.len() && !is_ws_byte(trimmed.byte(i)) {
+        i += 1
+    }
+    if i >= trimmed.len() {
+        return (trimmed, "")
+    }
+    let head: str = trimmed[0..i].clone()
+    let tail = trimmed[i..].trim_start()
+    (head, tail)
+}
+
+/// Shared TDB/DAT float parser supporting Fortran `D`/`d` exponents, leading `.`, and trailing `.`.
+priv fn parse_tdb_float(s: str) -> Option<f64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let norm = trimmed.replace("D", "E").replace("d", "E")
+    // Normalize leading '.' (".5", "+.5", "-.5") and trailing '.' ("10.")
+    let b = std.text.Builder.with_capacity(norm.len() + 2)
+    let n = norm.len()
+    let i: u64 = 0
+    if i < n {
+        let c0 = norm.byte(i)
+        if c0 == '+' {
+            b.push_byte('+')
+            i += 1
+        } else if c0 == '-' {
+            b.push_byte('-')
+            i += 1
+        }
+    }
+    if i < n && norm.byte(i) == '.' {
+        b.push_byte('0')
+    }
+    while i < n {
+        let ch = norm.byte(i)
+        if ch < 128 {
+            b.push_byte(ch)
+        }
+        // If '.' is at end or immediately before 'E'/'e', append '0'
+        if ch == '.' && (i + 1 == n || norm.byte(i + 1) == 'E' || norm.byte(i + 1) == 'e') {
+            b.push_byte('0')
+        }
+        i += 1
+    }
+    let final_s = b.finish()
+    match (try std.num.parse_f64(final_s)).ok() {
+        .Some(v) => if std.f64.is_finite(v) { .Some(v) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn parse_field_float(stmt_idx: u64, field: str, raw: str) -> f64 fails { ferrocal.FerrocalError } {
+    match parse_tdb_float(raw) {
+        .Some(v) => v
+        .None => fail .TdbParse {
+            statement: stmt_idx,
+            message: "invalid float '$raw' for $field"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statement parsers: ELEMENT, SPECIES, FUNCTION, TYPE_DEFINITION, PHASE, CONST, PARAM
+// ---------------------------------------------------------------------------
+
+priv fn parse_element(stmt_idx: u64, rest: str) -> ElementDef fails { ferrocal.FerrocalError } {
+    let toks = std.text.split_whitespace(rest)
+    if toks.len() < 5 {
+        fail .TdbParse {
+            statement: stmt_idx,
+            message: "ELEMENT expects 5 fields, got '$rest'"
+        }
+    }
+    let name = std.text.ascii_upper_str(toks[0])
+    let ref_state = std.text.ascii_upper_str(toks[1])
+    let mass = parse_field_float(stmt_idx, "ELEMENT mass", toks[2])?
+    let h298 = parse_field_float(stmt_idx, "ELEMENT H298", toks[3])?
+    let s298 = parse_field_float(stmt_idx, "ELEMENT S298", toks[4])?
+    ElementDef {
+        name: move name,
+        ref_state: move ref_state,
+        mass: mass,
+        h298: h298,
+        s298: s298
+    }
+}
+
+priv fn parse_species(stmt_idx: u64, rest: str) -> SpeciesDef fails { ferrocal.FerrocalError } {
+    let toks = std.text.split_whitespace(rest)
+    if toks.len() < 2 {
+        fail .TdbParse {
+            statement: stmt_idx,
+            message: "SPECIES expects name and formula, got '$rest'"
+        }
+    }
+    let name = std.text.ascii_upper_str(toks[0])
+    let formula = std.text.ascii_upper_str(toks[1])
+    let (stoich, charge) = parse_species_formula(stmt_idx, formula)?
+    SpeciesDef {
+        name: move name,
+        stoichiometry: move stoich,
+        charge: charge
+    }
+}
+
+priv fn add_species_comp(mut stoich: Vec<SpeciesComp>, el: str, count: f64) {
+    for i in 0..stoich.len() {
+        if stoich[i].element == el {
+            stoich[i].count += count
+            return
+        }
+    }
+    stoich.push(SpeciesComp { element: el.clone(), count: count })
+}
+
+priv fn parse_species_formula(stmt_idx: u64, formula: str) -> (Vec<SpeciesComp>, f64) fails { ferrocal.FerrocalError } {
+    let stoich: Vec<SpeciesComp> = []
+    let charge: f64 = 0.0
+
+    if formula == "/-" || formula == "/-1" {
+        stoich.push(SpeciesComp { element: "/-", count: 1.0 })
+        return (stoich, -1.0)
+    }
+
+    let n = formula.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = formula.byte(i)
+        if ch == '+' || ch == '-' {
+            let sign: f64 = if ch == '-' { -1.0 } else { 1.0 }
+            i += 1
+            let start = i
+            while i < n && (is_digit_byte(formula.byte(i)) || formula.byte(i) == '.') {
+                i += 1
+            }
+            let mag: f64 = if i == start {
+                1.0
+            } else {
+                parse_field_float(stmt_idx, "SPECIES charge", formula[start..i])?
+            }
+            charge += sign * mag
+            break
+        }
+
+        if ch == '/' && i + 1 < n && (formula.byte(i + 1) == '+' || formula.byte(i + 1) == '-') {
+            let sign: f64 = if formula.byte(i + 1) == '-' { -1.0 } else { 1.0 }
+            i += 2
+            let start = i
+            while i < n && (is_digit_byte(formula.byte(i)) || formula.byte(i) == '.') {
+                i += 1
+            }
+            let mag: f64 = if i == start {
+                1.0
+            } else {
+                parse_field_float(stmt_idx, "SPECIES charge", formula[start..i])?
+            }
+            charge += sign * mag
+            continue
+        }
+
+        if is_alpha_byte(ch) || ch == '_' {
+            let start = i
+            while i < n && (is_alpha_byte(formula.byte(i)) || formula.byte(i) == '_') {
+                i += 1
+            }
+            let el = std.text.ascii_upper_str(formula[start..i].clone())
+            let num_start = i
+            while i < n && (is_digit_byte(formula.byte(i)) || formula.byte(i) == '.') {
+                i += 1
+            }
+            let count: f64 = if i == num_start {
+                1.0
+            } else {
+                parse_field_float(stmt_idx, "SPECIES count", formula[num_start..i])?
+            }
+            add_species_comp(mut stoich, el, count)
+            continue
+        }
+
+        fail .TdbParse {
+            statement: stmt_idx,
+            message: "invalid character in SPECIES formula '$formula'"
+        }
+    }
+
+    if stoich.is_empty() {
+        fail .TdbParse {
+            statement: stmt_idx,
+            message: "empty SPECIES formula '$formula'"
+        }
+    }
+
+    (stoich, charge)
+}
+
+priv fn parse_function(mut pool: ExprPool, stmt_idx: u64, rest: str) -> FunctionDef fails { ferrocal.FerrocalError } {
+    let (raw_name, body_str) = split_first_token(rest)
+    if raw_name.is_empty() {
+        fail .TdbParse { statement: stmt_idx, message: "FUNCTION missing name" }
+    }
+    let name = std.text.ascii_upper_str(strip_trailing_char(raw_name, '#')).clone()
+    let ctx = "FUNCTION $name"
+    let body = parse_piecewise(mut pool, body_str, stmt_idx, ctx)?
+    FunctionDef { name: move name, body: move body }
+}
+
+priv fn parse_type_definition(mut out: Vec<PendingTypeDef>, stmt_idx: u64, rest: str) fails { ferrocal.FerrocalError } {
+    let (code_tok, after_code) = split_first_token(rest)
+    if code_tok.is_empty() {
+        fail .TdbParse { statement: stmt_idx, message: "TYPE_DEFINITION missing code" }
+    }
+    let code = code_tok.byte(0)
+    let toks = std.text.split_whitespace(after_code)
+    if toks.is_empty() {
+        return
+    }
+    let first_up = std.text.ascii_upper_str(toks[0])
+    if first_up == "SEQ" {
+        return
+    }
+
+    // Handle `IF ... THEN <action>` by slicing after `THEN` if present.
+    let eff_toks: Vec<str> = if first_up == "IF" {
+        let then_idx: u64 = toks.len()
+        for k in 0..toks.len() {
+            if std.text.ascii_upper_str(toks[k]) == "THEN" {
+                then_idx = k + 1
+                break
+            }
+        }
+        if then_idx >= toks.len() {
+            return
+        }
+        let sub: Vec<str> = []
+        for k in then_idx..toks.len() {
+            sub.push(toks[k].clone())
+        }
+        sub
+    } else {
+        toks
+    }
+
+    if eff_toks.len() < 4 {
+        return
+    }
+    let cmd0 = std.text.ascii_upper_str(eff_toks[0])
+    let sub_cmd = std.text.ascii_upper_str(eff_toks[1]).replace("-", "_")
+    if cmd0 != "GES" {
+        return
+    }
+    if sub_cmd != "A" && sub_cmd != "A_P_D" && sub_cmd != "AMEND_PHASE_DESCRIPTION" {
+        return
+    }
+
+    let target_raw = std.text.ascii_upper_str(eff_toks[2])
+    let target_phase: Option<str> = if target_raw == "@" { .None } else { .Some(target_raw) }
+    let action_kw = std.text.ascii_upper_str(eff_toks[3]).replace("-", "_")
+
+    if action_kw.starts_with("MAGNET") && eff_toks.len() >= 6 {
+        let afm_s = strip_trailing_char(eff_toks[4], ',')
+        let p_s = strip_trailing_char(eff_toks[5], ',')
+        let afm = parse_field_float(stmt_idx, "MAGNETIC afm_factor", afm_s)?
+        let pf = parse_field_float(stmt_idx, "MAGNETIC p_factor", p_s)?
+        out.push(PendingTypeDef {
+            code: code,
+            target_phase: move target_phase,
+            is_magnetic: true,
+            afm_factor: afm,
+            p_factor: pf,
+            is_dis_part: false,
+            disordered_phase: "",
+            never_disorder: false
+        })
+    } else if (action_kw.starts_with("DIS_PART")
+        || action_kw.starts_with("DISORDERED_PART")
+        || action_kw == "NEVER_DIS") && eff_toks.len() >= 5 {
+        // Join tokens from index 4 onward and split on ',' and whitespace.
+        let joined_b = std.text.Builder.new()
+        for k in 4..eff_toks.len() {
+            if k > 4 { joined_b.push_byte(' ') }
+            joined_b.push_str(eff_toks[k])
+        }
+        let joined = joined_b.finish()
+        let fields = split_comma_or_ws(joined)
+        if fields.is_empty() {
+            return
+        }
+        let dis_phase = std.text.ascii_upper_str(strip_trailing_char(strip_trailing_char(fields[0], ':'), ',')).clone()
+        let never_dis: bool = action_kw == "NEVER_DIS"
+        for k in 1..fields.len() {
+            let up = std.text.ascii_upper_str(fields[k])
+            if up == "Y" || up == "NEVER" || up == "TRUE" {
+                never_dis = true
+            }
+        }
+        out.push(PendingTypeDef {
+            code: code,
+            target_phase: move target_phase,
+            is_magnetic: false,
+            afm_factor: 0.0,
+            p_factor: 0.0,
+            is_dis_part: true,
+            disordered_phase: move dis_phase,
+            never_disorder: never_dis
+        })
+    }
+}
+
+priv fn split_comma_or_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == ',' || is_ws_byte(s.byte(i))) {
+            i += 1
+        }
+        let start = i
+        while i < n && s.byte(i) != ',' && !is_ws_byte(s.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn parse_model_hint(hint: str) -> ModelHint {
+    let up = std.text.ascii_upper_str(hint)
+    if up == "Y" {
+        ModelHint.IonicLiquid2SL
+    } else if up == "I" || up == "S" {
+        ModelHint.IonicSolid
+    } else if up == "G" {
+        ModelHint.Gas
+    } else if up == "A" {
+        ModelHint.Aqueous
+    } else {
+        ModelHint.Substitutional
+    }
+}
+
+priv fn parse_phase(stmt_idx: u64, rest: str) -> PhaseDef fails { ferrocal.FerrocalError } {
+    let toks = std.text.split_whitespace(rest)
+    if toks.len() < 4 {
+        fail .TdbParse {
+            statement: stmt_idx,
+            message: "PHASE expects name, type_defs, num_subl, ratios; got '$rest'"
+        }
+    }
+    let (name, hint) = match (try std.text.split_once(toks[0], ":")).ok() {
+        .Some(pair) => (std.text.ascii_upper_str(pair.before), parse_model_hint(pair.after))
+        .None => (std.text.ascii_upper_str(toks[0]), ModelHint.Substitutional)
+    }
+    let type_defs = toks[1].clone()
+    let num_subl: u64 = match (try std.num.parse_u64(toks[2])).ok() {
+        .Some(v) => v
+        .None => fail .TdbParse {
+            statement: stmt_idx,
+            message: "invalid sublattice count '${toks[2]}' in PHASE $name"
+        }
+    }
+    if toks.len() < 3 + num_subl {
+        fail .TdbParse {
+            statement: stmt_idx,
+            message: "PHASE $name declares $num_subl sublattices but has fewer ratios"
+        }
+    }
+    let ratios: Vec<f64> = []
+    for k in 0..num_subl {
+        let r = parse_field_float(stmt_idx, "PHASE ratio", toks[3 + k])?
+        ratios.push(r)
+    }
+    PhaseDef {
+        name: move name,
+        type_defs: move type_defs,
+        model_hint: hint,
+        site_ratios: move ratios,
+        constituents: [],
+        magnetic_afm: 0.0,
+        magnetic_p: 0.0,
+        has_magnetic: false,
+        disordered_part: .None,
+        never_disorder: false,
+        mqmqa: .None
+    }
+}
+
+priv fn is_ref_garbage_tail(tail: str) -> bool {
+    if tail.is_empty() || tail.starts_with(">") || tail.contains(">>") {
+        return true
+    }
+    for i in 0..tail.len() {
+        let ch = tail.byte(i)
+        if !(is_digit_byte(ch) || is_ws_byte(ch) || ch == '>' || ch == '<') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_constituent(stmt_idx: u64, rest: str) -> PendingConstituents fails { ferrocal.FerrocalError } {
+    let (raw_phase, after_phase) = split_first_token(rest)
+    if raw_phase.is_empty() {
+        fail .TdbParse { statement: stmt_idx, message: "CONSTITUENT missing phase name" }
+    }
+    let phase_name = match (try std.text.split_once(raw_phase, ":")).ok() {
+        .Some(pair) => std.text.ascii_upper_str(pair.before)
+        .None => std.text.ascii_upper_str(raw_phase)
+    }
+    let first_colon = match (try std.text.find(after_phase, ":")).ok() {
+        .Some(pos) => pos
+        .None => fail .TdbParse {
+            statement: stmt_idx,
+            message: "CONSTITUENT $phase_name missing ':' delimiter"
+        }
+    }
+    let after_first: str = after_phase[(first_colon + 1)..]
+    let inner: str = match (try std.text.rfind(after_first, ":")).ok() {
+        .Some(last_colon) => {
+            let tail = after_first[(last_colon + 1)..].trim()
+            if is_ref_garbage_tail(tail) {
+                after_first[0..last_colon].trim()
+            } else {
+                after_first.trim()
+            }
+        }
+        .None => after_first.trim()
+    }
+
+    let subl_parts = inner.split(":")
+    let constituents: Vec<Vec<str>> = []
+    for i in 0..subl_parts.len() {
+        let raw_species = split_comma_or_ws(subl_parts[i])
+        let species: Vec<str> = []
+        for j in 0..raw_species.len() {
+            let cleaned = std.text.ascii_upper_str(
+                strip_trailing_char(strip_leading_char(raw_species[j].trim(), '%'), '%').trim()
+            )
+            if !cleaned.is_empty() {
+                species.push(move cleaned)
+            }
+        }
+        constituents.push(move species)
+    }
+
+    PendingConstituents { phase_name: move phase_name, constituents: move constituents }
+}
+
+priv fn parse_param_type(raw: str) -> Option<ParameterType> {
+    if raw == "G" { return .Some(ParameterType.G) }
+    if raw == "L" { return .Some(ParameterType.L) }
+    if raw == "TC" { return .Some(ParameterType.TC) }
+    if raw == "BMAGN" || raw == "BMAG" || raw == "BMA" || raw == "BM" {
+        return .Some(ParameterType.BMAGN)
+    }
+    if raw == "NT" { return .Some(ParameterType.NT) }
+    if raw == "V0" { return .Some(ParameterType.V0) }
+    if raw == "VA" { return .Some(ParameterType.VA) }
+    if raw == "VK" { return .Some(ParameterType.VK) }
+    if raw == "QKT" { return .Some(ParameterType.QKT) }
+    if raw == "MQ" { return .Some(ParameterType.MQ) }
+    if raw == "MF" { return .Some(ParameterType.MF) }
+    if raw == "DQ" { return .Some(ParameterType.DQ) }
+    if raw == "MQMG" { return .Some(ParameterType.MQMG) }
+    if raw == "MQMX" { return .Some(ParameterType.MQMX) }
+    if raw == "GD" { return .Some(ParameterType.GD) }
+    if raw == "THETA" { return .Some(ParameterType.THETA) }
+    if raw == "LNTHETA" { return .Some(ParameterType.LNTHETA) }
+    if raw == "THETAF" { return .Some(ParameterType.THETAF) }
+    if raw == "B0" { return .Some(ParameterType.B0) }
+    if raw == "B1" { return .Some(ParameterType.B1) }
+    if raw == "C0" { return .Some(ParameterType.C0) }
+    .None
+}
+
+priv fn split_phase_and_mobility(raw: str) -> (str, Option<str>) {
+    match (try std.text.split_once(raw, "&")).ok() {
+        .Some(pair) => {
+            let ph = std.text.ascii_upper_str(pair.before.trim())
+            let sp = std.text.ascii_upper_str(pair.after.trim())
+            if sp.is_empty() { (ph, .None) } else { (ph, .Some(sp)) }
+        }
+        .None => (std.text.ascii_upper_str(raw.trim()), .None)
+    }
+}
+
+priv fn parse_parameter(mut pool: ExprPool, stmt_idx: u64, rest: str) -> Option<ParameterDef> fails { ferrocal.FerrocalError } {
+    let lparen = match (try std.text.find(rest, "(")).ok() {
+        .Some(pos) => pos
+        .None => fail .TdbParse {
+            statement: stmt_idx,
+            message: "PARAMETER missing '(' in '$rest'"
+        }
+    }
+    let after_lparen: str = rest[(lparen + 1)..]
+    let rparen_rel = match (try std.text.find(after_lparen, ")")).ok() {
+        .Some(pos) => pos
+        .None => fail .TdbParse {
+            statement: stmt_idx,
+            message: "PARAMETER missing ')' in '$rest'"
+        }
+    }
+    let raw_type = std.text.ascii_upper_str(rest[0..lparen].trim())
+    let ptype = match parse_param_type(raw_type) {
+        .Some(pt) => pt
+        .None => return .None
+    }
+
+    let header_args = after_lparen[0..rparen_rel].trim()
+    let (target_part, order): (str, u64) = match (try std.text.rsplit_once(header_args, ";")).ok() {
+        .Some(pair) => {
+            let ord_s = pair.after.trim()
+            if ord_s.is_empty() {
+                (pair.before.trim(), 0)
+            } else {
+                let first_ord = match (try std.text.split_once(ord_s, ",")).ok() {
+                    .Some(op) => op.before.trim()
+                    .None => ord_s
+                }
+                let parsed_ord = match (try std.num.parse_u64(first_ord)).ok() {
+                    .Some(v) => v
+                    .None => fail .TdbParse {
+                        statement: stmt_idx,
+                        message: "invalid PARAMETER order '$ord_s'"
+                    }
+                }
+                (pair.before.trim(), parsed_ord)
+            }
+        }
+        .None => (header_args.clone(), 0)
+    }
+
+    let (phase_name, mob_sp, constituents) = match (try std.text.split_once(target_part, ",")).ok() {
+        .Some(pair) => {
+            let (ph, mob) = split_phase_and_mobility(pair.before)
+            let subl_raw = pair.after.split(":")
+            let subls: Vec<Vec<str>> = []
+            for i in 0..subl_raw.len() {
+                let sp_raw = subl_raw[i].split(",")
+                let species: Vec<str> = []
+                for j in 0..sp_raw.len() {
+                    let s = std.text.ascii_upper_str(sp_raw[j].trim())
+                    if !s.is_empty() {
+                        species.push(move s)
+                    }
+                }
+                subls.push(move species)
+            }
+            (ph, mob, subls)
+        }
+        .None => {
+            let (ph, mob) = split_phase_and_mobility(target_part)
+            let empty_subls: Vec<Vec<str>> = []
+            (ph, mob, empty_subls)
+        }
+    }
+
+    let expr_str = after_lparen[(rparen_rel + 1)..].trim()
+    let ctx = "PARAMETER $raw_type($header_args)"
+    let body = parse_piecewise(mut pool, expr_str, stmt_idx, ctx)?
+
+    .Some(ParameterDef {
+        param_type: ptype,
+        phase: move phase_name,
+        mobility_species: move mob_sp,
+        constituents: move constituents,
+        order: order,
+        body: move body
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Piecewise & algebraic expression parser (arena ExprPool)
+// ---------------------------------------------------------------------------
+
+priv fn parse_piecewise(mut pool: ExprPool, input: str, stmt_idx: u64, context: str) -> PiecewiseExpr fails { ferrocal.FerrocalError } {
+    let s = input.trim()
+    if s.is_empty() {
+        let zero = pool.const_node(0.0)
+        return PiecewiseExpr {
+            branches: [PiecewiseBranch { t_min: 0.0, t_max: std.f64.INFINITY, expr_id: zero }]
+        }
+    }
+
+    let segments = s.split(";")
+    let (current_t_min, current_expr_str) = split_leading_t_low(segments[0])
+
+    if segments.len() == 1 {
+        let expr_id = parse_expr_or_zero(mut pool, current_expr_str, stmt_idx, context)?
+        return PiecewiseExpr {
+            branches: [PiecewiseBranch { t_min: current_t_min, t_max: std.f64.INFINITY, expr_id: expr_id }]
+        }
+    }
+
+    let branches: Vec<PiecewiseBranch> = []
+    for i in 1..segments.len() {
+        let expr_id = parse_expr_or_zero(mut pool, current_expr_str, stmt_idx, context)?
+        let next = segments[i].trim()
+        if next.is_empty() {
+            branches.push(PiecewiseBranch { t_min: current_t_min, t_max: std.f64.INFINITY, expr_id: expr_id })
+            break
+        }
+        let (t_max, is_cont, rest) = parse_branch_terminator(next, stmt_idx, context)?
+        branches.push(PiecewiseBranch { t_min: current_t_min, t_max: t_max, expr_id: expr_id })
+        if is_cont {
+            current_t_min = t_max
+            current_expr_str = rest
+        } else {
+            break
+        }
+    }
+
+    PiecewiseExpr { branches: move branches }
+}
+
+priv fn split_leading_t_low(seg: str) -> (f64, str) {
+    let trimmed = seg.trim()
+    if trimmed.is_empty() {
+        return (0.0, "")
+    }
+    if trimmed.starts_with(",") {
+        let i: u64 = 0
+        while i < trimmed.len() && (trimmed.byte(i) == ',' || is_ws_byte(trimmed.byte(i))) {
+            i += 1
+        }
+        return (298.15, trimmed[i..].clone())
+    }
+    let ws_idx: u64 = 0
+    while ws_idx < trimmed.len() && !is_ws_byte(trimmed.byte(ws_idx)) {
+        ws_idx += 1
+    }
+    if ws_idx >= trimmed.len() {
+        return (0.0, trimmed)
+    }
+    let head = strip_trailing_char(trimmed[0..ws_idx], ',')
+    let tail = trimmed[ws_idx..].trim_start()
+    if tail.is_empty() {
+        return (0.0, trimmed)
+    }
+    let first_tail = tail.byte(0)
+    if first_tail == '*' || first_tail == '/' || first_tail == '^' || first_tail == ')' {
+        return (0.0, trimmed)
+    }
+    match parse_tdb_float(head) {
+        .Some(t_low) => (t_low, tail)
+        .None => (0.0, trimmed)
+    }
+}
+
+priv fn starts_with_yn_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    let c0 = s.byte(0)
+    if !(c0 == 'Y' || c0 == 'y' || c0 == 'N' || c0 == 'n') {
+        return false
+    }
+    if s.len() == 1 { return true }
+    let c1 = s.byte(1)
+    is_ws_byte(c1) || c1 == ',' || c1 == '(' || c1 == '+' || c1 == '-'
+}
+
+priv fn split_yn_flag(s: str) -> (bool, str) {
+    let trimmed = s.trim_start()
+    if starts_with_yn_token(trimmed) {
+        let c0 = trimmed.byte(0)
+        let is_y = c0 == 'Y' || c0 == 'y'
+        let rest = trimmed[1..].trim_start()
+        (is_y, rest)
+    } else {
+        (false, trimmed)
+    }
+}
+
+priv fn skip_commas_and_ws(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == ',' || is_ws_byte(s.byte(i))) {
+        i += 1
+    }
+    s[i..]
+}
+
+priv fn scan_number_prefix_len(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+        i += 1
+    }
+    let has_digit: bool = false
+    while i < n && is_digit_byte(s.byte(i)) {
+        has_digit = true
+        i += 1
+    }
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        while i < n && is_digit_byte(s.byte(i)) {
+            has_digit = true
+            i += 1
+        }
+    }
+    if !has_digit {
+        return 0
+    }
+    if i < n {
+        let e = s.byte(i)
+        if e == 'E' || e == 'e' || e == 'D' || e == 'd' {
+            let j = i + 1
+            if j < n && (s.byte(j) == '+' || s.byte(j) == '-') {
+                j += 1
+            }
+            let exp_start = j
+            while j < n && is_digit_byte(s.byte(j)) {
+                j += 1
+            }
+            if j > exp_start {
+                i = j
+            }
+        }
+    }
+    i
+}
+
+priv fn parse_branch_terminator(s: str, stmt_idx: u64, context: str) -> (f64, bool, str) fails { ferrocal.FerrocalError } {
+    let trimmed = s.trim_start()
+    if trimmed.starts_with(",") {
+        let after = skip_commas_and_ws(trimmed)
+        let (flag, rest) = split_yn_flag(after)
+        return (std.f64.INFINITY, flag, rest)
+    }
+    if starts_with_yn_token(trimmed) {
+        let (flag, rest) = split_yn_flag(trimmed)
+        return (std.f64.INFINITY, flag, rest)
+    }
+
+    let num_len = scan_number_prefix_len(trimmed)
+    if num_len == 0 {
+        fail .TdbParse {
+            statement: stmt_idx,
+            message: "$context: expected upper temperature limit or N/Y in '$trimmed'"
+        }
+    }
+    let num_str: str = trimmed[0..num_len]
+    let t_max = match parse_tdb_float(num_str) {
+        .Some(v) => v
+        .None => fail .TdbParse {
+            statement: stmt_idx,
+            message: "$context: invalid upper temperature limit '$num_str'"
+        }
+    }
+    let after_sep = skip_commas_and_ws(trimmed[num_len..])
+    if after_sep.is_empty() {
+        return (t_max, false, "")
+    }
+    let (flag, rest) = split_yn_flag(after_sep)
+    (t_max, flag, rest)
+}
+
+priv fn parse_expr_or_zero(mut pool: ExprPool, input: str, stmt_idx: u64, context: str) -> u64 fails { ferrocal.FerrocalError } {
+    if input.trim().is_empty() {
+        return pool.const_node(0.0)
+    }
+    parse_expr(mut pool, input, stmt_idx, context)?
+}
+
+priv fn parse_expr(mut pool: ExprPool, input: str, stmt_idx: u64, context: str) -> u64 fails { ferrocal.FerrocalError } {
+    let tokens = lex_expr(input, stmt_idx, context)?
+    let parser = ExprParser { tokens: move tokens, pos: 0, stmt_idx: stmt_idx, context: context.clone() }
+    if ep_is_eof(parser) {
+        return pool.const_node(0.0)
+    }
+    let id = ep_parse_additive(mut parser, mut pool)?
+    if !ep_is_eof(parser) {
+        fail .TdbParse {
+            statement: stmt_idx,
+            message: "$context: unexpected trailing token in expression '$input'"
+        }
+    }
+    id
+}
+
+priv fn lex_expr(input: str, stmt_idx: u64, context: str) -> Vec<ExprToken> fails { ferrocal.FerrocalError } {
+    let tokens: Vec<ExprToken> = []
+    let n = input.len()
+    let i: u64 = 0
+
+    while i < n {
+        let ch = input.byte(i)
+        if is_ws_byte(ch) {
+            i += 1
+            continue
+        }
+        if ch == '+' {
+            tokens.push(ExprToken.Plus)
+            i += 1
+        } else if ch == '-' {
+            tokens.push(ExprToken.Minus)
+            i += 1
+        } else if ch == '*' {
+            if i + 1 < n && input.byte(i + 1) == '*' {
+                tokens.push(ExprToken.Pow)
+                i += 2
+            } else {
+                tokens.push(ExprToken.Star)
+                i += 1
+            }
+        } else if ch == '^' {
+            tokens.push(ExprToken.Pow)
+            i += 1
+        } else if ch == '/' {
+            tokens.push(ExprToken.Slash)
+            i += 1
+        } else if ch == '(' {
+            tokens.push(ExprToken.LParen)
+            i += 1
+        } else if ch == ')' {
+            tokens.push(ExprToken.RParen)
+            i += 1
+        } else if is_digit_byte(ch) || ch == '.' {
+            let sub: str = input[i..]
+            let num_len = scan_number_prefix_len(sub)
+            if num_len == 0 {
+                fail .TdbParse {
+                    statement: stmt_idx,
+                    message: "$context: invalid number near '$sub'"
+                }
+            }
+            let num_str: str = sub[0..num_len]
+            let v = match parse_tdb_float(num_str) {
+                .Some(val) => val
+                .None => fail .TdbParse {
+                    statement: stmt_idx,
+                    message: "$context: failed to parse float '$num_str'"
+                }
+            }
+            tokens.push(ExprToken.Number { v: v })
+            i += num_len
+        } else if is_alpha_byte(ch) || ch == '_' {
+            let start = i
+            i += 1
+            while i < n && (is_alpha_byte(input.byte(i)) || is_digit_byte(input.byte(i)) || input.byte(i) == '_') {
+                i += 1
+            }
+            let name = std.text.ascii_upper_str(input[start..i].clone())
+            let has_hash: bool = false
+            if i < n && input.byte(i) == '#' {
+                has_hash = true
+                i += 1
+            }
+            tokens.push(ExprToken.Ident { name: move name, has_hash: has_hash })
+        } else {
+            fail .TdbParse {
+                statement: stmt_idx,
+                message: "$context: unexpected character in expression '$input'"
+            }
+        }
+    }
+
+    tokens.push(ExprToken.Eof)
+    tokens
+}
+
+priv fn ep_is_eof(p: ExprParser) -> bool {
+    if p.pos >= p.tokens.len() { return true }
+    p.tokens[p.pos] is .Eof
+}
+
+priv fn ep_peek_is_plus(p: ExprParser) -> bool {
+    p.pos < p.tokens.len() && (p.tokens[p.pos] is .Plus)
+}
+
+priv fn ep_peek_is_minus(p: ExprParser) -> bool {
+    p.pos < p.tokens.len() && (p.tokens[p.pos] is .Minus)
+}
+
+priv fn ep_peek_is_star(p: ExprParser) -> bool {
+    p.pos < p.tokens.len() && (p.tokens[p.pos] is .Star)
+}
+
+priv fn ep_peek_is_slash(p: ExprParser) -> bool {
+    p.pos < p.tokens.len() && (p.tokens[p.pos] is .Slash)
+}
+
+priv fn ep_peek_is_pow(p: ExprParser) -> bool {
+    p.pos < p.tokens.len() && (p.tokens[p.pos] is .Pow)
+}
+
+priv fn ep_peek_is_lparen(p: ExprParser) -> bool {
+    p.pos < p.tokens.len() && (p.tokens[p.pos] is .LParen)
+}
+
+priv fn ep_peek_is_rparen(p: ExprParser) -> bool {
+    p.pos < p.tokens.len() && (p.tokens[p.pos] is .RParen)
+}
+
+priv fn ep_parse_additive(mut p: ExprParser, mut pool: ExprPool) -> u64 fails { ferrocal.FerrocalError } {
+    let lhs = ep_parse_mult(mut p, mut pool)?
+    loop {
+        if ep_peek_is_plus(p) {
+            p.pos += 1
+            let rhs = ep_parse_mult(mut p, mut pool)?
+            lhs = pool.push(ExprNode.Add { a: lhs, b: rhs })
+        } else if ep_peek_is_minus(p) {
+            p.pos += 1
+            let rhs = ep_parse_mult(mut p, mut pool)?
+            lhs = pool.push(ExprNode.Sub { a: lhs, b: rhs })
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn ep_parse_mult(mut p: ExprParser, mut pool: ExprPool) -> u64 fails { ferrocal.FerrocalError } {
+    let lhs = ep_parse_signed(mut p, mut pool)?
+    loop {
+        if ep_peek_is_star(p) {
+            p.pos += 1
+            let rhs = ep_parse_signed(mut p, mut pool)?
+            lhs = pool.push(ExprNode.Mul { a: lhs, b: rhs })
+        } else if ep_peek_is_slash(p) {
+            p.pos += 1
+            let rhs = ep_parse_signed(mut p, mut pool)?
+            lhs = pool.push(ExprNode.Div { a: lhs, b: rhs })
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn ep_parse_signed(mut p: ExprParser, mut pool: ExprPool) -> u64 fails { ferrocal.FerrocalError } {
+    if ep_peek_is_plus(p) {
+        p.pos += 1
+        return ep_parse_signed(mut p, mut pool)?
+    }
+    if ep_peek_is_minus(p) {
+        p.pos += 1
+        let inner = ep_parse_signed(mut p, mut pool)?
+        return pool.neg(inner)
+    }
+    ep_parse_power(mut p, mut pool)?
+}
+
+priv fn extract_int_const(pool: ExprPool, id: u64) -> Option<i64> {
+    if id >= pool.nodes.len() { return .None }
+    match pool.nodes[id] {
+        .Const { v } => {
+            let r = std.f64.round(v)
+            if std.f64.abs(v - r) <= 1.0e-12 && std.f64.abs(r) <= 100.0 {
+                .Some(r.to_i64())
+            } else {
+                .None
+            }
+        }
+        .Neg { a } => match extract_int_const(pool, a) {
+            .Some(k) => .Some(-k)
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn ep_parse_power(mut p: ExprParser, mut pool: ExprPool) -> u64 fails { ferrocal.FerrocalError } {
+    let base = ep_parse_primary(mut p, mut pool)?
+    if ep_peek_is_pow(p) {
+        p.pos += 1
+        let exp_id = ep_parse_signed(mut p, mut pool)?
+        match extract_int_const(pool, exp_id) {
+            .Some(k) => pool.push(ExprNode.PowInt { base: base, exp: k })
+            .None => pool.pow(base, exp_id)
+        }
+    } else {
+        base
+    }
+}
+
+priv fn is_vv_symbol(name: str) -> bool {
+    if name.len() <= 2 || !name.starts_with("VV") {
+        return false
+    }
+    for i in 2..name.len() {
+        if !is_digit_byte(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn ep_parse_primary(mut p: ExprParser, mut pool: ExprPool) -> u64 fails { ferrocal.FerrocalError } {
+    if p.pos >= p.tokens.len() {
+        fail .TdbParse { statement: p.stmt_idx, message: "${p.context}: unexpected end of expression" }
+    }
+    let tok = p.tokens[p.pos].clone()
+    p.pos += 1
+
+    match tok {
+        .Number { v } => pool.const_node(v)
+        .LParen => {
+            let inner = ep_parse_additive(mut p, mut pool)?
+            if !ep_peek_is_rparen(p) {
+                fail .TdbParse { statement: p.stmt_idx, message: "${p.context}: expected ')'" }
+            }
+            p.pos += 1
+            inner
+        }
+        .Ident { name, has_hash } => {
+            if !has_hash && ep_peek_is_lparen(p) {
+                p.pos += 1
+                let arg = ep_parse_additive(mut p, mut pool)?
+                if !ep_peek_is_rparen(p) {
+                    fail .TdbParse { statement: p.stmt_idx, message: "${p.context}: expected ')' after $name(...)" }
+                }
+                p.pos += 1
+                if name == "LN" || name == "LOG" {
+                    pool.ln(arg)
+                } else if name == "EXP" {
+                    pool.exp(arg)
+                } else if name == "ABS" {
+                    pool.abs(arg)
+                } else {
+                    fail .TdbParse {
+                        statement: p.stmt_idx,
+                        message: "${p.context}: unsupported function call '$name(...)'"
+                    }
+                }
+            } else if !has_hash && name == "T" {
+                pool.var_t()
+            } else if !has_hash && name == "P" {
+                pool.var_p()
+            } else if !has_hash && is_vv_symbol(name) {
+                pool.symbol(move name)
+            } else {
+                pool.func_ref(move name)
+            }
+        }
+        _ => fail .TdbParse { statement: p.stmt_idx, message: "${p.context}: expected primary expression" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SGTE .tdb serializer
+// ---------------------------------------------------------------------------
+
+/// Serialize a `TdbDatabase` into clean, SGTE-compliant `.tdb` text.
+pub fn to_tdb_string(db: TdbDatabase) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("$ Generated by ferrocal-blood\n\n")
+
+    // 1. ELEMENT definitions
+    for i in 0..db.elements.len() {
+        let el = db.elements.get_view(i)
+        if el is .Some(e) {
+            b.push_str("ELEMENT ")
+            b.push_str(e.name)
+            b.push_byte(' ')
+            b.push_str(e.ref_state)
+            b.push_byte(' ')
+            b.push_str(format_tdb_float(e.mass))
+            b.push_byte(' ')
+            b.push_str(format_tdb_float(e.h298))
+            b.push_byte(' ')
+            b.push_str(format_tdb_float(e.s298))
+            b.push_str(" !\n")
+        }
+    }
+    if !db.elements.is_empty() { b.push_byte('\n') }
+
+    // 2. SPECIES definitions
+    for i in 0..db.species.len() {
+        let sp = db.species.get_view(i)
+        if sp is .Some(s) {
+            b.push_str("SPECIES ")
+            b.push_str(s.name)
+            b.push_byte(' ')
+            b.push_str(format_species_formula(s))
+            b.push_str(" !\n")
+        }
+    }
+    if !db.species.is_empty() { b.push_byte('\n') }
+
+    // 3. FUNCTION definitions
+    for i in 0..db.functions.len() {
+        let fn_v = db.functions.get_view(i)
+        if fn_v is .Some(f) {
+            b.push_str("FUNCTION ")
+            b.push_str(f.name)
+            b.push_byte(' ')
+            b.push_str(format_piecewise(db.expr_pool, f.body))
+            b.push_str(" !\n")
+        }
+    }
+    if !db.functions.is_empty() { b.push_byte('\n') }
+
+    // 4. TYPE_DEFINITION statements (magnetic & order-disorder)
+    let emitted_tdef: bool = false
+    for i in 0..db.phases.len() {
+        let ph_v = db.phases.get_view(i)
+        if ph_v is .Some(ph) {
+            let td_code = first_tdef_code(ph.type_defs)
+            if ph.has_magnetic {
+                b.push_str("TYPE_DEFINITION ")
+                b.push_str(td_code)
+                b.push_str(" GES A_P_D ")
+                b.push_str(ph.name)
+                b.push_str(" MAGNETIC ")
+                b.push_str(format_tdb_float(ph.magnetic_afm))
+                b.push_byte(' ')
+                b.push_str(format_tdb_float(ph.magnetic_p))
+                b.push_str(" !\n")
+                emitted_tdef = true
+            }
+            if ph.disordered_part is .Some(dis) {
+                b.push_str("TYPE_DEFINITION ")
+                b.push_str(td_code)
+                b.push_str(" GES A_P_D ")
+                b.push_str(ph.name)
+                b.push_str(" DIS_PART ")
+                b.push_str(dis)
+                if ph.never_disorder {
+                    b.push_str(",Y,, !\n")
+                } else {
+                    b.push_str(",,, !\n")
+                }
+                emitted_tdef = true
+            }
+        }
+    }
+    if emitted_tdef { b.push_byte('\n') }
+
+    // 5. PHASE and CONSTITUENT definitions
+    for i in 0..db.phases.len() {
+        let ph_v = db.phases.get_view(i)
+        if ph_v is .Some(ph) {
+            let hint_suffix = model_hint_suffix(ph.model_hint)
+            let ph_hdr = if hint_suffix.is_empty() {
+                ph.name.clone()
+            } else {
+                "${ph.name}:$hint_suffix"
+            }
+            let tdefs = if ph.type_defs.is_empty() { "%" } else { ph.type_defs.clone() }
+            b.push_str("PHASE ")
+            b.push_str(ph_hdr)
+            b.push_byte(' ')
+            b.push_str(tdefs)
+            b.push_byte(' ')
+            b.push_u64(ph.site_ratios.len())
+            for r in 0..ph.site_ratios.len() {
+                b.push_byte(' ')
+                b.push_str(format_tdb_float(ph.site_ratios[r]))
+            }
+            b.push_str(" !\n")
+
+            if !ph.constituents.is_empty() {
+                b.push_str("CONSTITUENT ")
+                b.push_str(ph_hdr)
+                b.push_str(" :")
+                for s in 0..ph.constituents.len() {
+                    if s > 0 { b.push_str(" : ") }
+                    for c in 0..ph.constituents[s].len() {
+                        if c > 0 { b.push_byte(',') }
+                        b.push_str(ph.constituents[s][c])
+                    }
+                }
+                b.push_str(" : !\n")
+            }
+        }
+    }
+    if !db.phases.is_empty() { b.push_byte('\n') }
+
+    // 6. PARAMETER definitions
+    for i in 0..db.parameters.len() {
+        let pv = db.parameters.get_view(i)
+        if pv is .Some(param) {
+            b.push_str("PARAMETER ")
+            b.push_str(param_type_name(param.param_type))
+            b.push_byte('(')
+            b.push_str(param.phase)
+            if param.mobility_species is .Some(mob) {
+                b.push_byte('&')
+                b.push_str(mob)
+            }
+            if !param.constituents.is_empty() {
+                b.push_byte(',')
+                for s in 0..param.constituents.len() {
+                    if s > 0 { b.push_byte(':') }
+                    for c in 0..param.constituents[s].len() {
+                        if c > 0 { b.push_byte(',') }
+                        b.push_str(param.constituents[s][c])
+                    }
+                }
+            }
+            b.push_byte(';')
+            b.push_u64(param.order)
+            b.push_str(") ")
+            b.push_str(format_piecewise(db.expr_pool, param.body))
+            b.push_str(" !\n")
+        }
+    }
+
+    b.finish()
+}
+
+priv fn first_tdef_code(type_defs: str) -> str {
+    for i in 0..type_defs.len() {
+        let ch = type_defs.byte(i)
+        if ch != '%' && ch < 128 {
+            return type_defs[i..(i + 1)]
+        }
+    }
+    "%"
+}
+
+priv fn model_hint_suffix(h: ModelHint) -> str {
+    match h {
+        .IonicLiquid2SL => "Y"
+        .IonicSolid => "I"
+        .Gas => "G"
+        .Aqueous => "A"
+        _ => ""
+    }
+}
+
+priv fn param_type_name(pt: ParameterType) -> str {
+    match pt {
+        .G => "G"
+        .L => "L"
+        .TC => "TC"
+        .BMAGN => "BMAGN"
+        .NT => "NT"
+        .V0 => "V0"
+        .VA => "VA"
+        .VK => "VK"
+        .QKT => "QKT"
+        .MQ => "MQ"
+        .MF => "MF"
+        .DQ => "DQ"
+        .MQMG => "MQMG"
+        .MQMX => "MQMX"
+        .GD => "GD"
+        .THETA => "THETA"
+        .LNTHETA => "LNTHETA"
+        .THETAF => "THETAF"
+        .B0 => "B0"
+        .B1 => "B1"
+        .C0 => "C0"
+    }
+}
+
+priv fn format_species_formula(sp: SpeciesDef) -> str {
+    if sp.stoichiometry.len() == 1 && sp.stoichiometry[0].element == "/-" {
+        return "/-"
+    }
+    let b = std.text.Builder.new()
+    for i in 0..sp.stoichiometry.len() {
+        b.push_str(sp.stoichiometry[i].element)
+        b.push_str(format_stoich_number(sp.stoichiometry[i].count))
+    }
+    if std.f64.abs(sp.charge) > 1.0e-12 {
+        if sp.charge > 0.0 {
+            b.push_str("/+")
+            b.push_str(format_stoich_number(sp.charge))
+        } else {
+            b.push_str("/-")
+            b.push_str(format_stoich_number(-sp.charge))
+        }
+    }
+    b.finish()
+}
+
+priv fn format_stoich_number(v: f64) -> str {
+    let r = std.f64.round(v)
+    if std.f64.abs(v - r) <= 1.0e-12 {
+        let s: str = ""
+        std.text.push_i64(mut s, r.to_i64())
+        s
+    } else {
+        format_tdb_float(v)
+    }
+}
+
+priv fn format_piecewise(pool: ExprPool, pw: PiecewiseExpr) -> str {
+    if pw.branches.is_empty() {
+        return "298.15 0; 6000 N"
+    }
+    let b = std.text.Builder.new()
+    let n = pw.branches.len()
+    for i in 0..n {
+        let br = pw.branches.get_view(i)
+        if br is .Some(seg) {
+            let expr_s = format_expr(pool, seg.expr_id, 0)
+            if i == 0 {
+                b.push_str(format_tdb_float(seg.t_min))
+                b.push_byte(' ')
+                b.push_str(expr_s)
+            } else {
+                b.push_byte(' ')
+                b.push_str(expr_s)
+            }
+            let flag = if i + 1 < n { "Y" } else { "N" }
+            if std.f64.is_finite(seg.t_max) {
+                b.push_str("; ")
+                b.push_str(format_tdb_float(seg.t_max))
+                b.push_byte(' ')
+                b.push_str(flag)
+            } else {
+                b.push_str("; ,, ")
+                b.push_str(flag)
+            }
+        }
+    }
+    b.finish()
+}
+
+priv fn format_expr(pool: ExprPool, id: u64, parent_prec: u8) -> str {
+    if id >= pool.nodes.len() { return "0" }
+    match pool.nodes[id] {
+        .Const { v } => {
+            let s = format_tdb_float(v)
+            if v < 0.0 && parent_prec >= 3 { "($s)" } else { s }
+        }
+        .VarT => "T"
+        .VarP => "P"
+        .FuncRef { name } => if name == "R" { "R" } else { "$name#" }
+        .Symbol { name } => name.clone()
+        .Neg { a } => {
+            let inner = match pool.nodes[a] {
+                .Add { .. } | .Sub { .. } | .Neg { .. } => "-(${format_expr(pool, a, 0)})"
+                _ => "-${format_expr(pool, a, 2)}"
+            }
+            if parent_prec >= 3 { "($inner)" } else { inner }
+        }
+        .Add { a, b } => {
+            let s = "${format_expr(pool, a, 0)}+${format_expr(pool, b, 0)}"
+            if parent_prec > 0 { "($s)" } else { s }
+        }
+        .Sub { a, b } => {
+            let rhs = match pool.nodes[b] {
+                .Add { .. } | .Sub { .. } => "(${format_expr(pool, b, 0)})"
+                _ => format_expr(pool, b, 1)
+            }
+            let s = "${format_expr(pool, a, 0)}-$rhs"
+            if parent_prec > 0 { "($s)" } else { s }
+        }
+        .Mul { a, b } => {
+            let s = "${format_expr(pool, a, 1)}*${format_expr(pool, b, 1)}"
+            if parent_prec > 1 { "($s)" } else { s }
+        }
+        .Div { a, b } => {
+            let rhs = match pool.nodes[b] {
+                .Add { .. } | .Sub { .. } | .Mul { .. } | .Div { .. } => "(${format_expr(pool, b, 0)})"
+                _ => format_expr(pool, b, 2)
+            }
+            let s = "${format_expr(pool, a, 1)}/$rhs"
+            if parent_prec > 1 { "($s)" } else { s }
+        }
+        .PowInt { base, exp } => {
+            let lhs = format_expr(pool, base, 4)
+            let exp_s: str = ""
+            std.text.push_i64(mut exp_s, exp)
+            let rhs = if exp < 0 { "($exp_s)" } else { exp_s }
+            let s = "$lhs**$rhs"
+            if parent_prec > 3 { "($s)" } else { s }
+        }
+        .Pow { base, exp } => {
+            let lhs = format_expr(pool, base, 4)
+            let rhs = match pool.nodes[exp] {
+                .Const { v } if v >= 0.0 => format_tdb_float(v)
+                .VarT => "T"
+                .VarP => "P"
+                _ => "(${format_expr(pool, exp, 0)})"
+            }
+            let s = "$lhs**$rhs"
+            if parent_prec > 3 { "($s)" } else { s }
+        }
+        .Ln { a } => "LN(${format_expr(pool, a, 0)})"
+        .Exp { a } => "EXP(${format_expr(pool, a, 0)})"
+        .Abs { a } => "ABS(${format_expr(pool, a, 0)})"
+    }
+}
+
+priv fn format_tdb_float(v: f64) -> str {
+    if v == 0.0 {
+        return "0"
+    }
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, v)
+    s
+}

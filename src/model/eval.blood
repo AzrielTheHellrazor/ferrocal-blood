@@ -1,0 +1,2784 @@
+namespace ferrocal.model
+
+priv const PI_F64: f64 = 3.14159265358979323846
+priv const AVOGADRO: f64 = 6.02214076e23
+priv const ELEMENTARY_CHARGE: f64 = 1.602176634e-19
+priv const VACUUM_PERMITTIVITY: f64 = 8.8541878128e-12
+priv const BOLTZMANN: f64 = 1.380649e-23
+
+/// Complete value, gradient, Hessian, and stoichiometry derivatives of a phase at `(T, P, y)`.
+pub struct PhaseDerivs {
+    pub g_fu: f64
+    pub moles_fu: f64
+    pub gm: f64
+    pub grad_y: Vec<f64>
+    pub hess_yy: ferrocal.math.Matrix
+    pub dmoles_dy: Vec<f64>
+    pub stoich_n: Vec<f64>
+    pub dstoich_dy: ferrocal.math.Matrix
+}
+
+/// Molar thermodynamic properties at fixed `(T, P, y)` computed via exact second-order AD.
+@derive(Copy)
+pub struct ThermalProps {
+    pub gm: f64
+    pub hm: f64
+    pub sm: f64
+    pub cpm: f64
+    pub vm: f64
+}
+
+// ---------------------------------------------------------------------------
+// Dual2 & HyperDual Power Helpers
+// ---------------------------------------------------------------------------
+
+priv fn d2_pow(base: ferrocal.math.Dual2, exp: ferrocal.math.Dual2) -> ferrocal.math.Dual2 {
+    if exp.d1 == 0.0 && exp.d2 == 0.0 {
+        if exp.val.abs() <= 32.0 {
+            let rounded_i: i64 = if exp.val >= 0.0 {
+                (exp.val + 0.5).to_i64()
+            } else {
+                (exp.val - 0.5).to_i64()
+            }
+            if (exp.val - rounded_i.to_f64()).abs() <= 1.0e-12 {
+                return base.pow_i64(rounded_i)
+            }
+        }
+        return base.pow_f64(exp.val)
+    }
+    if base.val <= 0.0 {
+        return ferrocal.math.Dual2.from_const(0.0)
+    }
+    exp.mul(base.ln()).exp()
+}
+
+priv fn hd_pow(base: ferrocal.math.HyperDual, exp: ferrocal.math.HyperDual) -> ferrocal.math.HyperDual {
+    if exp.f1 == 0.0 && exp.f2 == 0.0 && exp.f12 == 0.0 {
+        if exp.f0.abs() <= 32.0 {
+            let rounded_i: i64 = if exp.f0 >= 0.0 {
+                (exp.f0 + 0.5).to_i64()
+            } else {
+                (exp.f0 - 0.5).to_i64()
+            }
+            if (exp.f0 - rounded_i.to_f64()).abs() <= 1.0e-12 {
+                return base.pow_i64(rounded_i)
+            }
+        }
+        return base.pow_f64(exp.f0)
+    }
+    if base.f0 <= 0.0 {
+        return ferrocal.math.HyperDual.from_const(0.0)
+    }
+    exp.mul(base.ln()).exp()
+}
+
+// ---------------------------------------------------------------------------
+// Compiled Expression Evaluation (Dual2 & Scalar)
+// ---------------------------------------------------------------------------
+
+priv fn eval_expr_d2(
+    sys: CompiledSystem,
+    node_id: u64,
+    t: ferrocal.math.Dual2,
+    p: ferrocal.math.Dual2,
+    depth: u64
+) -> ferrocal.math.Dual2 {
+    if node_id >= sys.expr_pool.nodes.len() || depth > 32 {
+        return ferrocal.math.Dual2.from_const(0.0)
+    }
+    match sys.expr_pool.nodes[node_id] {
+        .Const { v } => ferrocal.math.Dual2.from_const(v)
+        .VarT => t
+        .VarP => p
+        .FuncIdx { idx } => {
+            if idx < sys.funcs.len() {
+                eval_pw_d2(sys, sys.funcs[idx], t, p, depth + 1)
+            } else {
+                ferrocal.math.Dual2.from_const(0.0)
+            }
+        }
+        .ParamIdx { idx } => {
+            if idx < sys.param_values.len() {
+                ferrocal.math.Dual2.from_const(sys.param_values[idx])
+            } else {
+                ferrocal.math.Dual2.from_const(0.0)
+            }
+        }
+        .Neg { a } => eval_expr_d2(sys, a, t, p, depth).neg()
+        .Add { a, b } => eval_expr_d2(sys, a, t, p, depth).add(eval_expr_d2(sys, b, t, p, depth))
+        .Sub { a, b } => eval_expr_d2(sys, a, t, p, depth).sub(eval_expr_d2(sys, b, t, p, depth))
+        .Mul { a, b } => eval_expr_d2(sys, a, t, p, depth).mul(eval_expr_d2(sys, b, t, p, depth))
+        .Div { a, b } => eval_expr_d2(sys, a, t, p, depth).div(eval_expr_d2(sys, b, t, p, depth))
+        .PowInt { base, exp } => eval_expr_d2(sys, base, t, p, depth).pow_i64(exp)
+        .Pow { base, exp } => d2_pow(eval_expr_d2(sys, base, t, p, depth), eval_expr_d2(sys, exp, t, p, depth))
+        .Ln { a } => eval_expr_d2(sys, a, t, p, depth).ln()
+        .Exp { a } => eval_expr_d2(sys, a, t, p, depth).exp()
+        .Abs { a } => eval_expr_d2(sys, a, t, p, depth).abs()
+    }
+}
+
+priv fn eval_pw_d2(
+    sys: CompiledSystem,
+    pw: CompiledPiecewise,
+    t: ferrocal.math.Dual2,
+    p: ferrocal.math.Dual2,
+    depth: u64
+) -> ferrocal.math.Dual2 {
+    let n: u64 = pw.branches.len()
+    if n == 0 {
+        return ferrocal.math.Dual2.from_const(0.0)
+    }
+    if n == 1 {
+        return eval_expr_d2(sys, pw.branches[0].expr_id, t, p, depth)
+    }
+    let t_re: f64 = t.val
+    if t_re < pw.branches[0].t_min {
+        return eval_expr_d2(sys, pw.branches[0].expr_id, t, p, depth)
+    }
+    for i in 0..(n - 1) {
+        if t_re < pw.branches[i].t_max {
+            return eval_expr_d2(sys, pw.branches[i].expr_id, t, p, depth)
+        }
+    }
+    eval_expr_d2(sys, pw.branches[n - 1].expr_id, t, p, depth)
+}
+
+priv fn eval_pw_f64(sys: CompiledSystem, pw: CompiledPiecewise, t: f64, p: f64) -> f64 {
+    eval_pw_d2(sys, pw, ferrocal.math.Dual2.from_const(t), ferrocal.math.Dual2.from_const(p), 0).val
+}
+
+priv fn eval_term_coeff_d2(
+    sys: CompiledSystem,
+    term: CompiledTerm,
+    t: ferrocal.math.Dual2,
+    p: ferrocal.math.Dual2
+) -> ferrocal.math.Dual2 {
+    let val: ferrocal.math.Dual2 = eval_pw_d2(sys, term.body, t, p, 0)
+    if term.offset_param_idx is .Some(idx) {
+        if idx < sys.param_values.len() {
+            val = val.add(ferrocal.math.Dual2.from_const(sys.param_values[idx]))
+        }
+    }
+    val
+}
+
+priv fn eval_term_coeff_f64(sys: CompiledSystem, term: CompiledTerm, t: f64, p: f64) -> f64 {
+    eval_term_coeff_d2(sys, term, ferrocal.math.Dual2.from_const(t), ferrocal.math.Dual2.from_const(p)).val
+}
+
+// ---------------------------------------------------------------------------
+// Custom Energy Expression Evaluation (Dual2 & HyperDual)
+// ---------------------------------------------------------------------------
+
+priv fn eval_custom_node_d2(
+    expr: CustomEnergyExpr,
+    id: u64,
+    t: ferrocal.math.Dual2,
+    p: ferrocal.math.Dual2,
+    y: Vec<ferrocal.math.Dual2>
+) -> ferrocal.math.Dual2 {
+    if id >= expr.nodes.len() {
+        return ferrocal.math.Dual2.from_const(0.0)
+    }
+    match expr.nodes[id] {
+        .Const { v } => ferrocal.math.Dual2.from_const(v)
+        .Temp => t
+        .Press => p
+        .SiteFrac { idx } => y[idx]
+        .Neg { a } => eval_custom_node_d2(expr, a, t, p, y).neg()
+        .Add { a, b } => eval_custom_node_d2(expr, a, t, p, y).add(eval_custom_node_d2(expr, b, t, p, y))
+        .Sub { a, b } => eval_custom_node_d2(expr, a, t, p, y).sub(eval_custom_node_d2(expr, b, t, p, y))
+        .Mul { a, b } => eval_custom_node_d2(expr, a, t, p, y).mul(eval_custom_node_d2(expr, b, t, p, y))
+        .Div { a, b } => eval_custom_node_d2(expr, a, t, p, y).div(eval_custom_node_d2(expr, b, t, p, y))
+        .Pow { base, exp } => d2_pow(eval_custom_node_d2(expr, base, t, p, y), eval_custom_node_d2(expr, exp, t, p, y))
+        .Ln { a } => eval_custom_node_d2(expr, a, t, p, y).ln()
+        .Exp { a } => eval_custom_node_d2(expr, a, t, p, y).exp()
+        .Sqrt { a } => eval_custom_node_d2(expr, a, t, p, y).sqrt()
+        .Abs { a } => eval_custom_node_d2(expr, a, t, p, y).abs()
+    }
+}
+
+priv fn eval_custom_node_hd(
+    expr: CustomEnergyExpr,
+    id: u64,
+    t: ferrocal.math.HyperDual,
+    p: ferrocal.math.HyperDual,
+    y: Vec<ferrocal.math.HyperDual>
+) -> ferrocal.math.HyperDual {
+    if id >= expr.nodes.len() {
+        return ferrocal.math.HyperDual.from_const(0.0)
+    }
+    match expr.nodes[id] {
+        .Const { v } => ferrocal.math.HyperDual.from_const(v)
+        .Temp => t
+        .Press => p
+        .SiteFrac { idx } => y[idx]
+        .Neg { a } => eval_custom_node_hd(expr, a, t, p, y).neg()
+        .Add { a, b } => eval_custom_node_hd(expr, a, t, p, y).add(eval_custom_node_hd(expr, b, t, p, y))
+        .Sub { a, b } => eval_custom_node_hd(expr, a, t, p, y).sub(eval_custom_node_hd(expr, b, t, p, y))
+        .Mul { a, b } => eval_custom_node_hd(expr, a, t, p, y).mul(eval_custom_node_hd(expr, b, t, p, y))
+        .Div { a, b } => eval_custom_node_hd(expr, a, t, p, y).div(eval_custom_node_hd(expr, b, t, p, y))
+        .Pow { base, exp } => hd_pow(eval_custom_node_hd(expr, base, t, p, y), eval_custom_node_hd(expr, exp, t, p, y))
+        .Ln { a } => eval_custom_node_hd(expr, a, t, p, y).ln()
+        .Exp { a } => eval_custom_node_hd(expr, a, t, p, y).exp()
+        .Sqrt { a } => eval_custom_node_hd(expr, a, t, p, y).sqrt()
+        .Abs { a } => eval_custom_node_hd(expr, a, t, p, y).abs()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Monomials, Ionic Liquid P/Q, Magnetic, Two-State, Einstein, Aqueous, MQMQA (Dual2)
+// ---------------------------------------------------------------------------
+
+priv fn eval_monomial_d2(term: CompiledTerm, y: Vec<ferrocal.math.Dual2>) -> ferrocal.math.Dual2 {
+    let prod: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(1.0)
+    for i in 0..term.single_indices.len() {
+        prod = prod.mul(y[term.single_indices[i]])
+    }
+    for i in 0..term.multi_indices.len() {
+        prod = prod.mul(y[term.multi_indices[i]])
+    }
+    for i in 0..term.wildcard_sublattices.len() {
+        let ws: WildcardSubl = term.wildcard_sublattices[i]
+        let s: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+        for k in 0..ws.len {
+            s = s.add(y[ws.offset + k])
+        }
+        prod = prod.mul(s)
+    }
+    let inter: TermInteraction = term.interaction
+    match inter.kind {
+        .Endmember => prod
+        .Binary => {
+            if inter.order == 0 {
+                prod
+            } else {
+                prod.mul(y[inter.i].sub(y[inter.j]).pow_i64(inter.order))
+            }
+        }
+        .TernaryMuggianu => {
+            if !inter.apply_correction {
+                prod
+            } else {
+                let target: ferrocal.math.Dual2 = if inter.order == 0 {
+                    y[inter.i]
+                } else if inter.order == 1 {
+                    y[inter.j]
+                } else {
+                    y[inter.k]
+                }
+                let one: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(1.0)
+                let sum3: ferrocal.math.Dual2 = y[inter.i].add(y[inter.j]).add(y[inter.k])
+                let corr: ferrocal.math.Dual2 = one.sub(sum3).div(ferrocal.math.Dual2.from_const(3.0))
+                prod.mul(target.add(corr))
+            }
+        }
+        .Reciprocal => {
+            if inter.order == 0 {
+                prod
+            } else if inter.order == 1 {
+                prod.mul(y[inter.j0].sub(y[inter.j1]))
+            } else {
+                prod.mul(y[inter.i].sub(y[inter.j]))
+            }
+        }
+    }
+}
+
+priv fn eval_ionic_pq_d2(
+    il: IonicLiquid2SLConfig,
+    n0: u64,
+    y: Vec<ferrocal.math.Dual2>
+) -> (ferrocal.math.Dual2, ferrocal.math.Dual2) {
+    let q: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+    for i in 0..il.subl0_abs_charges.len() {
+        let z: f64 = il.subl0_abs_charges[i]
+        if z != 0.0 {
+            q = q.add(ferrocal.math.Dual2.from_const(z).mul(y[i]))
+        }
+    }
+    let p: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+    for j in 0..il.subl1_abs_charges.len() {
+        let z: f64 = il.subl1_abs_charges[j]
+        if z != 0.0 {
+            p = p.add(ferrocal.math.Dual2.from_const(z).mul(y[n0 + j]))
+        }
+    }
+    if il.subl1_va_flat is .Some(va_idx) {
+        p = p.add(q.mul(y[va_idx]))
+    }
+    (p, q)
+}
+
+priv fn build_ionic_yeff_d2(
+    il: IonicLiquid2SLConfig,
+    n0: u64,
+    y: Vec<ferrocal.math.Dual2>
+) -> Vec<ferrocal.math.Dual2> {
+    let y_va: ferrocal.math.Dual2 = match il.subl1_va_flat {
+        .Some(idx) => y[idx]
+        .None => ferrocal.math.Dual2.from_const(0.0)
+    }
+    let out: Vec<ferrocal.math.Dual2> = []
+    for i in 0..n0 {
+        out.push(y[i].mul(y_va))
+    }
+    for j in n0..y.len() {
+        out.push(y[j])
+    }
+    out
+}
+
+priv fn eval_terms_d2(
+    sys: CompiledSystem,
+    terms: Vec<CompiledTerm>,
+    t: ferrocal.math.Dual2,
+    p: ferrocal.math.Dual2,
+    y: Vec<ferrocal.math.Dual2>,
+    phase: CompiledPhase
+) -> ferrocal.math.Dual2 {
+    let sum: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+    if phase.ionic_liquid is .Some(il) {
+        let n0: u64 = phase.subl_counts[0]
+        let (_, q_val) = eval_ionic_pq_d2(il, n0, y)
+        let y_eff: Vec<ferrocal.math.Dual2> = build_ionic_yeff_d2(il, n0, y)
+        for i in 0..terms.len() {
+            let coeff: ferrocal.math.Dual2 = eval_term_coeff_d2(sys, terms[i], t, p)
+            let mono: ferrocal.math.Dual2 = if terms[i].ionic_neutral_scale {
+                eval_monomial_d2(terms[i], y_eff).mul(q_val)
+            } else {
+                eval_monomial_d2(terms[i], y)
+            }
+            sum = sum.add(coeff.mul(mono))
+        }
+        return sum
+    }
+    for i in 0..terms.len() {
+        let coeff: ferrocal.math.Dual2 = eval_term_coeff_d2(sys, terms[i], t, p)
+        sum = sum.add(coeff.mul(eval_monomial_d2(terms[i], y)))
+    }
+    sum
+}
+
+priv fn eval_qkt_d2(
+    sys: CompiledSystem,
+    terms: Vec<CompiledQktTerm>,
+    t: ferrocal.math.Dual2,
+    p: ferrocal.math.Dual2,
+    y: Vec<ferrocal.math.Dual2>
+) -> ferrocal.math.Dual2 {
+    let sum: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+    for ti in 0..terms.len() {
+        let term = terms.get_view(ti)
+        let .Some(qt) = term else { continue }
+        let coeff: ferrocal.math.Dual2 = eval_pw_d2(sys, qt.body, t, p, 0)
+        if qt.offset_param_idx is .Some(pidx) {
+            if pidx < sys.param_values.len() {
+                coeff = coeff.add(ferrocal.math.Dual2.from_const(sys.param_values[pidx]))
+            }
+        }
+        let prod: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(1.0)
+        for k in 0..qt.other_single_indices.len() {
+            prod = prod.mul(y[qt.other_single_indices[k]])
+        }
+        if qt.species_indices.len() == 2 {
+            let y0: ferrocal.math.Dual2 = y[qt.species_indices[0]]
+            let y1: ferrocal.math.Dual2 = y[qt.species_indices[1]]
+            let xi_ij: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+            for k in 0..qt.xi_ij_indices.len() {
+                xi_ij = xi_ij.add(y[qt.xi_ij_indices[k]])
+            }
+            let xi_ji: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+            for k in 0..qt.xi_ji_indices.len() {
+                xi_ji = xi_ji.add(y[qt.xi_ji_indices[k]])
+            }
+            let denom: ferrocal.math.Dual2 = xi_ij.add(xi_ji)
+            if denom.val > 1.0e-30 {
+                let pe: i64 = if qt.exponents.len() > 0 { qt.exponents[0].to_i64() } else { 0 }
+                let qe: i64 = if qt.exponents.len() > 1 { qt.exponents[1].to_i64() } else { 0 }
+                let m: ferrocal.math.Dual2 = prod.mul(y0).mul(y1).mul(xi_ij.div(denom).pow_i64(pe)).mul(xi_ji.div(denom).pow_i64(qe))
+                sum = sum.add(coeff.mul(m))
+            }
+        } else if qt.species_indices.len() == 3 {
+            let y0: ferrocal.math.Dual2 = y[qt.species_indices[0]]
+            let y1: ferrocal.math.Dual2 = y[qt.species_indices[1]]
+            let y2: ferrocal.math.Dual2 = y[qt.species_indices[2]]
+            let denom: ferrocal.math.Dual2 = y0.add(y1).add(y2)
+            if denom.val > 1.0e-30 {
+                let pe: i64 = if qt.exponents.len() > 0 { qt.exponents[0].to_i64() } else { 0 }
+                let qe: i64 = if qt.exponents.len() > 1 { qt.exponents[1].to_i64() } else { 0 }
+                let re: i64 = if qt.exponents.len() > 2 { qt.exponents[2].to_i64() } else { 0 }
+                let m: ferrocal.math.Dual2 = prod.mul(y0).mul(y1).mul(y2)
+                    .mul(y0.div(denom).pow_i64(pe))
+                    .mul(y1.div(denom).pow_i64(qe))
+                    .mul(y2.div(denom).pow_i64(re))
+                sum = sum.add(coeff.mul(m))
+            }
+        }
+    }
+    sum
+}
+
+priv fn eval_ideal_mixing_d2(
+    phase: CompiledPhase,
+    t: ferrocal.math.Dual2,
+    y: Vec<ferrocal.math.Dual2>
+) -> ferrocal.math.Dual2 {
+    let rt: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(ferrocal.R_GAS).mul(t)
+    if phase.ionic_liquid is .Some(il) {
+        let n0: u64 = phase.subl_counts[0]
+        let (p_ratio, q_ratio) = eval_ionic_pq_d2(il, n0, y)
+        let s0: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+        for i in 0..n0 {
+            if y[i].val > IDMIX_SITEFRAC_LIMIT {
+                s0 = s0.add(y[i].mul(y[i].ln()))
+            }
+        }
+        let s1: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+        for j in n0..phase.dof {
+            if y[j].val > IDMIX_SITEFRAC_LIMIT {
+                s1 = s1.add(y[j].mul(y[j].ln()))
+            }
+        }
+        return rt.mul(p_ratio.mul(s0).add(q_ratio.mul(s1)))
+    }
+    let sum: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+    for s in 0..phase.subl_offsets.len() {
+        let off: u64 = phase.subl_offsets[s]
+        let cnt: u64 = phase.subl_counts[s]
+        let sub_sum: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+        for k in 0..cnt {
+            let yk: ferrocal.math.Dual2 = y[off + k]
+            if yk.val > IDMIX_SITEFRAC_LIMIT {
+                sub_sum = sub_sum.add(yk.mul(yk.ln()))
+            }
+        }
+        sum = sum.add(ferrocal.math.Dual2.from_const(phase.site_ratios[s]).mul(sub_sum))
+    }
+    rt.mul(sum)
+}
+
+priv fn eval_ihj_magnetic_d2(
+    mag: MagneticConfig,
+    t: ferrocal.math.Dual2,
+    tc_raw: ferrocal.math.Dual2,
+    bm_raw: ferrocal.math.Dual2
+) -> ferrocal.math.Dual2 {
+    let afm: f64 = mag.afm_factor
+    let beta: ferrocal.math.Dual2 = if bm_raw.val <= 0.0 {
+        bm_raw.div(ferrocal.math.Dual2.from_const(afm))
+    } else {
+        bm_raw
+    }
+    if tc_raw.val == 0.0 || beta.val <= -1.0 + 1.0e-15 {
+        return ferrocal.math.Dual2.from_const(0.0)
+    }
+    let eps: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(1.0e-9)
+    let p: f64 = mag.p_factor
+    let inv_p: f64 = 1.0 / p
+    let inv_a: f64 = 1.0 / mag.a_coeff
+    let c1: f64 = 79.0 / (140.0 * p)
+    let c2: f64 = (474.0 / 497.0) * (inv_p - 1.0)
+
+    let tau: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(1.0)
+    let is_sub: bool = false
+    if tc_raw.val / afm > t.val {
+        let tc_eff: ferrocal.math.Dual2 = tc_raw.div(ferrocal.math.Dual2.from_const(afm))
+        tau = t.div(tc_eff.add(eps))
+        is_sub = true
+    } else if tc_raw.val > t.val {
+        tau = t.div(tc_raw.add(eps))
+        is_sub = true
+    } else if tc_raw.val > 0.0 {
+        tau = t.div(tc_raw.add(eps))
+        is_sub = false
+    } else {
+        let tc_eff: ferrocal.math.Dual2 = tc_raw.div(ferrocal.math.Dual2.from_const(afm))
+        tau = t.div(tc_eff.add(eps))
+        is_sub = false
+    }
+
+    let one: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(1.0)
+    let g_term: ferrocal.math.Dual2 = if is_sub {
+        let t3: ferrocal.math.Dual2 = tau.mul(tau).mul(tau)
+        let t6: ferrocal.math.Dual2 = t3.mul(t3)
+        let t9: ferrocal.math.Dual2 = t6.mul(t3)
+        let t15: ferrocal.math.Dual2 = t9.mul(t6)
+        let poly: ferrocal.math.Dual2 = t3.div(ferrocal.math.Dual2.from_const(6.0))
+            .add(t9.div(ferrocal.math.Dual2.from_const(135.0)))
+            .add(t15.div(ferrocal.math.Dual2.from_const(600.0)))
+        let inner: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(c1).div(tau)
+            .add(ferrocal.math.Dual2.from_const(c2).mul(poly))
+        one.sub(ferrocal.math.Dual2.from_const(inv_a).mul(inner))
+    } else {
+        let inv_t: ferrocal.math.Dual2 = one.div(tau)
+        let inv_t2: ferrocal.math.Dual2 = inv_t.mul(inv_t)
+        let inv_t5: ferrocal.math.Dual2 = inv_t2.mul(inv_t2).mul(inv_t)
+        let inv_t10: ferrocal.math.Dual2 = inv_t5.mul(inv_t5)
+        let inv_t15: ferrocal.math.Dual2 = inv_t10.mul(inv_t5)
+        let inv_t25: ferrocal.math.Dual2 = inv_t15.mul(inv_t10)
+        let poly: ferrocal.math.Dual2 = inv_t5.div(ferrocal.math.Dual2.from_const(10.0))
+            .add(inv_t15.div(ferrocal.math.Dual2.from_const(315.0)))
+            .add(inv_t25.div(ferrocal.math.Dual2.from_const(1500.0)))
+        ferrocal.math.Dual2.from_const(-inv_a).mul(poly)
+    }
+
+    ferrocal.math.Dual2.from_const(mag.formula_units * ferrocal.R_GAS)
+        .mul(t)
+        .mul(beta.add(one).ln())
+        .mul(g_term)
+}
+
+priv fn xiong_g_branch_d2(
+    t: ferrocal.math.Dual2,
+    t_crit: ferrocal.math.Dual2,
+    p: f64,
+    d_coeff: f64
+) -> ferrocal.math.Dual2 {
+    if t_crit.val <= 0.0 {
+        return ferrocal.math.Dual2.from_const(0.0)
+    }
+    let tau: ferrocal.math.Dual2 = t.div(t_crit)
+    let inv_d: f64 = 1.0 / d_coeff
+    let one: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(1.0)
+    if t.val >= t_crit.val {
+        let inv_t: ferrocal.math.Dual2 = one.div(tau)
+        let inv_t7: ferrocal.math.Dual2 = inv_t.pow_i64(7)
+        let inv_t14: ferrocal.math.Dual2 = inv_t7.mul(inv_t7)
+        let inv_t21: ferrocal.math.Dual2 = inv_t14.mul(inv_t7)
+        let inv_t35: ferrocal.math.Dual2 = inv_t21.mul(inv_t14)
+        let inv_t49: ferrocal.math.Dual2 = inv_t35.mul(inv_t14)
+        let poly: ferrocal.math.Dual2 = inv_t7.div(ferrocal.math.Dual2.from_const(21.0))
+            .add(inv_t21.div(ferrocal.math.Dual2.from_const(630.0)))
+            .add(inv_t35.div(ferrocal.math.Dual2.from_const(2975.0)))
+            .add(inv_t49.div(ferrocal.math.Dual2.from_const(8232.0)))
+        ferrocal.math.Dual2.from_const(-inv_d).mul(poly)
+    } else {
+        let t3: ferrocal.math.Dual2 = tau.mul(tau).mul(tau)
+        let t6: ferrocal.math.Dual2 = t3.mul(t3)
+        let t9: ferrocal.math.Dual2 = t6.mul(t3)
+        let t15: ferrocal.math.Dual2 = t9.mul(t6)
+        let t21: ferrocal.math.Dual2 = t15.mul(t6)
+        let poly: ferrocal.math.Dual2 = t3.div(ferrocal.math.Dual2.from_const(6.0))
+            .add(t9.div(ferrocal.math.Dual2.from_const(135.0)))
+            .add(t15.div(ferrocal.math.Dual2.from_const(600.0)))
+            .add(t21.div(ferrocal.math.Dual2.from_const(1617.0)))
+        let c1: f64 = 0.38438376 / p
+        let c2: f64 = 0.63570895 * (1.0 / p - 1.0)
+        let inner: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(c1).div(tau)
+            .add(ferrocal.math.Dual2.from_const(c2).mul(poly))
+        one.sub(ferrocal.math.Dual2.from_const(inv_d).mul(inner))
+    }
+}
+
+priv fn eval_xiong_magnetic_d2(
+    mag: MagneticConfig,
+    t: ferrocal.math.Dual2,
+    tc_raw: ferrocal.math.Dual2,
+    nt_raw: ferrocal.math.Dual2,
+    bm_raw: ferrocal.math.Dual2
+) -> ferrocal.math.Dual2 {
+    if bm_raw.val <= 0.0 {
+        return ferrocal.math.Dual2.from_const(0.0)
+    }
+    let one: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(1.0)
+    let g_term: ferrocal.math.Dual2 = xiong_g_branch_d2(t, tc_raw, mag.p_factor, mag.d_coeff)
+        .add(xiong_g_branch_d2(t, nt_raw, mag.p_factor, mag.d_coeff))
+    ferrocal.math.Dual2.from_const(mag.formula_units * ferrocal.R_GAS)
+        .mul(t)
+        .mul(bm_raw.add(one).ln())
+        .mul(g_term)
+}
+
+priv fn eval_twostate_d2(t: ferrocal.math.Dual2, gd: ferrocal.math.Dual2) -> ferrocal.math.Dual2 {
+    let rt: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(ferrocal.R_GAS).mul(t)
+    let x: ferrocal.math.Dual2 = gd.neg().div(rt)
+    let one: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(1.0)
+    if x.val > 50.0 {
+        rt.neg().mul(x.add(one.add(x.neg().exp()).ln()))
+    } else {
+        rt.neg().mul(one.add(x.exp()).ln())
+    }
+}
+
+priv fn eval_einstein_d2(t: ferrocal.math.Dual2, lntheta: ferrocal.math.Dual2) -> ferrocal.math.Dual2 {
+    let theta: ferrocal.math.Dual2 = lntheta.exp()
+    let one: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(1.0)
+    let term1: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(1.5).mul(theta)
+    let term2: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(3.0).mul(t).mul(one.sub(theta.neg().div(t).exp()).ln())
+    ferrocal.math.Dual2.from_const(ferrocal.R_GAS).mul(term1.add(term2))
+}
+
+priv fn eval_num_atoms_d2(phase: CompiledPhase, y: Vec<ferrocal.math.Dual2>) -> ferrocal.math.Dual2 {
+    if phase.ionic_liquid is .Some(il) {
+        let n0: u64 = phase.subl_counts[0]
+        let (p_ratio, q_ratio) = eval_ionic_pq_d2(il, n0, y)
+        let s0: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+        for i in 0..n0 {
+            let a: f64 = il.species_num_atoms[i]
+            if a != 0.0 {
+                s0 = s0.add(ferrocal.math.Dual2.from_const(a).mul(y[i]))
+            }
+        }
+        let s1: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+        for j in n0..phase.dof {
+            let a: f64 = il.species_num_atoms[j]
+            if a != 0.0 {
+                s1 = s1.add(ferrocal.math.Dual2.from_const(a).mul(y[j]))
+            }
+        }
+        return p_ratio.mul(s0).add(q_ratio.mul(s1))
+    }
+    let total: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+    for j in 0..phase.dof {
+        let mj: f64 = phase.moles_per_dof[j]
+        if mj != 0.0 {
+            total = total.add(ferrocal.math.Dual2.from_const(mj).mul(y[j]))
+        }
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Aqueous Bradley-Pitzer 1979 (Dual2)
+// ---------------------------------------------------------------------------
+
+priv fn eval_water_dielectric_d2(t: ferrocal.math.Dual2, p: ferrocal.math.Dual2) -> ferrocal.math.Dual2 {
+    let t_eff: ferrocal.math.Dual2 = if t.val < 273.15 {
+        ferrocal.math.Dual2.from_const(273.15)
+    } else if t.val > 573.15 {
+        ferrocal.math.Dual2.from_const(573.15)
+    } else {
+        t
+    }
+    let p_bar_raw: ferrocal.math.Dual2 = p.mul(ferrocal.math.Dual2.from_const(1.0e-5))
+    let p_bar: ferrocal.math.Dual2 = if p_bar_raw.val < 1.0 {
+        ferrocal.math.Dual2.from_const(1.0)
+    } else if p_bar_raw.val > 5000.0 {
+        ferrocal.math.Dual2.from_const(5000.0)
+    } else {
+        p_bar_raw
+    }
+    let u1: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(3.4279e2)
+    let u2: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(-5.0866e-3)
+    let u3: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(9.4690e-7)
+    let u4: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(-2.0525)
+    let u5: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(3.1159e3)
+    let u6: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(-1.8289e2)
+    let u7: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(-8.0325e3)
+    let u8: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(4.2142e6)
+    let u9: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(2.1417)
+
+    let d1000: ferrocal.math.Dual2 = u1.mul(u2.mul(t_eff).add(u3.mul(t_eff).mul(t_eff)).exp())
+    let c: ferrocal.math.Dual2 = u4.add(u5.div(u6.add(t_eff)))
+    let b: ferrocal.math.Dual2 = u7.add(u8.div(t_eff)).add(u9.mul(t_eff))
+    d1000.add(c.mul(b.add(p_bar).div(b.add(ferrocal.math.Dual2.from_const(1000.0))).ln()))
+}
+
+priv fn eval_water_density_d2(t: ferrocal.math.Dual2) -> ferrocal.math.Dual2 {
+    let t_eff: ferrocal.math.Dual2 = if t.val < 273.15 {
+        ferrocal.math.Dual2.from_const(273.15)
+    } else if t.val > 573.15 {
+        ferrocal.math.Dual2.from_const(573.15)
+    } else {
+        t
+    }
+    let th: ferrocal.math.Dual2 = t_eff.sub(ferrocal.math.Dual2.from_const(298.15)).mul(ferrocal.math.Dual2.from_const(0.01))
+    let th2: ferrocal.math.Dual2 = th.mul(th)
+    let th3: ferrocal.math.Dual2 = th2.mul(th)
+    ferrocal.math.Dual2.from_const(997.048)
+        .sub(ferrocal.math.Dual2.from_const(25.6).mul(th))
+        .sub(ferrocal.math.Dual2.from_const(35.8).mul(th2))
+        .add(ferrocal.math.Dual2.from_const(3.2).mul(th3))
+}
+
+/// Computes the Bradley-Pitzer (1979) Debye-Huckel osmotic parameter `A_phi(T, P)` in `kg^(1/2) / mol^(1/2)`.
+pub fn eval_a_phi(t: f64, p: f64) -> f64 {
+    eval_a_phi_d2(ferrocal.math.Dual2.from_const(t), ferrocal.math.Dual2.from_const(p)).val
+}
+
+priv fn eval_a_phi_d2(t: ferrocal.math.Dual2, p: ferrocal.math.Dual2) -> ferrocal.math.Dual2 {
+    let t_eff: ferrocal.math.Dual2 = if t.val < 273.15 {
+        ferrocal.math.Dual2.from_const(273.15)
+    } else if t.val > 573.15 {
+        ferrocal.math.Dual2.from_const(573.15)
+    } else {
+        t
+    }
+    let eps_r: ferrocal.math.Dual2 = eval_water_dielectric_d2(t_eff, p)
+    let rho_w: ferrocal.math.Dual2 = eval_water_density_d2(t_eff)
+    let c_rho: f64 = 2.0 * PI_F64 * AVOGADRO
+    let c_bj: f64 = (ELEMENTARY_CHARGE * ELEMENTARY_CHARGE) / (4.0 * PI_F64 * VACUUM_PERMITTIVITY * BOLTZMANN)
+    let l_b: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(c_bj).div(eps_r.mul(t_eff))
+    let l_b_3_2: ferrocal.math.Dual2 = l_b.mul(l_b.sqrt())
+    let rho_term: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(c_rho).mul(rho_w).sqrt()
+    ferrocal.math.Dual2.from_const(1.0 / 3.0).mul(rho_term).mul(l_b_3_2)
+}
+
+priv fn pitzer_g_d2(x: ferrocal.math.Dual2) -> ferrocal.math.Dual2 {
+    let one: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(1.0)
+    if x.val.abs() < 1.0e-4 {
+        let x2: ferrocal.math.Dual2 = x.mul(x)
+        let x3: ferrocal.math.Dual2 = x2.mul(x)
+        return one.sub(ferrocal.math.Dual2.from_const(2.0 / 3.0).mul(x))
+            .add(ferrocal.math.Dual2.from_const(0.25).mul(x2))
+            .sub(ferrocal.math.Dual2.from_const(1.0 / 15.0).mul(x3))
+    }
+    let ex: ferrocal.math.Dual2 = x.neg().exp()
+    let num: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(2.0).mul(one.sub(one.add(x).mul(ex)))
+    num.div(x.mul(x))
+}
+
+priv fn eval_aqueous_excess_d2(
+    sys: CompiledSystem,
+    aq: AqueousConfig,
+    t: ferrocal.math.Dual2,
+    p: ferrocal.math.Dual2,
+    y: Vec<ferrocal.math.Dual2>
+) -> ferrocal.math.Dual2 {
+    let y_w_raw: ferrocal.math.Dual2 = y[aq.water_idx]
+    let y_w: ferrocal.math.Dual2 = if y_w_raw.val > 2.0e-2 {
+        y_w_raw
+    } else {
+        ferrocal.math.Dual2.from_const(2.0e-2)
+    }
+    let mw_yw: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(WATER_MOLAR_MASS_KG).mul(y_w)
+
+    let ionic_strength: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+    let z_equiv: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+    for j in 0..aq.charges.len() {
+        let z: f64 = aq.charges[j]
+        if j == aq.water_idx || z == 0.0 {
+            continue
+        }
+        let m_j: ferrocal.math.Dual2 = y[j].div(mw_yw)
+        ionic_strength = ionic_strength.add(m_j.mul(ferrocal.math.Dual2.from_const(0.5 * z * z)))
+        z_equiv = z_equiv.add(m_j.mul(ferrocal.math.Dual2.from_const(0.5 * z.abs())))
+    }
+    if ionic_strength.val <= 1.0e-18 {
+        return ferrocal.math.Dual2.from_const(0.0)
+    }
+
+    let a_phi: ferrocal.math.Dual2 = eval_a_phi_d2(t, p)
+    let sqrt_i: ferrocal.math.Dual2 = ionic_strength.sqrt()
+    let b: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(PITZER_B)
+    let one: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(1.0)
+    let f_dh: ferrocal.math.Dual2 = a_phi.neg()
+        .mul(ferrocal.math.Dual2.from_const(4.0).mul(ionic_strength).div(b))
+        .mul(one.add(b.mul(sqrt_i)).ln())
+
+    let virial: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+    for pi in 0..aq.pitzer_pairs.len() {
+        let pair_opt = aq.pitzer_pairs.get_view(pi)
+        let .Some(pair) = pair_opt else { continue }
+        let m_c: ferrocal.math.Dual2 = y[pair.cation_idx].div(mw_yw)
+        let m_a: ferrocal.math.Dual2 = y[pair.anion_idx].div(mw_yw)
+        let b0: ferrocal.math.Dual2 = match pair.b0_body {
+            .Some(pw) => eval_pw_d2(sys, pw, t, p, 0)
+            .None => ferrocal.math.Dual2.from_const(0.0)
+        }
+        let b1: ferrocal.math.Dual2 = match pair.b1_body {
+            .Some(pw) => eval_pw_d2(sys, pw, t, p, 0)
+            .None => ferrocal.math.Dual2.from_const(0.0)
+        }
+        let c0: ferrocal.math.Dual2 = match pair.c0_body {
+            .Some(pw) => eval_pw_d2(sys, pw, t, p, 0)
+            .None => ferrocal.math.Dual2.from_const(0.0)
+        }
+        let x: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(pair.alpha).mul(sqrt_i)
+        let b_ca: ferrocal.math.Dual2 = b0.add(b1.mul(pitzer_g_d2(x)))
+        let c_ca: ferrocal.math.Dual2 = c0.div(ferrocal.math.Dual2.from_const(pair.two_sqrt_zc_za))
+        virial = virial.add(ferrocal.math.Dual2.from_const(2.0).mul(m_c).mul(m_a).mul(b_ca.add(z_equiv.mul(c_ca))))
+    }
+
+    let w_w: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(aq.site_ratio).mul(mw_yw)
+    w_w.mul(ferrocal.math.Dual2.from_const(ferrocal.R_GAS)).mul(t).mul(f_dh.add(virial))
+}
+
+// ---------------------------------------------------------------------------
+// MQMQA (SUBG/SUBQ) Evaluation (Dual2)
+// ---------------------------------------------------------------------------
+
+priv fn eval_mqmqa_d2(
+    sys: CompiledSystem,
+    cfg: MqmqaCompiledConfig,
+    t: ferrocal.math.Dual2,
+    p: ferrocal.math.Dual2,
+    y: Vec<ferrocal.math.Dual2>
+) -> ferrocal.math.Dual2 {
+    let zero: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+    let nc: u64 = cfg.num_cations
+    let na: u64 = cfg.num_anions
+    let np: u64 = cfg.pairs.len()
+    let dof: u64 = cfg.quadruplets.len()
+
+    let g_pair: Vec<ferrocal.math.Dual2> = []
+    for pi in 0..np {
+        let val: ferrocal.math.Dual2 = eval_pw_d2(sys, cfg.pairs[pi].body, t, p, 0)
+        g_pair.push(ferrocal.math.Dual2.from_const(2.0 / cfg.pairs[pi].nu_a).mul(val))
+    }
+
+    let y_cat: Vec<ferrocal.math.Dual2> = Vec.filled(nc, zero)
+    let y_an: Vec<ferrocal.math.Dual2> = Vec.filled(na, zero)
+    let zeta_n_ik: Vec<ferrocal.math.Dual2> = Vec.filled(np, zero)
+
+    for qi in 0..dof {
+        let q: CompiledQuadruplet = cfg.quadruplets[qi]
+        let xq: ferrocal.math.Dual2 = y[qi]
+        let half_xq: ferrocal.math.Dual2 = xq.mul(ferrocal.math.Dual2.from_const(0.5))
+        y_cat[q.a] = y_cat[q.a].add(half_xq)
+        y_cat[q.b] = y_cat[q.b].add(half_xq)
+        y_an[q.x] = y_an[q.x].add(half_xq)
+        y_an[q.y] = y_an[q.y].add(half_xq)
+
+        let p_ax: u64 = q.a * na + q.x
+        let p_ay: u64 = q.a * na + q.y
+        let p_bx: u64 = q.b * na + q.x
+        let p_by: u64 = q.b * na + q.y
+        zeta_n_ik[p_ax] = zeta_n_ik[p_ax].add(xq)
+        zeta_n_ik[p_ay] = zeta_n_ik[p_ay].add(xq)
+        zeta_n_ik[p_bx] = zeta_n_ik[p_bx].add(xq)
+        zeta_n_ik[p_by] = zeta_n_ik[p_by].add(xq)
+    }
+
+    let x_ik: Vec<ferrocal.math.Dual2> = []
+    let n_ik: Vec<ferrocal.math.Dual2> = []
+    let sum_n_ik: ferrocal.math.Dual2 = zero
+    for pi in 0..np {
+        let zn: ferrocal.math.Dual2 = zeta_n_ik[pi]
+        x_ik.push(zn.mul(ferrocal.math.Dual2.from_const(0.25)))
+        let ni: ferrocal.math.Dual2 = zn.mul(ferrocal.math.Dual2.from_const(1.0 / cfg.pairs[pi].zeta))
+        sum_n_ik = sum_n_ik.add(ni)
+        n_ik.push(ni)
+    }
+
+    let x_ik_pair_zeta: Vec<ferrocal.math.Dual2> = Vec.filled(np, zero)
+    let f_cat: Vec<ferrocal.math.Dual2> = Vec.filled(nc, zero)
+    let f_an: Vec<ferrocal.math.Dual2> = Vec.filled(na, zero)
+    if sum_n_ik.val > 1.0e-30 {
+        for pi in 0..np {
+            let xpz: ferrocal.math.Dual2 = n_ik[pi].div(sum_n_ik)
+            f_cat[cfg.pairs[pi].a] = f_cat[cfg.pairs[pi].a].add(xpz)
+            f_an[cfg.pairs[pi].x] = f_an[cfg.pairs[pi].x].add(xpz)
+            x_ik_pair_zeta[pi] = xpz
+        }
+    }
+
+    let n_cat: Vec<ferrocal.math.Dual2> = Vec.filled(nc, zero)
+    let sum_n_cat: ferrocal.math.Dual2 = zero
+    for i in 0..nc {
+        let s: ferrocal.math.Dual2 = zero
+        for qi in 0..dof {
+            let c: f64 = cfg.cat_per_quad[i * dof + qi]
+            if c != 0.0 {
+                s = s.add(ferrocal.math.Dual2.from_const(c).mul(y[qi]))
+            }
+        }
+        sum_n_cat = sum_n_cat.add(s)
+        n_cat[i] = s
+    }
+
+    let n_an: Vec<ferrocal.math.Dual2> = Vec.filled(na, zero)
+    let sum_n_an: ferrocal.math.Dual2 = zero
+    for k in 0..na {
+        let s: ferrocal.math.Dual2 = zero
+        for qi in 0..dof {
+            let c: f64 = cfg.an_per_quad[k * dof + qi]
+            if c != 0.0 {
+                s = s.add(ferrocal.math.Dual2.from_const(c).mul(y[qi]))
+            }
+        }
+        sum_n_an = sum_n_an.add(s)
+        n_an[k] = s
+    }
+
+    // Reference energy.
+    let ref_e: ferrocal.math.Dual2 = zero
+    for qi in 0..dof {
+        let q: CompiledQuadruplet = cfg.quadruplets[qi]
+        let g_ref: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(q.g_ref_w0).mul(g_pair[q.g_ref_p0])
+            .add(ferrocal.math.Dual2.from_const(q.g_ref_w1).mul(g_pair[q.g_ref_p1]))
+            .add(ferrocal.math.Dual2.from_const(q.g_ref_w2).mul(g_pair[q.g_ref_p2]))
+            .add(ferrocal.math.Dual2.from_const(q.g_ref_w3).mul(g_pair[q.g_ref_p3]))
+        ref_e = ref_e.add(y[qi].mul(g_ref))
+    }
+
+    // Ideal configurational mixing entropy.
+    let s_id: ferrocal.math.Dual2 = zero
+    if sum_n_cat.val > 1.0e-30 {
+        for i in 0..nc {
+            if n_cat[i].val > IDMIX_SITEFRAC_LIMIT {
+                let xi: ferrocal.math.Dual2 = n_cat[i].div(sum_n_cat)
+                if xi.val > IDMIX_SITEFRAC_LIMIT {
+                    s_id = s_id.add(n_cat[i].mul(xi.ln()))
+                }
+            }
+        }
+    }
+    if sum_n_an.val > 1.0e-30 {
+        for k in 0..na {
+            if n_an[k].val > IDMIX_SITEFRAC_LIMIT {
+                let xk: ferrocal.math.Dual2 = n_an[k].div(sum_n_an)
+                if xk.val > IDMIX_SITEFRAC_LIMIT {
+                    s_id = s_id.add(n_an[k].mul(xk.ln()))
+                }
+            }
+        }
+    }
+
+    let ln_f_cat: Vec<ferrocal.math.Dual2> = []
+    for i in 0..nc {
+        ln_f_cat.push(if f_cat[i].val > 1.0e-300 { f_cat[i].ln() } else { zero })
+    }
+    let ln_f_an: Vec<ferrocal.math.Dual2> = []
+    for k in 0..na {
+        ln_f_an.push(if f_an[k].val > 1.0e-300 { f_an[k].ln() } else { zero })
+    }
+    for pi in 0..np {
+        if n_ik[pi].val > IDMIX_SITEFRAC_LIMIT && x_ik_pair_zeta[pi].val > IDMIX_SITEFRAC_LIMIT {
+            let term: ferrocal.math.Dual2 = x_ik_pair_zeta[pi].ln()
+                .sub(ln_f_cat[cfg.pairs[pi].a])
+                .sub(ln_f_an[cfg.pairs[pi].x])
+            s_id = s_id.add(n_ik[pi].mul(term))
+        }
+    }
+
+    let ln_x_ik: Vec<ferrocal.math.Dual2> = []
+    for pi in 0..np {
+        ln_x_ik.push(if x_ik[pi].val > 1.0e-300 { x_ik[pi].ln() } else { zero })
+    }
+    let ln_y_cat: Vec<ferrocal.math.Dual2> = []
+    for i in 0..nc {
+        ln_y_cat.push(if y_cat[i].val > 1.0e-300 { y_cat[i].ln() } else { zero })
+    }
+    let ln_y_an: Vec<ferrocal.math.Dual2> = []
+    for k in 0..na {
+        ln_y_an.push(if y_an[k].val > 1.0e-300 { y_an[k].ln() } else { zero })
+    }
+
+    for qi in 0..dof {
+        let xq: ferrocal.math.Dual2 = y[qi]
+        if xq.val > IDMIX_SITEFRAC_LIMIT {
+            let q: CompiledQuadruplet = cfg.quadruplets[qi]
+            let p_ax: u64 = q.a * na + q.x
+            let p_ay: u64 = q.a * na + q.y
+            let p_bx: u64 = q.b * na + q.x
+            let p_by: u64 = q.b * na + q.y
+            let sum_ln_x: ferrocal.math.Dual2 = ln_x_ik[p_ax].add(ln_x_ik[p_ay]).add(ln_x_ik[p_bx]).add(ln_x_ik[p_by])
+            let sum_ln_y: ferrocal.math.Dual2 = ln_y_cat[q.a].add(ln_y_cat[q.b]).add(ln_y_an[q.x]).add(ln_y_an[q.y])
+            let log_term: ferrocal.math.Dual2 = xq.ln()
+                .sub(ferrocal.math.Dual2.from_const(q.ln_c_ijkl))
+                .sub(ferrocal.math.Dual2.from_const(cfg.pow_x_ik).mul(sum_ln_x))
+                .add(ferrocal.math.Dual2.from_const(cfg.pow_y_i).mul(sum_ln_y))
+            s_id = s_id.add(xq.mul(log_term))
+        }
+    }
+
+    let idmix_e: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(ferrocal.R_GAS).mul(t).mul(s_id)
+
+    // Excess mixing energy.
+    let xsmix_e: ferrocal.math.Dual2 = zero
+    for ei in 0..cfg.excess_terms.len() {
+        let et_opt = cfg.excess_terms.get_view(ei)
+        let .Some(et) = et_opt else { continue }
+        let coeff: ferrocal.math.Dual2 = eval_pw_d2(sys, et.body, t, p, 0)
+        let mix_val: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(1.0)
+        let valid: bool = true
+
+        if !et.is_recip_const && !et.is_pure_quad {
+            let xi_i: ferrocal.math.Dual2 = zero
+            for k in 0..et.xi_i_pair_indices.len() {
+                xi_i = xi_i.add(x_ik[et.xi_i_pair_indices[k]])
+            }
+            let xi_j: ferrocal.math.Dual2 = zero
+            for k in 0..et.xi_j_pair_indices.len() {
+                xi_j = xi_j.add(x_ik[et.xi_j_pair_indices[k]])
+            }
+            let y_com: ferrocal.math.Dual2 = if et.cation_mixing { y_an[et.common_ion] } else { y_cat[et.common_ion] }
+            match et.mixing_code {
+                .G => {
+                    if et.exp0 != 0 || et.exp1 != 0 {
+                        let den: ferrocal.math.Dual2 = zero
+                        for k in 0..et.chi_den.len() {
+                            den = den.add(ferrocal.math.Dual2.from_const(et.chi_den[k].weight).mul(y[et.chi_den[k].idx]))
+                        }
+                        if den.val <= 1.0e-30 {
+                            valid = false
+                        } else {
+                            if et.exp0 != 0 {
+                                let num_i: ferrocal.math.Dual2 = zero
+                                for k in 0..et.chi_num_i.len() {
+                                    num_i = num_i.add(ferrocal.math.Dual2.from_const(et.chi_num_i[k].weight).mul(y[et.chi_num_i[k].idx]))
+                                }
+                                mix_val = mix_val.mul(num_i.div(den).pow_i64(et.exp0))
+                            }
+                            if et.exp1 != 0 {
+                                let num_j: ferrocal.math.Dual2 = zero
+                                for k in 0..et.chi_num_j.len() {
+                                    num_j = num_j.add(ferrocal.math.Dual2.from_const(et.chi_num_j[k].weight).mul(y[et.chi_num_j[k].idx]))
+                                }
+                                mix_val = mix_val.mul(num_j.div(den).pow_i64(et.exp1))
+                            }
+                        }
+                    }
+                }
+                .Q => {
+                    if et.exp0 != 0 || et.exp1 != 0 {
+                        let xi_sum: ferrocal.math.Dual2 = xi_i.add(xi_j)
+                        if xi_sum.val <= 1.0e-30 {
+                            valid = false
+                        } else {
+                            if et.exp0 != 0 {
+                                mix_val = mix_val.mul(xi_i.div(xi_sum).pow_i64(et.exp0))
+                            }
+                            if et.exp1 != 0 {
+                                mix_val = mix_val.mul(xi_j.div(xi_sum).pow_i64(et.exp1))
+                            }
+                        }
+                    }
+                }
+                .B => {
+                    if y_com.val <= 1.0e-30 {
+                        valid = false
+                    } else {
+                        mix_val = x_ik[et.pair_i_idx].mul(x_ik[et.pair_j_idx]).div(y_com)
+                        if et.exp0 != 0 || et.exp1 != 0 {
+                            let xi_sum: ferrocal.math.Dual2 = xi_i.add(xi_j)
+                            if xi_sum.val <= 1.0e-30 {
+                                valid = false
+                            } else {
+                                if et.exp0 != 0 {
+                                    mix_val = mix_val.mul(xi_i.div(xi_sum).pow_i64(et.exp0))
+                                }
+                                if et.exp1 != 0 {
+                                    mix_val = mix_val.mul(xi_j.div(xi_sum).pow_i64(et.exp1))
+                                }
+                            }
+                        }
+                    }
+                }
+                .R => ()
+            }
+        }
+
+        if valid {
+            let g_term: ferrocal.math.Dual2 = coeff.mul(mix_val)
+            if et.mixing_code == MqmqaMixingCode.B {
+                xsmix_e = xsmix_e.add(g_term)
+            } else {
+                let dist: ferrocal.math.Dual2 = zero
+                for k in 0..et.dist_entries.len() {
+                    dist = dist.add(ferrocal.math.Dual2.from_const(et.dist_entries[k].weight).mul(y[et.dist_entries[k].idx]))
+                }
+                xsmix_e = xsmix_e.add(g_term.mul(dist))
+            }
+        }
+    }
+
+    ref_e.add(idmix_e).add(xsmix_e)
+}
+
+// ---------------------------------------------------------------------------
+// Order-Disorder Coordinate Builder (Dual2 & HyperDual)
+// ---------------------------------------------------------------------------
+
+priv fn build_od_coords_d2(
+    od: OrderDisorderConfig,
+    y: Vec<ferrocal.math.Dual2>
+) -> (Vec<ferrocal.math.Dual2>, Vec<ferrocal.math.Dual2>) {
+    let zero: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+    let x_quasi: Vec<ferrocal.math.Dual2> = []
+    for d in 0..od.quasi_map.len() {
+        let acc: ferrocal.math.Dual2 = zero
+        for k in 0..od.quasi_map[d].len() {
+            let qw: QuasiWeight = od.quasi_map[d][k]
+            acc = acc.add(ferrocal.math.Dual2.from_const(qw.weight).mul(y[qw.ord_idx]))
+        }
+        x_quasi.push(acc)
+    }
+    let y_quasi: Vec<ferrocal.math.Dual2> = []
+    for j in 0..od.ordered_to_quasi_idx.len() {
+        match od.ordered_to_quasi_idx[j] {
+            .Some(d) => y_quasi.push(x_quasi[d])
+            .None => y_quasi.push(y[j])
+        }
+    }
+    let y_dis: Vec<ferrocal.math.Dual2> = []
+    for j in 0..od.disordered_y_map.len() {
+        let e: DisorderedYEntry = od.disordered_y_map[j]
+        match e.kind {
+            .Quasi => y_dis.push(x_quasi[e.idx])
+            .Ordered => y_dis.push(y[e.idx])
+            .ConstOne => y_dis.push(ferrocal.math.Dual2.from_const(1.0))
+        }
+    }
+    (move y_quasi, move y_dis)
+}
+
+priv fn build_od_coords_hd(
+    od: OrderDisorderConfig,
+    y: Vec<ferrocal.math.HyperDual>
+) -> (Vec<ferrocal.math.HyperDual>, Vec<ferrocal.math.HyperDual>) {
+    let zero: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+    let x_quasi: Vec<ferrocal.math.HyperDual> = []
+    for d in 0..od.quasi_map.len() {
+        let acc: ferrocal.math.HyperDual = zero
+        for k in 0..od.quasi_map[d].len() {
+            let qw: QuasiWeight = od.quasi_map[d][k]
+            acc = acc.add(ferrocal.math.HyperDual.from_const(qw.weight).mul(y[qw.ord_idx]))
+        }
+        x_quasi.push(acc)
+    }
+    let y_quasi: Vec<ferrocal.math.HyperDual> = []
+    for j in 0..od.ordered_to_quasi_idx.len() {
+        match od.ordered_to_quasi_idx[j] {
+            .Some(d) => y_quasi.push(x_quasi[d])
+            .None => y_quasi.push(y[j])
+        }
+    }
+    let y_dis: Vec<ferrocal.math.HyperDual> = []
+    for j in 0..od.disordered_y_map.len() {
+        let e: DisorderedYEntry = od.disordered_y_map[j]
+        match e.kind {
+            .Quasi => y_dis.push(x_quasi[e.idx])
+            .Ordered => y_dis.push(y[e.idx])
+            .ConstOne => y_dis.push(ferrocal.math.HyperDual.from_const(1.0))
+        }
+    }
+    (move y_quasi, move y_dis)
+}
+
+// ---------------------------------------------------------------------------
+// Complete Phase Formula-Unit Gibbs Energy in Dual2
+// ---------------------------------------------------------------------------
+
+priv fn eval_phase_g_fu_d2(
+    sys: CompiledSystem,
+    phase_idx: u64,
+    t: ferrocal.math.Dual2,
+    p: ferrocal.math.Dual2,
+    y: Vec<ferrocal.math.Dual2>
+) -> ferrocal.math.Dual2 {
+    let phase_opt = sys.phases.get_view(phase_idx)
+    let .Some(phase) = phase_opt else {
+        return ferrocal.math.Dual2.from_const(0.0)
+    }
+    let zero: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+    let p_diff: ferrocal.math.Dual2 = p.sub(ferrocal.math.Dual2.from_const(P0_REF))
+
+    let total: ferrocal.math.Dual2 = if phase.mqmqa is .Some(mq) {
+        eval_mqmqa_d2(sys, mq, t, p, y)
+    } else if phase.order_disorder is .Some(od) {
+        let dis_opt = sys.phases.get_view(od.disordered_phase_idx)
+        let .Some(dis) = dis_opt else { return zero }
+        let (y_quasi, y_dis) = build_od_coords_d2(od, y)
+        let r: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(od.formula_units_ratio)
+
+        let g_dis: ferrocal.math.Dual2 = eval_terms_d2(sys, dis.g_terms, t, p, y_dis, dis)
+        let g_ord: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.g_terms, t, p, y, phase)
+        let g_ord_q: ferrocal.math.Dual2 = if od.never_disorder {
+            zero
+        } else {
+            eval_terms_d2(sys, phase.g_terms, t, p, y_quasi, phase)
+        }
+        let acc: ferrocal.math.Dual2 = r.mul(g_dis).add(g_ord).sub(g_ord_q).add(eval_ideal_mixing_d2(phase, t, y))
+
+        if phase.magnetic is .Some(mag) {
+            let tc_dis: ferrocal.math.Dual2 = eval_terms_d2(sys, dis.tc_terms, t, p, y_dis, dis)
+            let tc_ord: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.tc_terms, t, p, y, phase)
+            let tc_q: ferrocal.math.Dual2 = if od.never_disorder { zero } else { eval_terms_d2(sys, phase.tc_terms, t, p, y_quasi, phase) }
+            let bm_dis: ferrocal.math.Dual2 = eval_terms_d2(sys, dis.bmagn_terms, t, p, y_dis, dis)
+            let bm_ord: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.bmagn_terms, t, p, y, phase)
+            let bm_q: ferrocal.math.Dual2 = if od.never_disorder { zero } else { eval_terms_d2(sys, phase.bmagn_terms, t, p, y_quasi, phase) }
+            let tc_sum: ferrocal.math.Dual2 = tc_dis.add(tc_ord).sub(tc_q)
+            let bm_sum: ferrocal.math.Dual2 = bm_dis.add(bm_ord).sub(bm_q)
+            if mag.is_xiong {
+                let nt_dis: ferrocal.math.Dual2 = eval_terms_d2(sys, dis.nt_terms, t, p, y_dis, dis)
+                let nt_ord: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.nt_terms, t, p, y, phase)
+                let nt_q: ferrocal.math.Dual2 = if od.never_disorder { zero } else { eval_terms_d2(sys, phase.nt_terms, t, p, y_quasi, phase) }
+                acc = acc.add(eval_xiong_magnetic_d2(mag, t, tc_sum, nt_dis.add(nt_ord).sub(nt_q), bm_sum))
+            } else {
+                acc = acc.add(eval_ihj_magnetic_d2(mag, t, tc_sum, bm_sum))
+            }
+        }
+
+        if !phase.v0_terms.is_empty() || !dis.v0_terms.is_empty() {
+            let v0_dis: ferrocal.math.Dual2 = eval_terms_d2(sys, dis.v0_terms, t, p, y_dis, dis)
+            let v0_ord: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.v0_terms, t, p, y, phase)
+            let v0_q: ferrocal.math.Dual2 = if od.never_disorder { zero } else { eval_terms_d2(sys, phase.v0_terms, t, p, y_quasi, phase) }
+            let va_dis: ferrocal.math.Dual2 = eval_terms_d2(sys, dis.va_terms, t, p, y_dis, dis)
+            let va_ord: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.va_terms, t, p, y, phase)
+            let va_q: ferrocal.math.Dual2 = if od.never_disorder { zero } else { eval_terms_d2(sys, phase.va_terms, t, p, y_quasi, phase) }
+            let v0: ferrocal.math.Dual2 = r.mul(v0_dis).add(v0_ord).sub(v0_q)
+            let va: ferrocal.math.Dual2 = va_dis.add(va_ord).sub(va_q)
+            acc = acc.add(v0.mul(va.exp()).mul(p_diff))
+        }
+
+        if !phase.gd_terms.is_empty() || !dis.gd_terms.is_empty() {
+            let gd_dis: ferrocal.math.Dual2 = eval_terms_d2(sys, dis.gd_terms, t, p, y_dis, dis)
+            let gd_ord: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.gd_terms, t, p, y, phase)
+            let gd_q: ferrocal.math.Dual2 = if od.never_disorder { zero } else { eval_terms_d2(sys, phase.gd_terms, t, p, y_quasi, phase) }
+            acc = acc.add(eval_twostate_d2(t, gd_dis.add(gd_ord).sub(gd_q)))
+        }
+
+        if !phase.theta_terms.is_empty() || !dis.theta_terms.is_empty() {
+            let th_dis: ferrocal.math.Dual2 = eval_terms_d2(sys, dis.theta_terms, t, p, y_dis, dis)
+            let th_ord: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.theta_terms, t, p, y, phase)
+            let th_q: ferrocal.math.Dual2 = if od.never_disorder { zero } else { eval_terms_d2(sys, phase.theta_terms, t, p, y_quasi, phase) }
+            acc = acc.add(eval_einstein_d2(t, th_dis.add(th_ord).sub(th_q)))
+        }
+
+        acc
+    } else {
+        let acc: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.g_terms, t, p, y, phase)
+            .add(eval_ideal_mixing_d2(phase, t, y))
+
+        if !phase.qkt_terms.is_empty() {
+            acc = acc.add(eval_qkt_d2(sys, phase.qkt_terms, t, p, y))
+        }
+
+        if phase.aqueous is .Some(aq) {
+            acc = acc.add(eval_aqueous_excess_d2(sys, aq, t, p, y))
+        }
+
+        if phase.magnetic is .Some(mag) {
+            let tc: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.tc_terms, t, p, y, phase)
+            let bm: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.bmagn_terms, t, p, y, phase)
+            if mag.is_xiong {
+                let nt: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.nt_terms, t, p, y, phase)
+                acc = acc.add(eval_xiong_magnetic_d2(mag, t, tc, nt, bm))
+            } else {
+                acc = acc.add(eval_ihj_magnetic_d2(mag, t, tc, bm))
+            }
+        }
+
+        if !phase.v0_terms.is_empty() {
+            let v0: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.v0_terms, t, p, y, phase)
+            let va: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.va_terms, t, p, y, phase)
+            acc = acc.add(v0.mul(va.exp()).mul(p_diff))
+        }
+
+        if !phase.gd_terms.is_empty() {
+            let gd: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.gd_terms, t, p, y, phase)
+            acc = acc.add(eval_twostate_d2(t, gd))
+        }
+
+        if !phase.theta_terms.is_empty() {
+            let lnt: ferrocal.math.Dual2 = eval_terms_d2(sys, phase.theta_terms, t, p, y, phase)
+            acc = acc.add(eval_einstein_d2(t, lnt))
+        }
+
+        if !phase.einstein_modes.is_empty() {
+            let num_atoms: ferrocal.math.Dual2 = eval_num_atoms_d2(phase, y)
+            for mi in 0..phase.einstein_modes.len() {
+                let m_opt = phase.einstein_modes.get_view(mi)
+                let .Some(m) = m_opt else { continue }
+                let lnt: ferrocal.math.Dual2 = eval_terms_d2(sys, m.lntheta_terms, t, p, y, phase)
+                let wt: ferrocal.math.Dual2 = if m.weight_terms.is_empty() {
+                    ferrocal.math.Dual2.from_const(1.0)
+                } else {
+                    eval_terms_d2(sys, m.weight_terms, t, p, y, phase)
+                }
+                acc = acc.add(wt.mul(num_atoms).mul(eval_einstein_d2(t, lnt)))
+            }
+        }
+
+        acc
+    }
+
+    for ci in 0..phase.custom_terms.len() {
+        let ct_opt = phase.custom_terms.get_view(ci)
+        if ct_opt is .Some(ct) {
+            total = total.add(eval_custom_node_d2(ct.expr, ct.expr.root, t, p, y))
+        }
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// HyperDual Phase Formula-Unit Gibbs Energy (Exact Gradient & Hessian in y)
+// ---------------------------------------------------------------------------
+
+priv struct PrecomputedPhaseVals {
+    g: Vec<f64>
+    tc: Vec<f64>
+    bmagn: Vec<f64>
+    nt: Vec<f64>
+    v0: Vec<f64>
+    va: Vec<f64>
+    gd: Vec<f64>
+    theta: Vec<f64>
+    qkt: Vec<f64>
+    einstein_lnt: Vec<Vec<f64>>
+    einstein_wt: Vec<Vec<f64>>
+    aq_a_phi: f64
+    aq_b0: Vec<f64>
+    aq_b1: Vec<f64>
+    aq_c0: Vec<f64>
+    mq_g_pair: Vec<f64>
+    mq_excess: Vec<f64>
+}
+
+priv fn precompute_term_list(sys: CompiledSystem, terms: Vec<CompiledTerm>, t: f64, p: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..terms.len() {
+        out.push(eval_term_coeff_f64(sys, terms[i], t, p))
+    }
+    out
+}
+
+priv fn precompute_phase_vals(sys: CompiledSystem, phase: CompiledPhase, t: f64, p: f64) -> PrecomputedPhaseVals {
+    let qkt: Vec<f64> = []
+    for i in 0..phase.qkt_terms.len() {
+        let v: f64 = eval_pw_f64(sys, phase.qkt_terms[i].body, t, p)
+        if phase.qkt_terms[i].offset_param_idx is .Some(pidx) {
+            if pidx < sys.param_values.len() {
+                v += sys.param_values[pidx]
+            }
+        }
+        qkt.push(v)
+    }
+
+    let einstein_lnt: Vec<Vec<f64>> = []
+    let einstein_wt: Vec<Vec<f64>> = []
+    for i in 0..phase.einstein_modes.len() {
+        einstein_lnt.push(precompute_term_list(sys, phase.einstein_modes[i].lntheta_terms, t, p))
+        einstein_wt.push(precompute_term_list(sys, phase.einstein_modes[i].weight_terms, t, p))
+    }
+
+    let aq_a_phi: f64 = 0.0
+    let aq_b0: Vec<f64> = []
+    let aq_b1: Vec<f64> = []
+    let aq_c0: Vec<f64> = []
+    if phase.aqueous is .Some(aq) {
+        aq_a_phi = eval_a_phi(t, p)
+        for i in 0..aq.pitzer_pairs.len() {
+            let b0v: f64 = match aq.pitzer_pairs[i].b0_body {
+                .Some(pw) => eval_pw_f64(sys, pw, t, p)
+                .None => 0.0
+            }
+            let b1v: f64 = match aq.pitzer_pairs[i].b1_body {
+                .Some(pw) => eval_pw_f64(sys, pw, t, p)
+                .None => 0.0
+            }
+            let c0v: f64 = match aq.pitzer_pairs[i].c0_body {
+                .Some(pw) => eval_pw_f64(sys, pw, t, p)
+                .None => 0.0
+            }
+            aq_b0.push(b0v)
+            aq_b1.push(b1v)
+            aq_c0.push(c0v)
+        }
+    }
+
+    let mq_g_pair: Vec<f64> = []
+    let mq_excess: Vec<f64> = []
+    if phase.mqmqa is .Some(mq) {
+        for i in 0..mq.pairs.len() {
+            let v: f64 = eval_pw_f64(sys, mq.pairs[i].body, t, p)
+            mq_g_pair.push(2.0 * v / mq.pairs[i].nu_a)
+        }
+        for i in 0..mq.excess_terms.len() {
+            mq_excess.push(eval_pw_f64(sys, mq.excess_terms[i].body, t, p))
+        }
+    }
+
+    PrecomputedPhaseVals {
+        g: precompute_term_list(sys, phase.g_terms, t, p),
+        tc: precompute_term_list(sys, phase.tc_terms, t, p),
+        bmagn: precompute_term_list(sys, phase.bmagn_terms, t, p),
+        nt: precompute_term_list(sys, phase.nt_terms, t, p),
+        v0: precompute_term_list(sys, phase.v0_terms, t, p),
+        va: precompute_term_list(sys, phase.va_terms, t, p),
+        gd: precompute_term_list(sys, phase.gd_terms, t, p),
+        theta: precompute_term_list(sys, phase.theta_terms, t, p),
+        qkt: move qkt,
+        einstein_lnt: move einstein_lnt,
+        einstein_wt: move einstein_wt,
+        aq_a_phi: aq_a_phi,
+        aq_b0: move aq_b0,
+        aq_b1: move aq_b1,
+        aq_c0: move aq_c0,
+        mq_g_pair: move mq_g_pair,
+        mq_excess: move mq_excess
+    }
+}
+
+priv fn eval_monomial_hd(term: CompiledTerm, y: Vec<ferrocal.math.HyperDual>) -> ferrocal.math.HyperDual {
+    let prod: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(1.0)
+    for i in 0..term.single_indices.len() {
+        prod = prod.mul(y[term.single_indices[i]])
+    }
+    for i in 0..term.multi_indices.len() {
+        prod = prod.mul(y[term.multi_indices[i]])
+    }
+    for i in 0..term.wildcard_sublattices.len() {
+        let ws: WildcardSubl = term.wildcard_sublattices[i]
+        let s: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+        for k in 0..ws.len {
+            s = s.add(y[ws.offset + k])
+        }
+        prod = prod.mul(s)
+    }
+    let inter: TermInteraction = term.interaction
+    match inter.kind {
+        .Endmember => prod
+        .Binary => {
+            if inter.order == 0 {
+                prod
+            } else {
+                prod.mul(y[inter.i].sub(y[inter.j]).pow_i64(inter.order))
+            }
+        }
+        .TernaryMuggianu => {
+            if !inter.apply_correction {
+                prod
+            } else {
+                let target: ferrocal.math.HyperDual = if inter.order == 0 {
+                    y[inter.i]
+                } else if inter.order == 1 {
+                    y[inter.j]
+                } else {
+                    y[inter.k]
+                }
+                let one: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(1.0)
+                let sum3: ferrocal.math.HyperDual = y[inter.i].add(y[inter.j]).add(y[inter.k])
+                let corr: ferrocal.math.HyperDual = one.sub(sum3).div(ferrocal.math.HyperDual.from_const(3.0))
+                prod.mul(target.add(corr))
+            }
+        }
+        .Reciprocal => {
+            if inter.order == 0 {
+                prod
+            } else if inter.order == 1 {
+                prod.mul(y[inter.j0].sub(y[inter.j1]))
+            } else {
+                prod.mul(y[inter.i].sub(y[inter.j]))
+            }
+        }
+    }
+}
+
+priv fn eval_ionic_pq_hd(
+    il: IonicLiquid2SLConfig,
+    n0: u64,
+    y: Vec<ferrocal.math.HyperDual>
+) -> (ferrocal.math.HyperDual, ferrocal.math.HyperDual) {
+    let q: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+    for i in 0..il.subl0_abs_charges.len() {
+        let z: f64 = il.subl0_abs_charges[i]
+        if z != 0.0 {
+            q = q.add(ferrocal.math.HyperDual.from_const(z).mul(y[i]))
+        }
+    }
+    let p: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+    for j in 0..il.subl1_abs_charges.len() {
+        let z: f64 = il.subl1_abs_charges[j]
+        if z != 0.0 {
+            p = p.add(ferrocal.math.HyperDual.from_const(z).mul(y[n0 + j]))
+        }
+    }
+    if il.subl1_va_flat is .Some(va_idx) {
+        p = p.add(q.mul(y[va_idx]))
+    }
+    (p, q)
+}
+
+priv fn build_ionic_yeff_hd(
+    il: IonicLiquid2SLConfig,
+    n0: u64,
+    y: Vec<ferrocal.math.HyperDual>
+) -> Vec<ferrocal.math.HyperDual> {
+    let y_va: ferrocal.math.HyperDual = match il.subl1_va_flat {
+        .Some(idx) => y[idx]
+        .None => ferrocal.math.HyperDual.from_const(0.0)
+    }
+    let out: Vec<ferrocal.math.HyperDual> = []
+    for i in 0..n0 {
+        out.push(y[i].mul(y_va))
+    }
+    for j in n0..y.len() {
+        out.push(y[j])
+    }
+    out
+}
+
+priv fn eval_terms_pre_hd(
+    terms: Vec<CompiledTerm>,
+    vals: Vec<f64>,
+    y: Vec<ferrocal.math.HyperDual>,
+    phase: CompiledPhase
+) -> ferrocal.math.HyperDual {
+    let sum: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+    if phase.ionic_liquid is .Some(il) {
+        let n0: u64 = phase.subl_counts[0]
+        let (_, q_val) = eval_ionic_pq_hd(il, n0, y)
+        let y_eff: Vec<ferrocal.math.HyperDual> = build_ionic_yeff_hd(il, n0, y)
+        for i in 0..terms.len() {
+            let tv: f64 = vals[i]
+            if tv == 0.0 { continue }
+            let mono: ferrocal.math.HyperDual = if terms[i].ionic_neutral_scale {
+                eval_monomial_hd(terms[i], y_eff).mul(q_val)
+            } else {
+                eval_monomial_hd(terms[i], y)
+            }
+            sum = sum.add(ferrocal.math.HyperDual.from_const(tv).mul(mono))
+        }
+        return sum
+    }
+    for i in 0..terms.len() {
+        let tv: f64 = vals[i]
+        if tv != 0.0 {
+            sum = sum.add(ferrocal.math.HyperDual.from_const(tv).mul(eval_monomial_hd(terms[i], y)))
+        }
+    }
+    sum
+}
+
+priv fn eval_qkt_pre_hd(
+    terms: Vec<CompiledQktTerm>,
+    vals: Vec<f64>,
+    y: Vec<ferrocal.math.HyperDual>
+) -> ferrocal.math.HyperDual {
+    let sum: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+    for ti in 0..terms.len() {
+        let tv: f64 = vals[ti]
+        if tv == 0.0 { continue }
+        let qt_opt = terms.get_view(ti)
+        let .Some(qt) = qt_opt else { continue }
+        let prod: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(1.0)
+        for k in 0..qt.other_single_indices.len() {
+            prod = prod.mul(y[qt.other_single_indices[k]])
+        }
+        if qt.species_indices.len() == 2 {
+            let y0: ferrocal.math.HyperDual = y[qt.species_indices[0]]
+            let y1: ferrocal.math.HyperDual = y[qt.species_indices[1]]
+            let xi_ij: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+            for k in 0..qt.xi_ij_indices.len() {
+                xi_ij = xi_ij.add(y[qt.xi_ij_indices[k]])
+            }
+            let xi_ji: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+            for k in 0..qt.xi_ji_indices.len() {
+                xi_ji = xi_ji.add(y[qt.xi_ji_indices[k]])
+            }
+            let denom: ferrocal.math.HyperDual = xi_ij.add(xi_ji)
+            if denom.f0 > 1.0e-30 {
+                let pe: i64 = if qt.exponents.len() > 0 { qt.exponents[0].to_i64() } else { 0 }
+                let qe: i64 = if qt.exponents.len() > 1 { qt.exponents[1].to_i64() } else { 0 }
+                let m: ferrocal.math.HyperDual = prod.mul(y0).mul(y1).mul(xi_ij.div(denom).pow_i64(pe)).mul(xi_ji.div(denom).pow_i64(qe))
+                sum = sum.add(ferrocal.math.HyperDual.from_const(tv).mul(m))
+            }
+        } else if qt.species_indices.len() == 3 {
+            let y0: ferrocal.math.HyperDual = y[qt.species_indices[0]]
+            let y1: ferrocal.math.HyperDual = y[qt.species_indices[1]]
+            let y2: ferrocal.math.HyperDual = y[qt.species_indices[2]]
+            let denom: ferrocal.math.HyperDual = y0.add(y1).add(y2)
+            if denom.f0 > 1.0e-30 {
+                let pe: i64 = if qt.exponents.len() > 0 { qt.exponents[0].to_i64() } else { 0 }
+                let qe: i64 = if qt.exponents.len() > 1 { qt.exponents[1].to_i64() } else { 0 }
+                let re: i64 = if qt.exponents.len() > 2 { qt.exponents[2].to_i64() } else { 0 }
+                let m: ferrocal.math.HyperDual = prod.mul(y0).mul(y1).mul(y2)
+                    .mul(y0.div(denom).pow_i64(pe))
+                    .mul(y1.div(denom).pow_i64(qe))
+                    .mul(y2.div(denom).pow_i64(re))
+                sum = sum.add(ferrocal.math.HyperDual.from_const(tv).mul(m))
+            }
+        }
+    }
+    sum
+}
+
+priv fn eval_ideal_mixing_hd(
+    phase: CompiledPhase,
+    t_f64: f64,
+    y: Vec<ferrocal.math.HyperDual>
+) -> ferrocal.math.HyperDual {
+    let rt: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(ferrocal.R_GAS * t_f64)
+    if phase.ionic_liquid is .Some(il) {
+        let n0: u64 = phase.subl_counts[0]
+        let (p_ratio, q_ratio) = eval_ionic_pq_hd(il, n0, y)
+        let s0: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+        for i in 0..n0 {
+            if y[i].f0 > IDMIX_SITEFRAC_LIMIT {
+                s0 = s0.add(y[i].mul(y[i].ln()))
+            }
+        }
+        let s1: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+        for j in n0..phase.dof {
+            if y[j].f0 > IDMIX_SITEFRAC_LIMIT {
+                s1 = s1.add(y[j].mul(y[j].ln()))
+            }
+        }
+        return rt.mul(p_ratio.mul(s0).add(q_ratio.mul(s1)))
+    }
+    let sum: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+    for s in 0..phase.subl_offsets.len() {
+        let off: u64 = phase.subl_offsets[s]
+        let cnt: u64 = phase.subl_counts[s]
+        let sub_sum: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+        for k in 0..cnt {
+            let yk: ferrocal.math.HyperDual = y[off + k]
+            if yk.f0 > IDMIX_SITEFRAC_LIMIT {
+                sub_sum = sub_sum.add(yk.mul(yk.ln()))
+            }
+        }
+        sum = sum.add(ferrocal.math.HyperDual.from_const(phase.site_ratios[s]).mul(sub_sum))
+    }
+    rt.mul(sum)
+}
+
+priv fn eval_ihj_magnetic_hd(
+    mag: MagneticConfig,
+    t_f64: f64,
+    tc_raw: ferrocal.math.HyperDual,
+    bm_raw: ferrocal.math.HyperDual
+) -> ferrocal.math.HyperDual {
+    let t: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(t_f64)
+    let afm: f64 = mag.afm_factor
+    let beta: ferrocal.math.HyperDual = if bm_raw.f0 <= 0.0 {
+        bm_raw.div(ferrocal.math.HyperDual.from_const(afm))
+    } else {
+        bm_raw
+    }
+    if tc_raw.f0 == 0.0 || beta.f0 <= -1.0 + 1.0e-15 {
+        return ferrocal.math.HyperDual.from_const(0.0)
+    }
+    let eps: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(1.0e-9)
+    let p: f64 = mag.p_factor
+    let inv_p: f64 = 1.0 / p
+    let inv_a: f64 = 1.0 / mag.a_coeff
+    let c1: f64 = 79.0 / (140.0 * p)
+    let c2: f64 = (474.0 / 497.0) * (inv_p - 1.0)
+
+    let tau: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(1.0)
+    let is_sub: bool = false
+    if tc_raw.f0 / afm > t_f64 {
+        let tc_eff: ferrocal.math.HyperDual = tc_raw.div(ferrocal.math.HyperDual.from_const(afm))
+        tau = t.div(tc_eff.add(eps))
+        is_sub = true
+    } else if tc_raw.f0 > t_f64 {
+        tau = t.div(tc_raw.add(eps))
+        is_sub = true
+    } else if tc_raw.f0 > 0.0 {
+        tau = t.div(tc_raw.add(eps))
+        is_sub = false
+    } else {
+        let tc_eff: ferrocal.math.HyperDual = tc_raw.div(ferrocal.math.HyperDual.from_const(afm))
+        tau = t.div(tc_eff.add(eps))
+        is_sub = false
+    }
+
+    let one: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(1.0)
+    let g_term: ferrocal.math.HyperDual = if is_sub {
+        let t3: ferrocal.math.HyperDual = tau.mul(tau).mul(tau)
+        let t6: ferrocal.math.HyperDual = t3.mul(t3)
+        let t9: ferrocal.math.HyperDual = t6.mul(t3)
+        let t15: ferrocal.math.HyperDual = t9.mul(t6)
+        let poly: ferrocal.math.HyperDual = t3.div(ferrocal.math.HyperDual.from_const(6.0))
+            .add(t9.div(ferrocal.math.HyperDual.from_const(135.0)))
+            .add(t15.div(ferrocal.math.HyperDual.from_const(600.0)))
+        let inner: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(c1).div(tau)
+            .add(ferrocal.math.HyperDual.from_const(c2).mul(poly))
+        one.sub(ferrocal.math.HyperDual.from_const(inv_a).mul(inner))
+    } else {
+        let inv_t: ferrocal.math.HyperDual = one.div(tau)
+        let inv_t2: ferrocal.math.HyperDual = inv_t.mul(inv_t)
+        let inv_t5: ferrocal.math.HyperDual = inv_t2.mul(inv_t2).mul(inv_t)
+        let inv_t10: ferrocal.math.HyperDual = inv_t5.mul(inv_t5)
+        let inv_t15: ferrocal.math.HyperDual = inv_t10.mul(inv_t5)
+        let inv_t25: ferrocal.math.HyperDual = inv_t15.mul(inv_t10)
+        let poly: ferrocal.math.HyperDual = inv_t5.div(ferrocal.math.HyperDual.from_const(10.0))
+            .add(inv_t15.div(ferrocal.math.HyperDual.from_const(315.0)))
+            .add(inv_t25.div(ferrocal.math.HyperDual.from_const(1500.0)))
+        ferrocal.math.HyperDual.from_const(-inv_a).mul(poly)
+    }
+
+    ferrocal.math.HyperDual.from_const(mag.formula_units * ferrocal.R_GAS * t_f64)
+        .mul(beta.add(one).ln())
+        .mul(g_term)
+}
+
+priv fn xiong_g_branch_hd(
+    t_f64: f64,
+    t_crit: ferrocal.math.HyperDual,
+    p: f64,
+    d_coeff: f64
+) -> ferrocal.math.HyperDual {
+    if t_crit.f0 <= 0.0 {
+        return ferrocal.math.HyperDual.from_const(0.0)
+    }
+    let tau: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(t_f64).div(t_crit)
+    let inv_d: f64 = 1.0 / d_coeff
+    let one: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(1.0)
+    if t_f64 >= t_crit.f0 {
+        let inv_t: ferrocal.math.HyperDual = one.div(tau)
+        let inv_t7: ferrocal.math.HyperDual = inv_t.pow_i64(7)
+        let inv_t14: ferrocal.math.HyperDual = inv_t7.mul(inv_t7)
+        let inv_t21: ferrocal.math.HyperDual = inv_t14.mul(inv_t7)
+        let inv_t35: ferrocal.math.HyperDual = inv_t21.mul(inv_t14)
+        let inv_t49: ferrocal.math.HyperDual = inv_t35.mul(inv_t14)
+        let poly: ferrocal.math.HyperDual = inv_t7.div(ferrocal.math.HyperDual.from_const(21.0))
+            .add(inv_t21.div(ferrocal.math.HyperDual.from_const(630.0)))
+            .add(inv_t35.div(ferrocal.math.HyperDual.from_const(2975.0)))
+            .add(inv_t49.div(ferrocal.math.HyperDual.from_const(8232.0)))
+        ferrocal.math.HyperDual.from_const(-inv_d).mul(poly)
+    } else {
+        let t3: ferrocal.math.HyperDual = tau.mul(tau).mul(tau)
+        let t6: ferrocal.math.HyperDual = t3.mul(t3)
+        let t9: ferrocal.math.HyperDual = t6.mul(t3)
+        let t15: ferrocal.math.HyperDual = t9.mul(t6)
+        let t21: ferrocal.math.HyperDual = t15.mul(t6)
+        let poly: ferrocal.math.HyperDual = t3.div(ferrocal.math.HyperDual.from_const(6.0))
+            .add(t9.div(ferrocal.math.HyperDual.from_const(135.0)))
+            .add(t15.div(ferrocal.math.HyperDual.from_const(600.0)))
+            .add(t21.div(ferrocal.math.HyperDual.from_const(1617.0)))
+        let c1: f64 = 0.38438376 / p
+        let c2: f64 = 0.63570895 * (1.0 / p - 1.0)
+        let inner: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(c1).div(tau)
+            .add(ferrocal.math.HyperDual.from_const(c2).mul(poly))
+        one.sub(ferrocal.math.HyperDual.from_const(inv_d).mul(inner))
+    }
+}
+
+priv fn eval_xiong_magnetic_hd(
+    mag: MagneticConfig,
+    t_f64: f64,
+    tc_raw: ferrocal.math.HyperDual,
+    nt_raw: ferrocal.math.HyperDual,
+    bm_raw: ferrocal.math.HyperDual
+) -> ferrocal.math.HyperDual {
+    if bm_raw.f0 <= 0.0 {
+        return ferrocal.math.HyperDual.from_const(0.0)
+    }
+    let one: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(1.0)
+    let g_term: ferrocal.math.HyperDual = xiong_g_branch_hd(t_f64, tc_raw, mag.p_factor, mag.d_coeff)
+        .add(xiong_g_branch_hd(t_f64, nt_raw, mag.p_factor, mag.d_coeff))
+    ferrocal.math.HyperDual.from_const(mag.formula_units * ferrocal.R_GAS * t_f64)
+        .mul(bm_raw.add(one).ln())
+        .mul(g_term)
+}
+
+priv fn eval_twostate_hd(t_f64: f64, gd: ferrocal.math.HyperDual) -> ferrocal.math.HyperDual {
+    let rt: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(ferrocal.R_GAS * t_f64)
+    let x: ferrocal.math.HyperDual = gd.neg().div(rt)
+    let one: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(1.0)
+    if x.f0 > 50.0 {
+        rt.neg().mul(x.add(one.add(x.neg().exp()).ln()))
+    } else {
+        rt.neg().mul(one.add(x.exp()).ln())
+    }
+}
+
+priv fn eval_einstein_hd(t_f64: f64, lntheta: ferrocal.math.HyperDual) -> ferrocal.math.HyperDual {
+    let t: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(t_f64)
+    let theta: ferrocal.math.HyperDual = lntheta.exp()
+    let one: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(1.0)
+    let term1: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(1.5).mul(theta)
+    let term2: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(3.0).mul(t).mul(one.sub(theta.neg().div(t).exp()).ln())
+    ferrocal.math.HyperDual.from_const(ferrocal.R_GAS).mul(term1.add(term2))
+}
+
+priv fn eval_num_atoms_hd(phase: CompiledPhase, y: Vec<ferrocal.math.HyperDual>) -> ferrocal.math.HyperDual {
+    if phase.ionic_liquid is .Some(il) {
+        let n0: u64 = phase.subl_counts[0]
+        let (p_ratio, q_ratio) = eval_ionic_pq_hd(il, n0, y)
+        let s0: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+        for i in 0..n0 {
+            let a: f64 = il.species_num_atoms[i]
+            if a != 0.0 {
+                s0 = s0.add(ferrocal.math.HyperDual.from_const(a).mul(y[i]))
+            }
+        }
+        let s1: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+        for j in n0..phase.dof {
+            let a: f64 = il.species_num_atoms[j]
+            if a != 0.0 {
+                s1 = s1.add(ferrocal.math.HyperDual.from_const(a).mul(y[j]))
+            }
+        }
+        return p_ratio.mul(s0).add(q_ratio.mul(s1))
+    }
+    let total: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+    for j in 0..phase.dof {
+        let mj: f64 = phase.moles_per_dof[j]
+        if mj != 0.0 {
+            total = total.add(ferrocal.math.HyperDual.from_const(mj).mul(y[j]))
+        }
+    }
+    total
+}
+
+priv fn pitzer_g_hd(x: ferrocal.math.HyperDual) -> ferrocal.math.HyperDual {
+    let one: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(1.0)
+    if x.f0.abs() < 1.0e-4 {
+        let x2: ferrocal.math.HyperDual = x.mul(x)
+        let x3: ferrocal.math.HyperDual = x2.mul(x)
+        return one.sub(ferrocal.math.HyperDual.from_const(2.0 / 3.0).mul(x))
+            .add(ferrocal.math.HyperDual.from_const(0.25).mul(x2))
+            .sub(ferrocal.math.HyperDual.from_const(1.0 / 15.0).mul(x3))
+    }
+    let ex: ferrocal.math.HyperDual = x.neg().exp()
+    let num: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(2.0).mul(one.sub(one.add(x).mul(ex)))
+    num.div(x.mul(x))
+}
+
+priv fn eval_aqueous_excess_pre_hd(
+    aq: AqueousConfig,
+    pre: PrecomputedPhaseVals,
+    t_f64: f64,
+    y: Vec<ferrocal.math.HyperDual>
+) -> ferrocal.math.HyperDual {
+    let y_w_raw: ferrocal.math.HyperDual = y[aq.water_idx]
+    let y_w: ferrocal.math.HyperDual = if y_w_raw.f0 > 2.0e-2 {
+        y_w_raw
+    } else {
+        ferrocal.math.HyperDual.from_const(2.0e-2)
+    }
+    let mw_yw: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(WATER_MOLAR_MASS_KG).mul(y_w)
+
+    let ionic_strength: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+    let z_equiv: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+    for j in 0..aq.charges.len() {
+        let z: f64 = aq.charges[j]
+        if j == aq.water_idx || z == 0.0 {
+            continue
+        }
+        let m_j: ferrocal.math.HyperDual = y[j].div(mw_yw)
+        ionic_strength = ionic_strength.add(m_j.mul(ferrocal.math.HyperDual.from_const(0.5 * z * z)))
+        z_equiv = z_equiv.add(m_j.mul(ferrocal.math.HyperDual.from_const(0.5 * z.abs())))
+    }
+    if ionic_strength.f0 <= 1.0e-18 {
+        return ferrocal.math.HyperDual.from_const(0.0)
+    }
+
+    let sqrt_i: ferrocal.math.HyperDual = ionic_strength.sqrt()
+    let b: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(PITZER_B)
+    let one: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(1.0)
+    let f_dh: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(-pre.aq_a_phi)
+        .mul(ferrocal.math.HyperDual.from_const(4.0).mul(ionic_strength).div(b))
+        .mul(one.add(b.mul(sqrt_i)).ln())
+
+    let virial: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+    for pi in 0..aq.pitzer_pairs.len() {
+        let pair_opt = aq.pitzer_pairs.get_view(pi)
+        let .Some(pair) = pair_opt else { continue }
+        let m_c: ferrocal.math.HyperDual = y[pair.cation_idx].div(mw_yw)
+        let m_a: ferrocal.math.HyperDual = y[pair.anion_idx].div(mw_yw)
+        let x: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(pair.alpha).mul(sqrt_i)
+        let b_ca: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(pre.aq_b0[pi])
+            .add(ferrocal.math.HyperDual.from_const(pre.aq_b1[pi]).mul(pitzer_g_hd(x)))
+        let c_ca: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(pre.aq_c0[pi] / pair.two_sqrt_zc_za)
+        virial = virial.add(ferrocal.math.HyperDual.from_const(2.0).mul(m_c).mul(m_a).mul(b_ca.add(z_equiv.mul(c_ca))))
+    }
+
+    let w_w: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(aq.site_ratio * ferrocal.R_GAS * t_f64).mul(mw_yw)
+    w_w.mul(f_dh.add(virial))
+}
+
+priv fn eval_mqmqa_pre_hd(
+    cfg: MqmqaCompiledConfig,
+    pre: PrecomputedPhaseVals,
+    t_f64: f64,
+    y: Vec<ferrocal.math.HyperDual>
+) -> ferrocal.math.HyperDual {
+    let zero: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+    let nc: u64 = cfg.num_cations
+    let na: u64 = cfg.num_anions
+    let np: u64 = cfg.pairs.len()
+    let dof: u64 = cfg.quadruplets.len()
+
+    let y_cat: Vec<ferrocal.math.HyperDual> = Vec.filled(nc, zero)
+    let y_an: Vec<ferrocal.math.HyperDual> = Vec.filled(na, zero)
+    let zeta_n_ik: Vec<ferrocal.math.HyperDual> = Vec.filled(np, zero)
+
+    for qi in 0..dof {
+        let q: CompiledQuadruplet = cfg.quadruplets[qi]
+        let xq: ferrocal.math.HyperDual = y[qi]
+        let half_xq: ferrocal.math.HyperDual = xq.mul(ferrocal.math.HyperDual.from_const(0.5))
+        y_cat[q.a] = y_cat[q.a].add(half_xq)
+        y_cat[q.b] = y_cat[q.b].add(half_xq)
+        y_an[q.x] = y_an[q.x].add(half_xq)
+        y_an[q.y] = y_an[q.y].add(half_xq)
+
+        let p_ax: u64 = q.a * na + q.x
+        let p_ay: u64 = q.a * na + q.y
+        let p_bx: u64 = q.b * na + q.x
+        let p_by: u64 = q.b * na + q.y
+        zeta_n_ik[p_ax] = zeta_n_ik[p_ax].add(xq)
+        zeta_n_ik[p_ay] = zeta_n_ik[p_ay].add(xq)
+        zeta_n_ik[p_bx] = zeta_n_ik[p_bx].add(xq)
+        zeta_n_ik[p_by] = zeta_n_ik[p_by].add(xq)
+    }
+
+    let x_ik: Vec<ferrocal.math.HyperDual> = []
+    let n_ik: Vec<ferrocal.math.HyperDual> = []
+    let sum_n_ik: ferrocal.math.HyperDual = zero
+    for pi in 0..np {
+        let zn: ferrocal.math.HyperDual = zeta_n_ik[pi]
+        x_ik.push(zn.mul(ferrocal.math.HyperDual.from_const(0.25)))
+        let ni: ferrocal.math.HyperDual = zn.mul(ferrocal.math.HyperDual.from_const(1.0 / cfg.pairs[pi].zeta))
+        sum_n_ik = sum_n_ik.add(ni)
+        n_ik.push(ni)
+    }
+
+    let x_ik_pair_zeta: Vec<ferrocal.math.HyperDual> = Vec.filled(np, zero)
+    let f_cat: Vec<ferrocal.math.HyperDual> = Vec.filled(nc, zero)
+    let f_an: Vec<ferrocal.math.HyperDual> = Vec.filled(na, zero)
+    if sum_n_ik.f0 > 1.0e-30 {
+        for pi in 0..np {
+            let xpz: ferrocal.math.HyperDual = n_ik[pi].div(sum_n_ik)
+            f_cat[cfg.pairs[pi].a] = f_cat[cfg.pairs[pi].a].add(xpz)
+            f_an[cfg.pairs[pi].x] = f_an[cfg.pairs[pi].x].add(xpz)
+            x_ik_pair_zeta[pi] = xpz
+        }
+    }
+
+    let n_cat: Vec<ferrocal.math.HyperDual> = Vec.filled(nc, zero)
+    let sum_n_cat: ferrocal.math.HyperDual = zero
+    for i in 0..nc {
+        let s: ferrocal.math.HyperDual = zero
+        for qi in 0..dof {
+            let c: f64 = cfg.cat_per_quad[i * dof + qi]
+            if c != 0.0 {
+                s = s.add(ferrocal.math.HyperDual.from_const(c).mul(y[qi]))
+            }
+        }
+        sum_n_cat = sum_n_cat.add(s)
+        n_cat[i] = s
+    }
+
+    let n_an: Vec<ferrocal.math.HyperDual> = Vec.filled(na, zero)
+    let sum_n_an: ferrocal.math.HyperDual = zero
+    for k in 0..na {
+        let s: ferrocal.math.HyperDual = zero
+        for qi in 0..dof {
+            let c: f64 = cfg.an_per_quad[k * dof + qi]
+            if c != 0.0 {
+                s = s.add(ferrocal.math.HyperDual.from_const(c).mul(y[qi]))
+            }
+        }
+        sum_n_an = sum_n_an.add(s)
+        n_an[k] = s
+    }
+
+    let ref_e: ferrocal.math.HyperDual = zero
+    for qi in 0..dof {
+        let q: CompiledQuadruplet = cfg.quadruplets[qi]
+        let g_ref: f64 = q.g_ref_w0 * pre.mq_g_pair[q.g_ref_p0]
+            + q.g_ref_w1 * pre.mq_g_pair[q.g_ref_p1]
+            + q.g_ref_w2 * pre.mq_g_pair[q.g_ref_p2]
+            + q.g_ref_w3 * pre.mq_g_pair[q.g_ref_p3]
+        ref_e = ref_e.add(y[qi].mul(ferrocal.math.HyperDual.from_const(g_ref)))
+    }
+
+    let s_id: ferrocal.math.HyperDual = zero
+    if sum_n_cat.f0 > 1.0e-30 {
+        for i in 0..nc {
+            if n_cat[i].f0 > IDMIX_SITEFRAC_LIMIT {
+                let xi: ferrocal.math.HyperDual = n_cat[i].div(sum_n_cat)
+                if xi.f0 > IDMIX_SITEFRAC_LIMIT {
+                    s_id = s_id.add(n_cat[i].mul(xi.ln()))
+                }
+            }
+        }
+    }
+    if sum_n_an.f0 > 1.0e-30 {
+        for k in 0..na {
+            if n_an[k].f0 > IDMIX_SITEFRAC_LIMIT {
+                let xk: ferrocal.math.HyperDual = n_an[k].div(sum_n_an)
+                if xk.f0 > IDMIX_SITEFRAC_LIMIT {
+                    s_id = s_id.add(n_an[k].mul(xk.ln()))
+                }
+            }
+        }
+    }
+
+    let ln_f_cat: Vec<ferrocal.math.HyperDual> = []
+    for i in 0..nc {
+        ln_f_cat.push(if f_cat[i].f0 > 1.0e-300 { f_cat[i].ln() } else { zero })
+    }
+    let ln_f_an: Vec<ferrocal.math.HyperDual> = []
+    for k in 0..na {
+        ln_f_an.push(if f_an[k].f0 > 1.0e-300 { f_an[k].ln() } else { zero })
+    }
+    for pi in 0..np {
+        if n_ik[pi].f0 > IDMIX_SITEFRAC_LIMIT && x_ik_pair_zeta[pi].f0 > IDMIX_SITEFRAC_LIMIT {
+            let term: ferrocal.math.HyperDual = x_ik_pair_zeta[pi].ln()
+                .sub(ln_f_cat[cfg.pairs[pi].a])
+                .sub(ln_f_an[cfg.pairs[pi].x])
+            s_id = s_id.add(n_ik[pi].mul(term))
+        }
+    }
+
+    let ln_x_ik: Vec<ferrocal.math.HyperDual> = []
+    for pi in 0..np {
+        ln_x_ik.push(if x_ik[pi].f0 > 1.0e-300 { x_ik[pi].ln() } else { zero })
+    }
+    let ln_y_cat: Vec<ferrocal.math.HyperDual> = []
+    for i in 0..nc {
+        ln_y_cat.push(if y_cat[i].f0 > 1.0e-300 { y_cat[i].ln() } else { zero })
+    }
+    let ln_y_an: Vec<ferrocal.math.HyperDual> = []
+    for k in 0..na {
+        ln_y_an.push(if y_an[k].f0 > 1.0e-300 { y_an[k].ln() } else { zero })
+    }
+
+    for qi in 0..dof {
+        let xq: ferrocal.math.HyperDual = y[qi]
+        if xq.f0 > IDMIX_SITEFRAC_LIMIT {
+            let q: CompiledQuadruplet = cfg.quadruplets[qi]
+            let p_ax: u64 = q.a * na + q.x
+            let p_ay: u64 = q.a * na + q.y
+            let p_bx: u64 = q.b * na + q.x
+            let p_by: u64 = q.b * na + q.y
+            let sum_ln_x: ferrocal.math.HyperDual = ln_x_ik[p_ax].add(ln_x_ik[p_ay]).add(ln_x_ik[p_bx]).add(ln_x_ik[p_by])
+            let sum_ln_y: ferrocal.math.HyperDual = ln_y_cat[q.a].add(ln_y_cat[q.b]).add(ln_y_an[q.x]).add(ln_y_an[q.y])
+            let log_term: ferrocal.math.HyperDual = xq.ln()
+                .sub(ferrocal.math.HyperDual.from_const(q.ln_c_ijkl))
+                .sub(ferrocal.math.HyperDual.from_const(cfg.pow_x_ik).mul(sum_ln_x))
+                .add(ferrocal.math.HyperDual.from_const(cfg.pow_y_i).mul(sum_ln_y))
+            s_id = s_id.add(xq.mul(log_term))
+        }
+    }
+
+    let idmix_e: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(ferrocal.R_GAS * t_f64).mul(s_id)
+
+    let xsmix_e: ferrocal.math.HyperDual = zero
+    for ei in 0..cfg.excess_terms.len() {
+        let coeff_val: f64 = pre.mq_excess[ei]
+        if coeff_val == 0.0 { continue }
+        let et_opt = cfg.excess_terms.get_view(ei)
+        let .Some(et) = et_opt else { continue }
+        let mix_val: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(1.0)
+        let valid: bool = true
+
+        if !et.is_recip_const && !et.is_pure_quad {
+            let xi_i: ferrocal.math.HyperDual = zero
+            for k in 0..et.xi_i_pair_indices.len() {
+                xi_i = xi_i.add(x_ik[et.xi_i_pair_indices[k]])
+            }
+            let xi_j: ferrocal.math.HyperDual = zero
+            for k in 0..et.xi_j_pair_indices.len() {
+                xi_j = xi_j.add(x_ik[et.xi_j_pair_indices[k]])
+            }
+            let y_com: ferrocal.math.HyperDual = if et.cation_mixing { y_an[et.common_ion] } else { y_cat[et.common_ion] }
+            match et.mixing_code {
+                .G => {
+                    if et.exp0 != 0 || et.exp1 != 0 {
+                        let den: ferrocal.math.HyperDual = zero
+                        for k in 0..et.chi_den.len() {
+                            den = den.add(ferrocal.math.HyperDual.from_const(et.chi_den[k].weight).mul(y[et.chi_den[k].idx]))
+                        }
+                        if den.f0 <= 1.0e-30 {
+                            valid = false
+                        } else {
+                            if et.exp0 != 0 {
+                                let num_i: ferrocal.math.HyperDual = zero
+                                for k in 0..et.chi_num_i.len() {
+                                    num_i = num_i.add(ferrocal.math.HyperDual.from_const(et.chi_num_i[k].weight).mul(y[et.chi_num_i[k].idx]))
+                                }
+                                mix_val = mix_val.mul(num_i.div(den).pow_i64(et.exp0))
+                            }
+                            if et.exp1 != 0 {
+                                let num_j: ferrocal.math.HyperDual = zero
+                                for k in 0..et.chi_num_j.len() {
+                                    num_j = num_j.add(ferrocal.math.HyperDual.from_const(et.chi_num_j[k].weight).mul(y[et.chi_num_j[k].idx]))
+                                }
+                                mix_val = mix_val.mul(num_j.div(den).pow_i64(et.exp1))
+                            }
+                        }
+                    }
+                }
+                .Q => {
+                    if et.exp0 != 0 || et.exp1 != 0 {
+                        let xi_sum: ferrocal.math.HyperDual = xi_i.add(xi_j)
+                        if xi_sum.f0 <= 1.0e-30 {
+                            valid = false
+                        } else {
+                            if et.exp0 != 0 {
+                                mix_val = mix_val.mul(xi_i.div(xi_sum).pow_i64(et.exp0))
+                            }
+                            if et.exp1 != 0 {
+                                mix_val = mix_val.mul(xi_j.div(xi_sum).pow_i64(et.exp1))
+                            }
+                        }
+                    }
+                }
+                .B => {
+                    if y_com.f0 <= 1.0e-30 {
+                        valid = false
+                    } else {
+                        mix_val = x_ik[et.pair_i_idx].mul(x_ik[et.pair_j_idx]).div(y_com)
+                        if et.exp0 != 0 || et.exp1 != 0 {
+                            let xi_sum: ferrocal.math.HyperDual = xi_i.add(xi_j)
+                            if xi_sum.f0 <= 1.0e-30 {
+                                valid = false
+                            } else {
+                                if et.exp0 != 0 {
+                                    mix_val = mix_val.mul(xi_i.div(xi_sum).pow_i64(et.exp0))
+                                }
+                                if et.exp1 != 0 {
+                                    mix_val = mix_val.mul(xi_j.div(xi_sum).pow_i64(et.exp1))
+                                }
+                            }
+                        }
+                    }
+                }
+                .R => ()
+            }
+        }
+
+        if valid {
+            let g_term: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(coeff_val).mul(mix_val)
+            if et.mixing_code == MqmqaMixingCode.B {
+                xsmix_e = xsmix_e.add(g_term)
+            } else {
+                let dist: ferrocal.math.HyperDual = zero
+                for k in 0..et.dist_entries.len() {
+                    dist = dist.add(ferrocal.math.HyperDual.from_const(et.dist_entries[k].weight).mul(y[et.dist_entries[k].idx]))
+                }
+                xsmix_e = xsmix_e.add(g_term.mul(dist))
+            }
+        }
+    }
+
+    ref_e.add(idmix_e).add(xsmix_e)
+}
+
+priv fn eval_phase_g_fu_pre_hd(
+    sys: CompiledSystem,
+    phase: CompiledPhase,
+    pre: PrecomputedPhaseVals,
+    dis_pre_opt: Option<PrecomputedPhaseVals>,
+    t_f64: f64,
+    p_f64: f64,
+    y: Vec<ferrocal.math.HyperDual>
+) -> ferrocal.math.HyperDual {
+    let zero: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(0.0)
+    let p_diff: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(p_f64 - P0_REF)
+
+    let total: ferrocal.math.HyperDual = if phase.mqmqa is .Some(mq) {
+        eval_mqmqa_pre_hd(mq, pre, t_f64, y)
+    } else if phase.order_disorder is .Some(od) {
+        let .Some(dis_pre) = dis_pre_opt else { return zero }
+        let dis_opt = sys.phases.get_view(od.disordered_phase_idx)
+        let .Some(dis) = dis_opt else { return zero }
+        let (y_quasi, y_dis) = build_od_coords_hd(od, y)
+        let r: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(od.formula_units_ratio)
+
+        let g_dis: ferrocal.math.HyperDual = eval_terms_pre_hd(dis.g_terms, dis_pre.g, y_dis, dis)
+        let g_ord: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.g_terms, pre.g, y, phase)
+        let g_ord_q: ferrocal.math.HyperDual = if od.never_disorder {
+            zero
+        } else {
+            eval_terms_pre_hd(phase.g_terms, pre.g, y_quasi, phase)
+        }
+        let acc: ferrocal.math.HyperDual = r.mul(g_dis).add(g_ord).sub(g_ord_q).add(eval_ideal_mixing_hd(phase, t_f64, y))
+
+        if phase.magnetic is .Some(mag) {
+            let tc_dis: ferrocal.math.HyperDual = eval_terms_pre_hd(dis.tc_terms, dis_pre.tc, y_dis, dis)
+            let tc_ord: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.tc_terms, pre.tc, y, phase)
+            let tc_q: ferrocal.math.HyperDual = if od.never_disorder { zero } else { eval_terms_pre_hd(phase.tc_terms, pre.tc, y_quasi, phase) }
+            let bm_dis: ferrocal.math.HyperDual = eval_terms_pre_hd(dis.bmagn_terms, dis_pre.bmagn, y_dis, dis)
+            let bm_ord: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.bmagn_terms, pre.bmagn, y, phase)
+            let bm_q: ferrocal.math.HyperDual = if od.never_disorder { zero } else { eval_terms_pre_hd(phase.bmagn_terms, pre.bmagn, y_quasi, phase) }
+            let tc_sum: ferrocal.math.HyperDual = tc_dis.add(tc_ord).sub(tc_q)
+            let bm_sum: ferrocal.math.HyperDual = bm_dis.add(bm_ord).sub(bm_q)
+            if mag.is_xiong {
+                let nt_dis: ferrocal.math.HyperDual = eval_terms_pre_hd(dis.nt_terms, dis_pre.nt, y_dis, dis)
+                let nt_ord: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.nt_terms, pre.nt, y, phase)
+                let nt_q: ferrocal.math.HyperDual = if od.never_disorder { zero } else { eval_terms_pre_hd(phase.nt_terms, pre.nt, y_quasi, phase) }
+                acc = acc.add(eval_xiong_magnetic_hd(mag, t_f64, tc_sum, nt_dis.add(nt_ord).sub(nt_q), bm_sum))
+            } else {
+                acc = acc.add(eval_ihj_magnetic_hd(mag, t_f64, tc_sum, bm_sum))
+            }
+        }
+
+        if !phase.v0_terms.is_empty() || !dis.v0_terms.is_empty() {
+            let v0_dis: ferrocal.math.HyperDual = eval_terms_pre_hd(dis.v0_terms, dis_pre.v0, y_dis, dis)
+            let v0_ord: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.v0_terms, pre.v0, y, phase)
+            let v0_q: ferrocal.math.HyperDual = if od.never_disorder { zero } else { eval_terms_pre_hd(phase.v0_terms, pre.v0, y_quasi, phase) }
+            let va_dis: ferrocal.math.HyperDual = eval_terms_pre_hd(dis.va_terms, dis_pre.va, y_dis, dis)
+            let va_ord: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.va_terms, pre.va, y, phase)
+            let va_q: ferrocal.math.HyperDual = if od.never_disorder { zero } else { eval_terms_pre_hd(phase.va_terms, pre.va, y_quasi, phase) }
+            let v0: ferrocal.math.HyperDual = r.mul(v0_dis).add(v0_ord).sub(v0_q)
+            let va: ferrocal.math.HyperDual = va_dis.add(va_ord).sub(va_q)
+            acc = acc.add(v0.mul(va.exp()).mul(p_diff))
+        }
+
+        if !phase.gd_terms.is_empty() || !dis.gd_terms.is_empty() {
+            let gd_dis: ferrocal.math.HyperDual = eval_terms_pre_hd(dis.gd_terms, dis_pre.gd, y_dis, dis)
+            let gd_ord: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.gd_terms, pre.gd, y, phase)
+            let gd_q: ferrocal.math.HyperDual = if od.never_disorder { zero } else { eval_terms_pre_hd(phase.gd_terms, pre.gd, y_quasi, phase) }
+            acc = acc.add(eval_twostate_hd(t_f64, gd_dis.add(gd_ord).sub(gd_q)))
+        }
+
+        if !phase.theta_terms.is_empty() || !dis.theta_terms.is_empty() {
+            let th_dis: ferrocal.math.HyperDual = eval_terms_pre_hd(dis.theta_terms, dis_pre.theta, y_dis, dis)
+            let th_ord: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.theta_terms, pre.theta, y, phase)
+            let th_q: ferrocal.math.HyperDual = if od.never_disorder { zero } else { eval_terms_pre_hd(phase.theta_terms, pre.theta, y_quasi, phase) }
+            acc = acc.add(eval_einstein_hd(t_f64, th_dis.add(th_ord).sub(th_q)))
+        }
+
+        acc
+    } else {
+        let acc: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.g_terms, pre.g, y, phase)
+            .add(eval_ideal_mixing_hd(phase, t_f64, y))
+
+        if !phase.qkt_terms.is_empty() {
+            acc = acc.add(eval_qkt_pre_hd(phase.qkt_terms, pre.qkt, y))
+        }
+
+        if phase.aqueous is .Some(aq) {
+            acc = acc.add(eval_aqueous_excess_pre_hd(aq, pre, t_f64, y))
+        }
+
+        if phase.magnetic is .Some(mag) {
+            let tc: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.tc_terms, pre.tc, y, phase)
+            let bm: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.bmagn_terms, pre.bmagn, y, phase)
+            if mag.is_xiong {
+                let nt: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.nt_terms, pre.nt, y, phase)
+                acc = acc.add(eval_xiong_magnetic_hd(mag, t_f64, tc, nt, bm))
+            } else {
+                acc = acc.add(eval_ihj_magnetic_hd(mag, t_f64, tc, bm))
+            }
+        }
+
+        if !phase.v0_terms.is_empty() {
+            let v0: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.v0_terms, pre.v0, y, phase)
+            let va: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.va_terms, pre.va, y, phase)
+            acc = acc.add(v0.mul(va.exp()).mul(p_diff))
+        }
+
+        if !phase.gd_terms.is_empty() {
+            let gd: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.gd_terms, pre.gd, y, phase)
+            acc = acc.add(eval_twostate_hd(t_f64, gd))
+        }
+
+        if !phase.theta_terms.is_empty() {
+            let lnt: ferrocal.math.HyperDual = eval_terms_pre_hd(phase.theta_terms, pre.theta, y, phase)
+            acc = acc.add(eval_einstein_hd(t_f64, lnt))
+        }
+
+        if !phase.einstein_modes.is_empty() {
+            let num_atoms: ferrocal.math.HyperDual = eval_num_atoms_hd(phase, y)
+            for mi in 0..phase.einstein_modes.len() {
+                let m_opt = phase.einstein_modes.get_view(mi)
+                let .Some(m) = m_opt else { continue }
+                let lnt: ferrocal.math.HyperDual = eval_terms_pre_hd(m.lntheta_terms, pre.einstein_lnt[mi], y, phase)
+                let wt: ferrocal.math.HyperDual = if m.weight_terms.is_empty() {
+                    ferrocal.math.HyperDual.from_const(1.0)
+                } else {
+                    eval_terms_pre_hd(m.weight_terms, pre.einstein_wt[mi], y, phase)
+                }
+                acc = acc.add(wt.mul(num_atoms).mul(eval_einstein_hd(t_f64, lnt)))
+            }
+        }
+
+        acc
+    }
+
+    if !phase.custom_terms.is_empty() {
+        let t_hd: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(t_f64)
+        let p_hd: ferrocal.math.HyperDual = ferrocal.math.HyperDual.from_const(p_f64)
+        for ci in 0..phase.custom_terms.len() {
+            let ct_opt = phase.custom_terms.get_view(ci)
+            if ct_opt is .Some(ct) {
+                total = total.add(eval_custom_node_hd(ct.expr, ct.expr.root, t_hd, p_hd, y))
+            }
+        }
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Stoichiometry Computation (Linear CEF & Non-Linear :Y Ionic Liquid)
+// ---------------------------------------------------------------------------
+
+priv fn compute_moles_fu_f64(sys: CompiledSystem, phase: CompiledPhase, y: Vec<f64>) -> f64 {
+    let n_el: u64 = sys.elements.len()
+    let dof: u64 = phase.dof
+    if phase.ionic_liquid is .Some(il) {
+        let n0: u64 = phase.subl_counts[0]
+        let y_d2: Vec<ferrocal.math.Dual2> = []
+        for j in 0..dof {
+            y_d2.push(ferrocal.math.Dual2.from_const(y[j]))
+        }
+        let (p_d, q_d) = eval_ionic_pq_d2(il, n0, y_d2)
+        let p_ratio: f64 = p_d.val
+        let q_ratio: f64 = q_d.val
+        let total: f64 = 0.0
+        for k in 0..n_el {
+            let s0: f64 = 0.0
+            for j in 0..n0 {
+                s0 += il.species_stoich_matrix[k * dof + j] * y[j]
+            }
+            let s1: f64 = 0.0
+            for j in n0..dof {
+                s1 += il.species_stoich_matrix[k * dof + j] * y[j]
+            }
+            total += p_ratio * s0 + q_ratio * s1
+        }
+        return total
+    }
+    let total: f64 = 0.0
+    for j in 0..dof {
+        total += phase.moles_per_dof[j] * y[j]
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Public Evaluators
+// ---------------------------------------------------------------------------
+
+/// Evaluate total formula-unit Gibbs energy `G_fu(T, P, y)` in J / formula unit.
+pub fn eval_g_fu(sys: CompiledSystem, phase_idx: u64, t: f64, p: f64, y: Vec<f64>) -> f64 {
+    let y_d2: Vec<ferrocal.math.Dual2> = []
+    for i in 0..y.len() {
+        y_d2.push(ferrocal.math.Dual2.from_const(y[i]))
+    }
+    eval_phase_g_fu_d2(
+        sys,
+        phase_idx,
+        ferrocal.math.Dual2.from_const(t),
+        ferrocal.math.Dual2.from_const(p),
+        y_d2
+    ).val
+}
+
+/// Evaluate molar Gibbs energy `GM(T, P, y) = G_fu / moles_fu` in J / mol-atoms.
+pub fn eval_gm(sys: CompiledSystem, phase_idx: u64, t: f64, p: f64, y: Vec<f64>) -> f64 {
+    let phase_opt = sys.phases.get_view(phase_idx)
+    let .Some(phase) = phase_opt else {
+        return 0.0
+    }
+    let g_fu: f64 = eval_g_fu(sys, phase_idx, t, p, y)
+    let moles: f64 = compute_moles_fu_f64(sys, phase, y)
+    if moles > 0.0 { g_fu / moles } else { 0.0 }
+}
+
+/// Evaluate exact `g_fu`, `gm`, `grad_y = d(g_fu)/dy`, `hess_yy = d2(g_fu)/dy2`,
+/// `moles_fu`, `dmoles_dy`, `stoich_n`, and `dstoich_dy` for BOTH linear CEF and `:Y` ionic liquids.
+pub fn eval_phase_derivs(sys: CompiledSystem, phase_idx: u64, t: f64, p: f64, y: Vec<f64>) -> PhaseDerivs {
+    let phase_opt = sys.phases.get_view(phase_idx)
+    let .Some(phase) = phase_opt else {
+        return PhaseDerivs {
+            g_fu: 0.0,
+            moles_fu: 0.0,
+            gm: 0.0,
+            grad_y: [],
+            hess_yy: ferrocal.math.Matrix.zeros(0, 0),
+            dmoles_dy: [],
+            stoich_n: [],
+            dstoich_dy: ferrocal.math.Matrix.zeros(0, 0)
+        }
+    }
+    let dof: u64 = phase.dof
+    let n_el: u64 = sys.elements.len()
+
+    let pre: PrecomputedPhaseVals = precompute_phase_vals(sys, phase, t, p)
+    let dis_pre_opt: Option<PrecomputedPhaseVals> = match phase.order_disorder {
+        .Some(od) => {
+            if sys.phases.get_view(od.disordered_phase_idx) is .Some(dis) {
+                .Some(precompute_phase_vals(sys, dis, t, p))
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+
+    let g_fu: f64 = 0.0
+    let grad_y: Vec<f64> = Vec.filled(dof, 0.0)
+    let hess_yy: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(dof, dof)
+
+    let y_hd: Vec<ferrocal.math.HyperDual> = []
+    for k in 0..dof {
+        y_hd.push(ferrocal.math.HyperDual.from_const(y[k]))
+    }
+
+    if dof == 0 {
+        g_fu = eval_phase_g_fu_pre_hd(sys, phase, pre, dis_pre_opt, t, p, y_hd).f0
+    } else {
+        for i in 0..dof {
+            for j in i..dof {
+                if i == j {
+                    y_hd[i] = ferrocal.math.HyperDual.var_both(y[i])
+                } else {
+                    y_hd[i] = ferrocal.math.HyperDual.var1(y[i])
+                    y_hd[j] = ferrocal.math.HyperDual.var2(y[j])
+                }
+                let res: ferrocal.math.HyperDual = eval_phase_g_fu_pre_hd(sys, phase, pre, dis_pre_opt, t, p, y_hd)
+                if i == 0 && j == 0 {
+                    g_fu = res.f0
+                }
+                if i == j {
+                    grad_y[i] = res.f1
+                    hess_yy.set(i, i, res.f12)
+                    y_hd[i] = ferrocal.math.HyperDual.from_const(y[i])
+                } else {
+                    hess_yy.set(i, j, res.f12)
+                    hess_yy.set(j, i, res.f12)
+                    y_hd[i] = ferrocal.math.HyperDual.from_const(y[i])
+                    y_hd[j] = ferrocal.math.HyperDual.from_const(y[j])
+                }
+            }
+        }
+    }
+
+    let stoich_n: Vec<f64> = Vec.filled(n_el, 0.0)
+    let dstoich_dy: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(n_el, dof)
+    let dmoles_dy: Vec<f64> = Vec.filled(dof, 0.0)
+    let moles_fu: f64 = 0.0
+
+    if phase.ionic_liquid is .Some(il) {
+        let n0: u64 = phase.subl_counts[0]
+        let y_d2: Vec<ferrocal.math.Dual2> = []
+        for m in 0..dof {
+            y_d2.push(ferrocal.math.Dual2.from_const(y[m]))
+        }
+        for m in 0..dof {
+            y_d2[m] = ferrocal.math.Dual2.var(y[m])
+            let (p_d, q_d) = eval_ionic_pq_d2(il, n0, y_d2)
+            let dm_tot: f64 = 0.0
+            for k in 0..n_el {
+                let s0: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+                for j in 0..n0 {
+                    let c: f64 = il.species_stoich_matrix[k * dof + j]
+                    if c != 0.0 {
+                        s0 = s0.add(ferrocal.math.Dual2.from_const(c).mul(y_d2[j]))
+                    }
+                }
+                let s1: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+                for j in n0..dof {
+                    let c: f64 = il.species_stoich_matrix[k * dof + j]
+                    if c != 0.0 {
+                        s1 = s1.add(ferrocal.math.Dual2.from_const(c).mul(y_d2[j]))
+                    }
+                }
+                let nk: ferrocal.math.Dual2 = p_d.mul(s0).add(q_d.mul(s1))
+                if m == 0 {
+                    stoich_n[k] = nk.val
+                    moles_fu += nk.val
+                }
+                dstoich_dy.set(k, m, nk.d1)
+                dm_tot += nk.d1
+            }
+            dmoles_dy[m] = dm_tot
+            y_d2[m] = ferrocal.math.Dual2.from_const(y[m])
+        }
+    } else {
+        for k in 0..n_el {
+            let sum_k: f64 = 0.0
+            for j in 0..dof {
+                let c: f64 = phase.stoich_matrix[k * dof + j]
+                dstoich_dy.set(k, j, c)
+                sum_k += c * y[j]
+            }
+            stoich_n[k] = sum_k
+            moles_fu += sum_k
+        }
+        for j in 0..dof {
+            dmoles_dy[j] = phase.moles_per_dof[j]
+        }
+    }
+
+    let gm: f64 = if moles_fu > 0.0 { g_fu / moles_fu } else { 0.0 }
+
+    PhaseDerivs {
+        g_fu: g_fu,
+        moles_fu: moles_fu,
+        gm: gm,
+        grad_y: move grad_y,
+        hess_yy: move hess_yy,
+        dmoles_dy: move dmoles_dy,
+        stoich_n: move stoich_n,
+        dstoich_dy: move dstoich_dy
+    }
+}
+
+/// Evaluate exact molar `GM`, `HM`, `SM`, `CPM`, and `VM` at `(T, P, y)` via `Dual2` AD.
+pub fn eval_thermal_props(sys: CompiledSystem, phase_idx: u64, t: f64, p: f64, y: Vec<f64>) -> ThermalProps {
+    let phase_opt = sys.phases.get_view(phase_idx)
+    let .Some(phase) = phase_opt else {
+        return ThermalProps { gm: 0.0, hm: 0.0, sm: 0.0, cpm: 0.0, vm: 0.0 }
+    }
+    let moles: f64 = compute_moles_fu_f64(sys, phase, y)
+    let inv_m: f64 = if moles > 0.0 { 1.0 / moles } else { 0.0 }
+
+    let y_d2: Vec<ferrocal.math.Dual2> = []
+    for i in 0..y.len() {
+        y_d2.push(ferrocal.math.Dual2.from_const(y[i]))
+    }
+
+    let res_t: ferrocal.math.Dual2 = eval_phase_g_fu_d2(
+        sys,
+        phase_idx,
+        ferrocal.math.Dual2.var(t),
+        ferrocal.math.Dual2.from_const(p),
+        y_d2
+    )
+    let res_p: ferrocal.math.Dual2 = eval_phase_g_fu_d2(
+        sys,
+        phase_idx,
+        ferrocal.math.Dual2.from_const(t),
+        ferrocal.math.Dual2.var(p),
+        y_d2
+    )
+
+    let gm: f64 = res_t.val * inv_m
+    let sm: f64 = -res_t.d1 * inv_m
+    let hm: f64 = gm + t * sm
+    let cpm: f64 = -t * res_t.d2 * inv_m
+    let vm: f64 = res_p.d1 * inv_m
+
+    ThermalProps {
+        gm: gm,
+        hm: hm,
+        sm: sm,
+        cpm: cpm,
+        vm: vm
+    }
+}
+
+/// Evaluate DICTRA atomic mobility `M_k = (1 / (R*T)) * exp(Q / (R*T))` for `elem` in `phase_idx`.
+pub fn eval_phase_mobility(
+    sys: CompiledSystem,
+    phase_idx: u64,
+    elem: str,
+    t: f64,
+    p: f64,
+    y: Vec<f64>
+) -> Option<f64> {
+    let phase_opt = sys.phases.get_view(phase_idx)
+    let .Some(phase) = phase_opt else { return .None }
+    let key: str = std.text.ascii_upper_str(elem)
+
+    let mob_idx: Option<u64> = .None
+    for i in 0..phase.mobility_models.len() {
+        if phase.mobility_models[i].element == key {
+            mob_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(mi) = mob_idx else { return .None }
+    let mob_opt = phase.mobility_models.get_view(mi)
+    let .Some(mob) = mob_opt else { return .None }
+
+    if mob.mq_terms.is_empty() && mob.mf_terms.is_empty() && mob.dq_terms.is_empty() {
+        return .None
+    }
+
+    let t_d2: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(t)
+    let p_d2: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(p)
+    let y_d2: Vec<ferrocal.math.Dual2> = []
+    for i in 0..y.len() {
+        y_d2.push(ferrocal.math.Dual2.from_const(y[i]))
+    }
+    let rt: f64 = ferrocal.R_GAS * t
+
+    if !mob.dq_terms.is_empty() && mob.mq_terms.is_empty() && mob.mf_terms.is_empty() {
+        let dq_val: f64 = eval_terms_d2(sys, mob.dq_terms, t_d2, p_d2, y_d2, phase).val
+        return .Some((1.0 / rt) * (dq_val / rt).exp())
+    }
+    let mq_val: f64 = eval_terms_d2(sys, mob.mq_terms, t_d2, p_d2, y_d2, phase).val
+    let mf_val: f64 = eval_terms_d2(sys, mob.mf_terms, t_d2, p_d2, y_d2, phase).val
+    let q_eff: f64 = mq_val + mf_val
+    .Some((1.0 / rt) * (q_eff / rt).exp())
+}
+
+/// Evaluate aqueous electrolyte diagnostics `(ionic_strength, water_activity, mean_ionic_activity_coeff)`
+/// using Bradley-Pitzer (1979) `A_phi(T, P)` and exact `Dual2` partial derivatives of `G_ex`.
+pub fn eval_aqueous_diagnostics(
+    sys: CompiledSystem,
+    phase_idx: u64,
+    t: f64,
+    p: f64,
+    y: Vec<f64>
+) -> (f64, f64, f64) {
+    let phase_opt = sys.phases.get_view(phase_idx)
+    let .Some(phase) = phase_opt else { return (0.0, 1.0, 1.0) }
+    let .Some(aq) = phase.aqueous else { return (0.0, 1.0, 1.0) }
+
+    let y_w: f64 = if y[aq.water_idx] > 1.0e-12 { y[aq.water_idx] } else { 1.0e-12 }
+    let mw_yw: f64 = WATER_MOLAR_MASS_KG * y_w
+
+    let molalities: Vec<f64> = Vec.filled(phase.dof, 0.0)
+    let ionic_strength: f64 = 0.0
+    let sum_solute_m: f64 = 0.0
+    for j in 0..aq.charges.len() {
+        if j == aq.water_idx { continue }
+        let raw_m: f64 = y[j] / mw_yw
+        let m_j: f64 = if raw_m > 0.0 { raw_m } else { 0.0 }
+        molalities[j] = m_j
+        sum_solute_m += m_j
+        let z: f64 = aq.charges[j]
+        if z != 0.0 {
+            ionic_strength += 0.5 * m_j * z * z
+        }
+    }
+
+    let t_d2: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(t)
+    let p_d2: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(p)
+    let y_d2: Vec<ferrocal.math.Dual2> = []
+    for j in 0..phase.dof {
+        y_d2.push(ferrocal.math.Dual2.from_const(y[j]))
+    }
+
+    let grad_ex: Vec<f64> = Vec.filled(phase.dof, 0.0)
+    for j in 0..phase.dof {
+        y_d2[j] = ferrocal.math.Dual2.var(y[j])
+        grad_ex[j] = eval_aqueous_excess_d2(sys, aq, t_d2, p_d2, y_d2).d1
+        y_d2[j] = ferrocal.math.Dual2.from_const(y[j])
+    }
+
+    let denom_rt: f64 = aq.site_ratio * ferrocal.R_GAS * t
+    let activity_coeffs: Vec<f64> = Vec.filled(phase.dof, 1.0)
+    for j in 0..phase.dof {
+        if j == aq.water_idx { continue }
+        activity_coeffs[j] = (grad_ex[j] / denom_rt).exp()
+    }
+
+    let water_activity: f64 = if sum_solute_m > 1.0e-18 {
+        let phi: f64 = 1.0 - grad_ex[aq.water_idx] / (denom_rt * WATER_MOLAR_MASS_KG * sum_solute_m)
+        (-WATER_MOLAR_MASS_KG * sum_solute_m * phi).exp()
+    } else {
+        1.0
+    }
+
+    let best_cat: Option<u64> = .None
+    let best_cat_m: f64 = 0.0
+    let best_an: Option<u64> = .None
+    let best_an_m: f64 = 0.0
+    for j in 0..aq.charges.len() {
+        let m_j: f64 = molalities[j]
+        if m_j <= 0.0 { continue }
+        let z: f64 = aq.charges[j]
+        if z > 0.0 && m_j > best_cat_m {
+            best_cat = .Some(j)
+            best_cat_m = m_j
+        } else if z < 0.0 && m_j > best_an_m {
+            best_an = .Some(j)
+            best_an_m = m_j
+        }
+    }
+
+    let gamma_pm: f64 = match best_cat {
+        .Some(c_idx) => match best_an {
+            .Some(a_idx) => {
+                let zc: f64 = aq.charges[c_idx].abs()
+                let za: f64 = aq.charges[a_idx].abs()
+                let ln_gc: f64 = activity_coeffs[c_idx].ln()
+                let ln_ga: f64 = activity_coeffs[a_idx].ln()
+                ((za * ln_gc + zc * ln_ga) / (zc + za)).exp()
+            }
+            .None => 1.0
+        }
+        .None => 1.0
+    }
+
+    (ionic_strength, water_activity, gamma_pm)
+}
+
+priv fn eval_endmember_terms_d2(
+    sys: CompiledSystem,
+    terms: Vec<CompiledTerm>,
+    t: ferrocal.math.Dual2,
+    p: ferrocal.math.Dual2,
+    y: Vec<ferrocal.math.Dual2>,
+    phase: CompiledPhase
+) -> ferrocal.math.Dual2 {
+    let sum: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(0.0)
+    if phase.ionic_liquid is .Some(il) {
+        let n0: u64 = phase.subl_counts[0]
+        let (_, q_val) = eval_ionic_pq_d2(il, n0, y)
+        let y_eff: Vec<ferrocal.math.Dual2> = build_ionic_yeff_d2(il, n0, y)
+        for i in 0..terms.len() {
+            if terms[i].interaction.kind != InteractionKind.Endmember {
+                continue
+            }
+            let coeff: ferrocal.math.Dual2 = eval_term_coeff_d2(sys, terms[i], t, p)
+            let mono: ferrocal.math.Dual2 = if terms[i].ionic_neutral_scale {
+                eval_monomial_d2(terms[i], y_eff).mul(q_val)
+            } else {
+                eval_monomial_d2(terms[i], y)
+            }
+            sum = sum.add(coeff.mul(mono))
+        }
+        return sum
+    }
+    for i in 0..terms.len() {
+        if terms[i].interaction.kind != InteractionKind.Endmember {
+            continue
+        }
+        let coeff: ferrocal.math.Dual2 = eval_term_coeff_d2(sys, terms[i], t, p)
+        sum = sum.add(coeff.mul(eval_monomial_d2(terms[i], y)))
+    }
+    sum
+}
+
+/// Evaluate endmember-only reference molar Gibbs energy `GM_ref(T, P, y)` (ideal mixing = 0,
+/// interaction terms removed, retaining endmember `G`, magnetic, volume, `GD`, `THETA`, `Einstein`).
+pub fn eval_endmember_ref_gm(sys: CompiledSystem, phase_idx: u64, t: f64, p: f64, y: Vec<f64>) -> f64 {
+    let phase_opt = sys.phases.get_view(phase_idx)
+    let .Some(phase) = phase_opt else { return 0.0 }
+    let moles: f64 = compute_moles_fu_f64(sys, phase, y)
+    if moles <= 0.0 {
+        return 0.0
+    }
+
+    let t_d2: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(t)
+    let p_d2: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(p)
+    let p_diff: ferrocal.math.Dual2 = ferrocal.math.Dual2.from_const(p - P0_REF)
+    let y_d2: Vec<ferrocal.math.Dual2> = []
+    for i in 0..y.len() {
+        y_d2.push(ferrocal.math.Dual2.from_const(y[i]))
+    }
+
+    let total: ferrocal.math.Dual2 = eval_endmember_terms_d2(sys, phase.g_terms, t_d2, p_d2, y_d2, phase)
+
+    if phase.magnetic is .Some(mag) {
+        let tc: ferrocal.math.Dual2 = eval_endmember_terms_d2(sys, phase.tc_terms, t_d2, p_d2, y_d2, phase)
+        let bm: ferrocal.math.Dual2 = eval_endmember_terms_d2(sys, phase.bmagn_terms, t_d2, p_d2, y_d2, phase)
+        if mag.is_xiong {
+            let nt: ferrocal.math.Dual2 = eval_endmember_terms_d2(sys, phase.nt_terms, t_d2, p_d2, y_d2, phase)
+            total = total.add(eval_xiong_magnetic_d2(mag, t_d2, tc, nt, bm))
+        } else {
+            total = total.add(eval_ihj_magnetic_d2(mag, t_d2, tc, bm))
+        }
+    }
+
+    if !phase.v0_terms.is_empty() {
+        let v0: ferrocal.math.Dual2 = eval_endmember_terms_d2(sys, phase.v0_terms, t_d2, p_d2, y_d2, phase)
+        let va: ferrocal.math.Dual2 = eval_endmember_terms_d2(sys, phase.va_terms, t_d2, p_d2, y_d2, phase)
+        total = total.add(v0.mul(va.exp()).mul(p_diff))
+    }
+
+    if !phase.gd_terms.is_empty() {
+        let gd: ferrocal.math.Dual2 = eval_endmember_terms_d2(sys, phase.gd_terms, t_d2, p_d2, y_d2, phase)
+        total = total.add(eval_twostate_d2(t_d2, gd))
+    }
+
+    if !phase.theta_terms.is_empty() {
+        let lnt: ferrocal.math.Dual2 = eval_endmember_terms_d2(sys, phase.theta_terms, t_d2, p_d2, y_d2, phase)
+        total = total.add(eval_einstein_d2(t_d2, lnt))
+    }
+
+    if !phase.einstein_modes.is_empty() {
+        let num_atoms: ferrocal.math.Dual2 = eval_num_atoms_d2(phase, y_d2)
+        for mi in 0..phase.einstein_modes.len() {
+            let m_opt = phase.einstein_modes.get_view(mi)
+            let .Some(m) = m_opt else { continue }
+            let lnt: ferrocal.math.Dual2 = eval_endmember_terms_d2(sys, m.lntheta_terms, t_d2, p_d2, y_d2, phase)
+            let wt: ferrocal.math.Dual2 = if m.weight_terms.is_empty() {
+                ferrocal.math.Dual2.from_const(1.0)
+            } else {
+                eval_endmember_terms_d2(sys, m.weight_terms, t_d2, p_d2, y_d2, phase)
+            }
+            total = total.add(wt.mul(num_atoms).mul(eval_einstein_d2(t_d2, lnt)))
+        }
+    }
+
+    total.val / moles
+}

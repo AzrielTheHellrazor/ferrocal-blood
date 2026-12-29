@@ -1,0 +1,245 @@
+namespace ferrocal.solver
+
+/// Configuration options for the CALPHAD equilibrium solver.
+@derive(Copy)
+pub struct SolverOptions {
+    pub pdens: u64
+    pub max_newton_iters: u64
+    pub max_active_set_iters: u64
+    pub kkt_tol: f64
+    pub driving_force_tol: f64
+    pub min_site_fraction: f64
+    pub merge_tol: f64
+    pub compute_thermal: bool
+}
+
+pub fn SolverOptions.default() -> SolverOptions {
+    SolverOptions {
+        pdens: 40,
+        max_newton_iters: 60,
+        max_active_set_iters: 15,
+        kkt_tol: 1.0e-9,
+        driving_force_tol: 1.0e-6,
+        min_site_fraction: 1.0e-12,
+        merge_tol: 1.0e-4,
+        compute_thermal: true
+    }
+}
+
+/// Active phase instance in a converged equilibrium state.
+pub struct PhaseAmount {
+    pub phase_idx: u64
+    pub phase_name: str
+    pub fraction: f64
+    pub site_fractions: Vec<f64>
+    pub composition: Vec<f64>
+    pub gm: f64
+    pub hm: f64
+    pub sm: f64
+    pub cpm: f64
+    pub vm: f64
+}
+
+/// Full equilibrium state at fixed `(T, P, X)`.
+pub struct EquilibriumResult {
+    pub temperature: f64
+    pub pressure: f64
+    pub overall_x: Vec<f64>
+    pub gm: f64
+    pub hm: f64
+    pub sm: f64
+    pub cpm: f64
+    pub vm: f64
+    pub mu: Vec<f64>
+    pub phases: Vec<PhaseAmount>
+    pub converged: bool
+    pub kkt_residual: f64
+    pub iterations: u64
+}
+
+/// Seed state for warm-starting an equilibrium solve from a neighbor point.
+pub struct WarmStart {
+    pub mu: Vec<f64>
+    pub phase_indices: Vec<u64>
+    pub fractions: Vec<f64>
+    pub site_fractions: Vec<Vec<f64>>
+}
+
+pub fn WarmStart.from_result(res: EquilibriumResult) -> WarmStart {
+    let phase_indices: Vec<u64> = []
+    let fractions: Vec<f64> = []
+    let site_fractions: Vec<Vec<f64>> = []
+    for i in 0..res.phases.len() {
+        phase_indices.push(res.phases[i].phase_idx)
+        fractions.push(res.phases[i].fraction)
+        site_fractions.push(res.phases[i].site_fractions.clone())
+    }
+    WarmStart {
+        mu: res.mu.clone(),
+        phase_indices: phase_indices,
+        fractions: fractions,
+        site_fractions: site_fractions
+    }
+}
+
+/// Single grid point result from `solve_isotherm` or `solve_grid`.
+pub struct GridPoint {
+    pub temperature: f64
+    pub pressure: f64
+    pub overall_x: Vec<f64>
+    pub result: EquilibriumResult
+}
+
+/// Driving force of a candidate phase relative to equilibrium chemical potentials `mu`.
+pub struct DrivingForceResult {
+    pub phase_idx: u64
+    pub phase_name: str
+    pub driving_force: f64
+    pub best_y: Vec<f64>
+    pub best_x: Vec<f64>
+}
+
+/// Molar mixing properties of a phase at `(T, P, y)` relative to its endmember reference.
+@derive(Copy)
+pub struct MixingProps {
+    pub gm_mix: f64
+    pub hm_mix: f64
+    pub sm_mix: f64
+    pub cpm_mix: f64
+}
+
+/// First-order thermodynamic sensitivities at equilibrium.
+pub struct SensitivityResult {
+    pub dgm_dt: f64
+    pub dgm_dp: f64
+    pub dmu_dt: Vec<f64>
+    pub dmu_dp: Vec<f64>
+    pub dmu_dx: ferrocal.math.Matrix
+}
+
+/// Chemical potential condition result (`MU(comp) = target_mu`).
+pub struct MuConditionResult {
+    pub equilibrium: EquilibriumResult
+    pub solved_x: Vec<f64>
+    pub comp_idx: u64
+    pub target_mu: f64
+    pub achieved_mu: f64
+    pub residual: f64
+    pub iterations: u64
+}
+
+/// Reference state specification for activity conditions (`ACR(comp) = target_acr`).
+pub struct ActivitySpec {
+    pub comp_idx: u64
+    pub target_acr: f64
+    pub ref_phase_name: str
+    pub ref_t: Option<f64>
+    pub ref_p: Option<f64>
+    pub ref_comp: Option<Vec<f64>>
+}
+
+/// Target molar property for single-variable property conditions (`HM`, `SM`, `NP`).
+pub enum PropertyTarget {
+    Hm(f64)
+    Sm(f64)
+    Np(str, f64)
+}
+
+/// Result of solving a property condition by adjusting `T` (or `P`).
+pub struct PropertyConditionResult {
+    pub equilibrium: EquilibriumResult
+    pub solved_t: f64
+    pub target_val: f64
+    pub achieved_val: f64
+    pub residual: f64
+    pub iterations: u64
+}
+
+/// Single thermodynamic condition in a general multi-condition system.
+pub enum GeneralCondition {
+    /// Fix `X(comp_idx) = val`.
+    MoleFraction(u64, f64)
+    /// Fix `MU(comp_idx) = val`.
+    ChemicalPotential(u64, f64)
+    /// Fix `ACR(comp_idx) = val` relative to pure reference phase `ref_phase`.
+    Activity(u64, f64, str)
+    /// Fix `ACR(comp_idx) = val` relative to solution/compound reference `(ref_phase, ref_comp)`.
+    CompoundActivity(u64, f64, str, Vec<f64>)
+    /// Fix molar enthalpy `HM = val`.
+    Enthalpy(f64)
+    /// Fix molar entropy `SM = val`.
+    Entropy(f64)
+    /// Fix phase molar fraction `NP(phase_name) = val`.
+    PhaseFraction(str, f64)
+}
+
+/// Complete specification for simultaneous general multi-condition equilibrium.
+pub struct GeneralConditionSpec {
+    pub fixed_t: Option<f64>
+    pub fixed_p: Option<f64>
+    pub initial_t: f64
+    pub initial_p: f64
+    pub initial_x: Vec<f64>
+    pub conditions: Vec<GeneralCondition>
+    pub t_min: f64
+    pub t_max: f64
+    pub p_min: f64
+    pub p_max: f64
+    pub max_iters: u64
+    pub tol: f64
+}
+
+/// Converged solution of a general multi-condition equilibrium solve.
+pub struct GeneralConditionResult {
+    pub equilibrium: EquilibriumResult
+    pub solved_t: f64
+    pub solved_p: f64
+    pub solved_x: Vec<f64>
+    pub residuals: Vec<f64>
+    pub max_residual: f64
+    pub converged: bool
+    pub iterations: u64
+}
+
+/// Result of liquidus / solidus / phase-boundary temperature root search.
+pub struct LiquidusResult {
+    pub temperature: f64
+    pub phase_name: str
+    pub converged: bool
+    pub equilibrium: EquilibriumResult
+}
+
+/// T0 curve point where two phases have equal Gibbs energy at composition `x`.
+pub struct T0Point {
+    pub composition: Vec<f64>
+    pub temperature: f64
+    pub gm: f64
+    pub converged: bool
+}
+
+/// Zero-Phase-Fraction (ZPF) boundary line segment in phase mapping.
+pub struct ZpfSegment {
+    pub phase_name: str
+    pub t1: f64
+    pub x1: Vec<f64>
+    pub t2: f64
+    pub x2: Vec<f64>
+    pub coexisting_phases: Vec<str>
+}
+
+/// Tie-line connecting two equilibrium phases at a given `(T, P)`.
+pub struct TieLine {
+    pub temperature: f64
+    pub pressure: f64
+    pub phase_names: Vec<str>
+    pub phase_compositions: Vec<Vec<f64>>
+    pub phase_fractions: Vec<f64>
+}
+
+/// Complete output of `map_binary`, `map_ternary`, `map_isopleth`, or `map_step`.
+pub struct MapResult {
+    pub kind: str
+    pub points: Vec<GridPoint>
+    pub zpf_segments: Vec<ZpfSegment>
+    pub tie_lines: Vec<TieLine>
+}

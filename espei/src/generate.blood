@@ -1,0 +1,1256 @@
+namespace ferro_espei
+
+// ============================================================================
+// ESPEI Dataset Data Structures
+// ============================================================================
+
+/// Single thermochemical observation (`HM`, `HM_MIX`, `SM`, `SM_MIX`, `CPM`, `CPM_MIX`, `GM`, `GM_MIX`).
+pub struct ThermochemicalDatum {
+    pub phase_name: str
+    pub property: str
+    pub temperature: f64
+    pub pressure: f64
+    pub site_fractions: Vec<f64>
+    pub value: f64
+    pub weight: f64
+}
+
+/// Single component activity (`ACR`) or log-activity (`LNA`) observation.
+pub struct ActivityDatum {
+    pub comp_idx: u64
+    pub temperature: f64
+    pub pressure: f64
+    pub composition: Vec<f64>
+    pub ref_phase: str
+    pub ref_comp: Option<Vec<f64>>
+    pub activity: f64
+    pub is_log_activity: bool
+    pub weight: f64
+}
+
+/// Zero-Phase-Fraction (ZPF) tie-line (2-phase) or tie-triangle (3-phase) observation.
+pub struct ZpfTieLineDatum {
+    pub temperature: f64
+    pub pressure: f64
+    pub phase_names: Vec<str>
+    pub phase_compositions: Vec<Vec<f64>>
+    pub weight: f64
+}
+
+/// Direct equilibrium molar Gibbs energy observation.
+pub struct EquilibriumGmDatum {
+    pub temperature: f64
+    pub pressure: f64
+    pub composition: Vec<f64>
+    pub value: f64
+    pub weight: f64
+}
+
+/// Complete ESPEI experimental/DFT dataset container.
+pub struct EspeiDataset {
+    pub thermochemical: Vec<ThermochemicalDatum>
+    pub activities: Vec<ActivityDatum>
+    pub zpf: Vec<ZpfTieLineDatum>
+    pub equilibrium_gm: Vec<EquilibriumGmDatum>
+}
+
+pub fn EspeiDataset.empty() -> EspeiDataset {
+    EspeiDataset {
+        thermochemical: [],
+        activities: [],
+        zpf: [],
+        equilibrium_gm: []
+    }
+}
+
+// ============================================================================
+// Stage-1 Configuration & Result Structures
+// ============================================================================
+
+/// Configuration for Stage-1 parameter generation and AICc Redlich-Kister model selection.
+@derive(Copy)
+pub struct GenerateConfig {
+    pub max_rk_order: u64
+    pub aicc_penalty: f64
+    pub ridge_lambda: f64
+    pub t_min: f64
+    pub t_max: f64
+    pub fit_ternary: bool
+}
+
+pub fn GenerateConfig.default() -> GenerateConfig {
+    GenerateConfig {
+        max_rk_order: 3,
+        aicc_penalty: 1.0,
+        ridge_lambda: 1.0e-12,
+        t_min: 298.15,
+        t_max: 6000.0,
+        fit_ternary: true
+    }
+}
+
+/// Single fitted SGTE endmember `G(...)` or interaction `L(...)` parameter.
+pub struct FittedParameter {
+    pub phase_name: str
+    pub param_type: str
+    pub constituents: Vec<str>
+    pub order: u64
+    pub coeffs: Vec<f64>
+    pub basis_indices: Vec<u64>
+    pub symbol_names: Vec<str>
+}
+
+/// Result of Stage-1 linear parameter fitting with AICc model selection.
+pub struct GenerateResult {
+    pub parameters: Vec<FittedParameter>
+    pub selected_rk_order: u64
+    pub aicc_scores: Vec<f64>
+    pub rmse: f64
+    pub param_names: Vec<str>
+    pub param_values: Vec<f64>
+}
+
+// ============================================================================
+// Exact SGTE Temperature Basis `[1, T, T*ln(T), T^2, T^3, T^(-1)]`
+// ============================================================================
+
+/// Exact SGTE Gibbs energy basis `G(T) = [1, T, T*ln(T), T^2, T^3, T^(-1)]`.
+pub fn sgte_g_basis(t: f64) -> Vec<f64> {
+    let t2: f64 = t * t
+    [1.0, t, t * t.ln(), t2, t2 * t, 1.0 / t]
+}
+
+/// Exact SGTE enthalpy basis `H(T) = G(T) - T * dG/dT = [1, 0, -T, -T^2, -2*T^3, 2*T^(-1)]`.
+pub fn sgte_h_basis(t: f64) -> Vec<f64> {
+    let t2: f64 = t * t
+    [1.0, 0.0, -t, -t2, -2.0 * t2 * t, 2.0 / t]
+}
+
+/// Exact SGTE entropy basis `S(T) = -dG/dT = [0, -1, -(1 + ln(T)), -2*T, -3*T^2, T^(-2)]`.
+pub fn sgte_s_basis(t: f64) -> Vec<f64> {
+    let t2: f64 = t * t
+    [0.0, -1.0, -(1.0 + t.ln()), -2.0 * t, -3.0 * t2, 1.0 / t2]
+}
+
+/// Exact SGTE heat capacity basis `Cp(T) = -T * d^2G/dT^2 = [0, 0, -1, -2*T, -6*T^2, -2*T^(-2)]`.
+pub fn sgte_cp_basis(t: f64) -> Vec<f64> {
+    let t2: f64 = t * t
+    [0.0, 0.0, -1.0, -2.0 * t, -6.0 * t2, -2.0 / t2]
+}
+
+priv fn sgte_basis_tdb_suffix(basis_idx: u64) -> str {
+    match basis_idx {
+        0 => ""
+        1 => "*T"
+        2 => "*T*LN(T)"
+        3 => "*T**2"
+        4 => "*T**3"
+        5 => "*T**(-1)"
+        _ => ""
+    }
+}
+
+priv fn sgte_basis_for_prop(prop_up: str, t: f64) -> Vec<f64> {
+    if prop_up == "HM" || prop_up == "HM_MIX" || prop_up == "HM_FORM" {
+        sgte_h_basis(t)
+    } else if prop_up == "SM" || prop_up == "SM_MIX" || prop_up == "SM_FORM" {
+        sgte_s_basis(t)
+    } else if prop_up == "CPM" || prop_up == "CPM_MIX" || prop_up == "CPM_FORM" {
+        sgte_cp_basis(t)
+    } else {
+        sgte_g_basis(t)
+    }
+}
+
+// ============================================================================
+// Ridge-Regularized SVD Weighted Least Squares & Exact AICc
+// ============================================================================
+
+/// Solves `(X^T W X + lambda I) beta = X^T W y` via SVD pseudoinverse on the augmented system
+/// `[sqrt(W) * X; sqrt(lambda) * I] beta = [sqrt(W) * y; 0]`.
+pub fn solve_ridge_svd(
+    x: ferrocal.math.Matrix,
+    y: Vec<f64>,
+    weights: Vec<f64>,
+    lambda: f64
+) -> Vec<f64> fails { ferrocal.FerrocalError } {
+    let n: u64 = x.rows
+    let p: u64 = x.cols
+    if n == 0 || p == 0 {
+        fail .InvalidInput { message: "design matrix must have positive rows and columns" }
+    }
+    if y.len() != n || weights.len() != n {
+        fail .InvalidInput { message: "solve_ridge_svd dimension mismatch between X, y, and weights" }
+    }
+    if !lambda.is_finite() || lambda < 0.0 {
+        fail .InvalidInput { message: "ridge_lambda must be finite and >= 0.0" }
+    }
+
+    let use_ridge: bool = lambda > 0.0
+    let total_rows: u64 = if use_ridge { n + p } else { n }
+    let a: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(total_rows, p)
+    let b: Vec<f64> = Vec.filled(total_rows, 0.0)
+
+    for i in 0..n {
+        let w: f64 = weights[i]
+        if !w.is_finite() || w < 0.0 {
+            fail .InvalidInput { message: "invalid non-finite or negative weight in solve_ridge_svd" }
+        }
+        let sw: f64 = w.sqrt()
+        for j in 0..p {
+            a.set(i, j, sw * x.get(i, j))
+        }
+        b[i] = sw * y[i]
+    }
+
+    if use_ridge {
+        let sl: f64 = lambda.sqrt()
+        for j in 0..p {
+            a.set(n + j, j, sl)
+            b[n + j] = 0.0
+        }
+    }
+
+    ferrocal.math.solve_svd_pinv(a, b, 1.0e-12)
+}
+
+/// Computes exact corrected Akaike Information Criterion:
+/// `AICc = n * ln(max(RSS / n, 1e-12)) + 2 * k * penalty + 2 * k * (k + 1) / (n - k - 1)`.
+/// Returns `+INF` when `n <= k + 1`.
+pub fn compute_aicc(n: u64, k: u64, rss: f64, penalty: f64) -> f64 {
+    if n == 0 || n <= k + 1 || !rss.is_finite() || rss < 0.0 {
+        return std.f64.INFINITY
+    }
+    let nf: f64 = n.to_f64()
+    let kf: f64 = k.to_f64()
+    let mse: f64 = (rss / nf).max(1.0e-12)
+    nf * mse.ln() + 2.0 * kf * penalty + (2.0 * kf * (kf + 1.0)) / (n - k - 1).to_f64()
+}
+
+// ============================================================================
+// Native JSON Dataset Loader (`std.json.Cursor`)
+// ============================================================================
+
+priv fn json_err(b: std.json.Bad) -> ferrocal.FerrocalError {
+    .InvalidInput { message: "ESPEI JSON parse error: ${b.format()}" }
+}
+
+priv fn find_comp_idx(comps_up: Vec<str>, name: str) -> Option<u64> {
+    let target: str = std.text.ascii_upper_str(name.trim())
+    for i in 0..comps_up.len() {
+        if comps_up[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_f64_or_array(c: std.json.Cursor) -> Vec<f64> fails { ferrocal.FerrocalError } {
+    let kind: std.json.Kind = match try c.kind() {
+        .Ok(k) => k
+        .Err(e) => fail json_err(e)
+    }
+    match kind {
+        .Number => {
+            let v: f64 = match try c.as_f64() {
+                .Ok(x) => x
+                .Err(e) => fail json_err(e)
+            }
+            [v]
+        }
+        .Array => {
+            let out: Vec<f64> = []
+            let cur: std.json.Cursor = c
+            loop {
+                let next_opt: Option<std.json.Cursor> = match try cur.next_elem() {
+                    .Ok(v) => v
+                    .Err(e) => fail json_err(e)
+                }
+                let .Some(el) = next_opt else { break }
+                let v: f64 = match try el.as_f64() {
+                    .Ok(x) => x
+                    .Err(e) => fail json_err(e)
+                }
+                out.push(v)
+            }
+            out
+        }
+        _ => fail .InvalidInput { message: "expected JSON number or array of numbers" }
+    }
+}
+
+priv fn read_str_array(c: std.json.Cursor) -> Vec<str> fails { ferrocal.FerrocalError } {
+    let out: Vec<str> = []
+    let cur: std.json.Cursor = c
+    loop {
+        let next_opt: Option<std.json.Cursor> = match try cur.next_elem() {
+            .Ok(v) => v
+            .Err(e) => fail json_err(e)
+        }
+        let .Some(el) = next_opt else { break }
+        let s: str = match try el.as_str() {
+            .Ok(x) => x
+            .Err(e) => fail json_err(e)
+        }
+        out.push(s)
+    }
+    out
+}
+
+priv fn flatten_f64_cursor(c: std.json.Cursor, mut out: Vec<f64>) fails { ferrocal.FerrocalError } {
+    let kind: std.json.Kind = match try c.kind() {
+        .Ok(k) => k
+        .Err(e) => fail json_err(e)
+    }
+    match kind {
+        .Number => {
+            let v: f64 = match try c.as_f64() {
+                .Ok(x) => x
+                .Err(e) => fail json_err(e)
+            }
+            out.push(v)
+        }
+        .Array => {
+            let cur: std.json.Cursor = c
+            loop {
+                let next_opt: Option<std.json.Cursor> = match try cur.next_elem() {
+                    .Ok(v) => v
+                    .Err(e) => fail json_err(e)
+                }
+                let .Some(el) = next_opt else { break }
+                flatten_f64_cursor(el, mut out)?
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn flatten_opt_f64_cursor(c: std.json.Cursor, mut out: Vec<Option<f64>>) fails { ferrocal.FerrocalError } {
+    let kind: std.json.Kind = match try c.kind() {
+        .Ok(k) => k
+        .Err(e) => fail json_err(e)
+    }
+    match kind {
+        .Null => out.push(.None)
+        .Number => {
+            let v: f64 = match try c.as_f64() {
+                .Ok(x) => x
+                .Err(e) => fail json_err(e)
+            }
+            out.push(.Some(v))
+        }
+        .Array => {
+            let cur: std.json.Cursor = c
+            loop {
+                let next_opt: Option<std.json.Cursor> = match try cur.next_elem() {
+                    .Ok(v) => v
+                    .Err(e) => fail json_err(e)
+                }
+                let .Some(el) = next_opt else { break }
+                flatten_opt_f64_cursor(el, mut out)?
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn parse_occupancies_list(solver_cur: std.json.Cursor, n_comps: u64) -> Vec<Vec<f64>> fails { ferrocal.FerrocalError } {
+    let occ_opt: Option<std.json.Cursor> = match try solver_cur.get_field("sublattice_occupancies") {
+        .Ok(v) => v
+        .Err(e) => fail json_err(e)
+    }
+    let out: Vec<Vec<f64>> = []
+    if occ_opt is .Some(occ_arr) {
+        let cur: std.json.Cursor = occ_arr
+        loop {
+            let next_opt: Option<std.json.Cursor> = match try cur.next_elem() {
+                .Ok(v) => v
+                .Err(e) => fail json_err(e)
+            }
+            let .Some(entry) = next_opt else { break }
+            let flat: Vec<f64> = []
+            flatten_f64_cursor(entry, mut flat)?
+            if !flat.is_empty() {
+                out.push(move flat)
+            }
+        }
+        return out
+    }
+
+    // Fallback: if sublattice_configurations is present without occupancies, emit unit endmember vectors.
+    let cfg_opt: Option<std.json.Cursor> = match try solver_cur.get_field("sublattice_configurations") {
+        .Ok(v) => v
+        .Err(e) => fail json_err(e)
+    }
+    if cfg_opt is .Some(cfg_arr) {
+        let cur: std.json.Cursor = cfg_arr
+        loop {
+            let next_opt: Option<std.json.Cursor> = match try cur.next_elem() {
+                .Ok(v) => v
+                .Err(e) => fail json_err(e)
+            }
+            let .Some(_) = next_opt else { break }
+            let y: Vec<f64> = Vec.filled(if n_comps > 0 { n_comps } else { 1 }, 1.0)
+            out.push(move y)
+        }
+    }
+    out
+}
+
+priv fn build_comp_from_pairs(
+    comps_up: Vec<str>,
+    names: Vec<str>,
+    vals: Vec<f64>
+) -> Vec<f64> {
+    let n: u64 = comps_up.len()
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let sum_known: f64 = 0.0
+    let count: u64 = if names.len() < vals.len() { names.len() } else { vals.len() }
+    for i in 0..count {
+        if find_comp_idx(comps_up, names[i]) is .Some(idx) {
+            x[idx] = vals[i]
+            seen[idx] = true
+            sum_known += vals[i]
+        }
+    }
+    let unseen_count: u64 = 0
+    let last_unseen: u64 = 0
+    for i in 0..n {
+        if !seen[i] {
+            unseen_count += 1
+            last_unseen = i
+        }
+    }
+    if unseen_count == 1 {
+        let rem: f64 = (1.0 - sum_known).max(0.0)
+        x[last_unseen] = rem
+    }
+    let total: f64 = 0.0
+    for i in 0..n {
+        total += x[i]
+    }
+    if total > 0.0 {
+        for i in 0..n {
+            x[i] /= total
+        }
+    }
+    x
+}
+
+/// Parses a standard ESPEI JSON dataset (`HM_FORM`, `HM_MIX`, `SM_MIX`, `CPM_MIX`, `ACR`, `LNA`, `ZPF`)
+/// directly in pure zero-capability Blood using `std.json.Cursor`.
+pub fn parse_espei_json(json_text: str, components: Vec<str>) -> EspeiDataset fails { ferrocal.FerrocalError } {
+    let comps_up: Vec<str> = []
+    for i in 0..components.len() {
+        let up: str = std.text.ascii_upper_str(components[i].trim())
+        if up != "VA" && up != "/-" {
+            comps_up.push(up)
+        }
+    }
+    if comps_up.is_empty() {
+        fail .InvalidInput { message: "parse_espei_json requires at least one non-vacancy component" }
+    }
+
+    let buf: std.text.Builder = std.text.Builder.from_str(json_text)
+    let root: std.json.Cursor = std.json.Cursor.new(buf.view_of())
+
+    let out_cur: std.json.Cursor = match try root.field("output") {
+        .Ok(c) => c
+        .Err(e) => fail json_err(e)
+    }
+    let raw_output: str = match try out_cur.as_str() {
+        .Ok(s) => s
+        .Err(e) => fail json_err(e)
+    }
+    let output_up: str = std.text.ascii_upper_str(raw_output.trim())
+
+    let weight: f64 = match try root.f64_or("weight", 1.0) {
+        .Ok(w) => w
+        .Err(e) => fail json_err(e)
+    }
+
+    let cond_cur: std.json.Cursor = match try root.field("conditions") {
+        .Ok(c) => c
+        .Err(e) => fail json_err(e)
+    }
+    let temps: Vec<f64> = match try cond_cur.get_field("T") {
+        .Ok(.Some(tc)) => read_f64_or_array(tc)?
+        .Ok(.None) => [1000.0]
+        .Err(e) => fail json_err(e)
+    }
+    let pressures: Vec<f64> = match try cond_cur.get_field("P") {
+        .Ok(.Some(pc)) => read_f64_or_array(pc)?
+        .Ok(.None) => [ferrocal.P_STD]
+        .Err(e) => fail json_err(e)
+    }
+
+    let values_cur: std.json.Cursor = match try root.field("values") {
+        .Ok(c) => c
+        .Err(e) => fail json_err(e)
+    }
+
+    let ds: EspeiDataset = EspeiDataset.empty()
+
+    // 1. ZPF tie-lines & tie-triangles
+    if output_up == "ZPF" {
+        let cur: std.json.Cursor = values_cur
+        let row_idx: u64 = 0
+        loop {
+            let next_opt: Option<std.json.Cursor> = match try cur.next_elem() {
+                .Ok(v) => v
+                .Err(e) => fail json_err(e)
+            }
+            let .Some(tl_cur) = next_opt else { break }
+
+            let t_val: f64 = if row_idx < temps.len() { temps[row_idx] } else { temps[temps.len() - 1] }
+            let p_val: f64 = if row_idx < pressures.len() { pressures[row_idx] } else { pressures[pressures.len() - 1] }
+
+            let phase_names: Vec<str> = []
+            let phase_comps: Vec<Vec<f64>> = []
+            let v_cur: std.json.Cursor = tl_cur
+            loop {
+                let v_opt: Option<std.json.Cursor> = match try v_cur.next_elem() {
+                    .Ok(v) => v
+                    .Err(e) => fail json_err(e)
+                }
+                let .Some(vertex) = v_opt else { break }
+                let v_iter: std.json.Cursor = vertex
+                let ph_el: Option<std.json.Cursor> = match try v_iter.next_elem() {
+                    .Ok(v) => v
+                    .Err(e) => fail json_err(e)
+                }
+                let comps_el: Option<std.json.Cursor> = match try v_iter.next_elem() {
+                    .Ok(v) => v
+                    .Err(e) => fail json_err(e)
+                }
+                let vals_el: Option<std.json.Cursor> = match try v_iter.next_elem() {
+                    .Ok(v) => v
+                    .Err(e) => fail json_err(e)
+                }
+                if ph_el is .Some(pe) && comps_el is .Some(ce) && vals_el is .Some(ve) {
+                    let ph_name: str = match try pe.as_str() {
+                        .Ok(s) => std.text.ascii_upper_str(s.trim())
+                        .Err(e) => fail json_err(e)
+                    }
+                    let c_names: Vec<str> = read_str_array(ce)?
+                    let c_vals_opt: Vec<Option<f64>> = []
+                    flatten_opt_f64_cursor(ve, mut c_vals_opt)?
+                    let all_present: bool = !c_vals_opt.is_empty()
+                    let c_vals: Vec<f64> = []
+                    for k in 0..c_vals_opt.len() {
+                        if c_vals_opt[k] is .Some(v) {
+                            c_vals.push(v)
+                        } else {
+                            all_present = false
+                        }
+                    }
+                    if all_present && c_names.len() == c_vals.len() {
+                        let full_x: Vec<f64> = build_comp_from_pairs(comps_up, c_names, c_vals)
+                        phase_names.push(ph_name)
+                        phase_comps.push(move full_x)
+                    }
+                }
+            }
+
+            if phase_names.len() >= 2 {
+                ds.zpf.push(ZpfTieLineDatum {
+                    temperature: t_val,
+                    pressure: p_val,
+                    phase_names: move phase_names,
+                    phase_compositions: move phase_comps,
+                    weight: weight
+                })
+            }
+            row_idx += 1
+        }
+        return ds
+    }
+
+    // 2. Activity (`ACR`, `ACR_<COMP>`, `LNA`, `LNA_<COMP>`)
+    if output_up == "ACR" || output_up.starts_with("ACR_") || output_up == "LNA" || output_up.starts_with("LNA_") {
+        let is_log: bool = output_up == "LNA" || output_up.starts_with("LNA_")
+        let comp_idx: u64 = 0
+        if output_up.starts_with("ACR_") || output_up.starts_with("LNA_") {
+            let suffix: str = output_up.replace("ACR_", "").replace("LNA_", "")
+            if find_comp_idx(comps_up, suffix) is .Some(idx) {
+                comp_idx = idx
+            }
+        }
+        let comp_field: Option<str> = match try root.opt_str("component") {
+            .Ok(v) => v
+            .Err(e) => fail json_err(e)
+        }
+        if comp_field is .Some(cname) {
+            if find_comp_idx(comps_up, cname) is .Some(idx) {
+                comp_idx = idx
+            }
+        }
+
+        let ref_phase: str = "EQUILIBRIUM"
+        let ref_comp: Option<Vec<f64>> = .None
+        let ref_opt: Option<std.json.Cursor> = match try root.get_field("reference_state") {
+            .Ok(v) => v
+            .Err(e) => fail json_err(e)
+        }
+        if ref_opt is .Some(rc) {
+            let rp_opt: Option<str> = match try rc.opt_str("phase") {
+                .Ok(v) => v
+                .Err(e) => fail json_err(e)
+            }
+            if rp_opt is .Some(rp) {
+                ref_phase = std.text.ascii_upper_str(rp.trim())
+            }
+            let rcomp_opt: Option<std.json.Cursor> = match try rc.get_field("composition") {
+                .Ok(v) => v
+                .Err(e) => fail json_err(e)
+            }
+            if rcomp_opt is .Some(rcc) {
+                ref_comp = .Some(read_f64_or_array(rcc)?)
+            }
+        }
+
+        // Extract compositions from `conditions.X_<COMP>` fields.
+        let x_names: Vec<str> = []
+        let x_arrays: Vec<Vec<f64>> = []
+        let cond_iter: std.json.Cursor = cond_cur
+        loop {
+            let f_opt: Option<std.json.Field> = match try cond_iter.next_field() {
+                .Ok(v) => v
+                .Err(e) => fail json_err(e)
+            }
+            let .Some(fld) = f_opt else { break }
+            let key: str = match try fld.key_str() {
+                .Ok(k) => k
+                .Err(e) => fail json_err(e)
+            }
+            let key_up: str = std.text.ascii_upper_str(key.trim())
+            if key_up.starts_with("X_") {
+                let cname: str = key_up.replace("X_", "")
+                let arr: Vec<f64> = read_f64_or_array(fld.value)?
+                x_names.push(cname)
+                x_arrays.push(move arr)
+            }
+        }
+
+        let flat_vals: Vec<Option<f64>> = []
+        flatten_opt_f64_cursor(values_cur, mut flat_vals)?
+        let n_pts: u64 = flat_vals.len()
+        for idx in 0..n_pts {
+            let .Some(act_val) = flat_vals[idx] else { continue }
+            let t_val: f64 = if idx < temps.len() { temps[idx] } else { temps[temps.len() - 1] }
+            let p_val: f64 = if idx < pressures.len() { pressures[idx] } else { pressures[pressures.len() - 1] }
+            let pt_vals: Vec<f64> = []
+            for k in 0..x_arrays.len() {
+                let arr_len: u64 = x_arrays[k].len()
+                let v: f64 = if idx < arr_len { x_arrays[k][idx] } else { x_arrays[k][arr_len - 1] }
+                pt_vals.push(v)
+            }
+            let comp: Vec<f64> = build_comp_from_pairs(comps_up, x_names, pt_vals)
+            let rc_clone: Option<Vec<f64>> = match ref_comp {
+                .Some(rv) => .Some(rv.clone())
+                .None => .None
+            }
+            ds.activities.push(ActivityDatum {
+                comp_idx: comp_idx,
+                temperature: t_val,
+                pressure: p_val,
+                composition: move comp,
+                ref_phase: ref_phase.clone(),
+                ref_comp: move rc_clone,
+                activity: act_val,
+                is_log_activity: is_log,
+                weight: weight
+            })
+        }
+        return ds
+    }
+
+    // 3. Thermochemical (`HM`, `HM_MIX`, `HM_FORM`, `SM`, `SM_MIX`, `CPM`, `CPM_MIX`, `GM`, `GM_MIX`)
+    let phase_name: str = "LIQUID"
+    let phases_opt: Option<std.json.Cursor> = match try root.get_field("phases") {
+        .Ok(v) => v
+        .Err(e) => fail json_err(e)
+    }
+    if phases_opt is .Some(pc) {
+        let ph_list: Vec<str> = read_str_array(pc)?
+        if !ph_list.is_empty() {
+            phase_name = std.text.ascii_upper_str(ph_list[0].trim())
+        }
+    }
+
+    let occupancies: Vec<Vec<f64>> = match try root.get_field("solver") {
+        .Ok(.Some(sc)) => parse_occupancies_list(sc, comps_up.len())?
+        .Ok(.None) => []
+        .Err(e) => fail json_err(e)
+    }
+
+    let prop_norm: str = if output_up == "HM_FORM" {
+        "HM"
+    } else if output_up == "SM_FORM" {
+        "SM"
+    } else if output_up == "CPM_FORM" {
+        "CPM"
+    } else {
+        output_up
+    }
+
+    let flat_vals: Vec<Option<f64>> = []
+    flatten_opt_f64_cursor(values_cur, mut flat_vals)?
+    let n_occ: u64 = if occupancies.is_empty() { 1 } else { occupancies.len() }
+    let n_t: u64 = temps.len()
+    let n_p: u64 = pressures.len()
+
+    let v_idx: u64 = 0
+    for pi in 0..n_p {
+        for ti in 0..n_t {
+            for oi in 0..n_occ {
+                if v_idx >= flat_vals.len() {
+                    break
+                }
+                if flat_vals[v_idx] is .Some(val) {
+                    let y: Vec<f64> = if oi < occupancies.len() {
+                        occupancies[oi].clone()
+                    } else {
+                        Vec.filled(comps_up.len(), 1.0 / comps_up.len().to_f64())
+                    }
+                    ds.thermochemical.push(ThermochemicalDatum {
+                        phase_name: phase_name.clone(),
+                        property: prop_norm.clone(),
+                        temperature: temps[ti],
+                        pressure: pressures[pi],
+                        site_fractions: move y,
+                        value: val,
+                        weight: weight
+                    })
+                }
+                v_idx += 1
+            }
+        }
+    }
+
+    ds
+}
+
+// ============================================================================
+// Stage-1 Linear Parameter Fitter (Endmembers, Binary RK + AICc, Ternary Muggianu)
+// ============================================================================
+
+priv fn pow_f64_u64(base: f64, exp: u64) -> f64 {
+    let acc: f64 = 1.0
+    for _ in 0..exp {
+        acc *= base
+    }
+    acc
+}
+
+priv fn format_symbol_name(prefix: str, idx: u64) -> str {
+    let b: std.text.Builder = std.text.Builder.new()
+    b.push_str(prefix)
+    if idx < 10 {
+        b.push_str("000")
+    } else if idx < 100 {
+        b.push_str("00")
+    } else if idx < 1000 {
+        b.push_str("0")
+    }
+    b.push_u64(idx)
+    b.finish()
+}
+
+priv fn is_mixing_prop(prop_up: str) -> bool {
+    prop_up == "HM_MIX" || prop_up == "SM_MIX" || prop_up == "CPM_MIX" || prop_up == "GM_MIX"
+}
+
+priv fn infer_temp_basis(data: Vec<ThermochemicalDatum>) -> Vec<u64> {
+    let has_h: bool = false
+    let has_s: bool = false
+    let has_cp: bool = false
+    let has_g: bool = false
+    for i in 0..data.len() {
+        let p: str = std.text.ascii_upper_str(data[i].property)
+        if p == "HM" || p == "HM_MIX" || p == "HM_FORM" {
+            has_h = true
+        } else if p == "SM" || p == "SM_MIX" || p == "SM_FORM" {
+            has_s = true
+        } else if p == "CPM" || p == "CPM_MIX" || p == "CPM_FORM" {
+            has_cp = true
+        } else if p == "GM" || p == "GM_MIX" {
+            has_g = true
+        }
+    }
+    let basis: Vec<u64> = []
+    if has_cp {
+        basis.push(0)
+        basis.push(1)
+        basis.push(2)
+    } else if has_s || has_g {
+        basis.push(0)
+        basis.push(1)
+    } else if has_h {
+        basis.push(0)
+    } else {
+        basis.push(0)
+    }
+    basis
+}
+
+/// Fits Stage-1 SGTE parameters (`G` endmembers, binary Redlich-Kister `L(0..=max_rk_order)`
+/// with automatic AICc model selection, and ternary Muggianu `L(0..=2)`) from thermochemical data.
+pub fn generate_parameters(
+    phase_name: str,
+    components: Vec<str>,
+    data: Vec<ThermochemicalDatum>,
+    config: GenerateConfig
+) -> GenerateResult fails { ferrocal.FerrocalError } {
+    if components.is_empty() {
+        fail .InvalidInput { message: "generate_parameters requires at least one component" }
+    }
+    if data.is_empty() {
+        fail .InvalidInput { message: "generate_parameters requires at least one thermochemical datum" }
+    }
+
+    let phase_up: str = std.text.ascii_upper_str(phase_name.trim())
+    let comps_up: Vec<str> = []
+    for i in 0..components.len() {
+        comps_up.push(std.text.ascii_upper_str(components[i].trim()))
+    }
+    let n_comp: u64 = comps_up.len()
+    let max_order: u64 = if config.max_rk_order > 6 { 6 } else { config.max_rk_order }
+
+    // Partition data into endmember points, binary mixing points, and ternary mixing points.
+    let endmember_pts: Vec<Vec<ThermochemicalDatum>> = []
+    for _ in 0..n_comp {
+        let bucket: Vec<ThermochemicalDatum> = []
+        endmember_pts.push(move bucket)
+    }
+    let binary_pts: Vec<ThermochemicalDatum> = []
+    let ternary_pts: Vec<ThermochemicalDatum> = []
+
+    for i in 0..data.len() {
+        let d: ThermochemicalDatum = data[i]
+        if !d.temperature.is_finite() || d.temperature <= 0.0 || !d.value.is_finite() || !d.weight.is_finite() || d.weight <= 0.0 {
+            fail .InvalidInput { message: "invalid thermochemical datum at index $i" }
+        }
+        if d.site_fractions.len() != n_comp {
+            fail .InvalidInput { message: "site_fractions length does not match component count" }
+        }
+        let prop_up: str = std.text.ascii_upper_str(d.property)
+        if is_mixing_prop(prop_up) {
+            let active_count: u64 = 0
+            for c in 0..n_comp {
+                if d.site_fractions[c] > 1.0e-6 {
+                    active_count += 1
+                }
+            }
+            if active_count == 2 {
+                binary_pts.push(ThermochemicalDatum {
+                    phase_name: d.phase_name.clone(),
+                    property: prop_up,
+                    temperature: d.temperature,
+                    pressure: d.pressure,
+                    site_fractions: d.site_fractions.clone(),
+                    value: d.value,
+                    weight: d.weight
+                })
+            } else if active_count >= 3 && n_comp == 3 && config.fit_ternary {
+                ternary_pts.push(ThermochemicalDatum {
+                    phase_name: d.phase_name.clone(),
+                    property: prop_up,
+                    temperature: d.temperature,
+                    pressure: d.pressure,
+                    site_fractions: d.site_fractions.clone(),
+                    value: d.value,
+                    weight: d.weight
+                })
+            }
+        } else {
+            // Pure endmember point: assign to dominant component.
+            let best_c: u64 = 0
+            let best_y: f64 = -1.0
+            for c in 0..n_comp {
+                if d.site_fractions[c] > best_y {
+                    best_y = d.site_fractions[c]
+                    best_c = c
+                }
+            }
+            endmember_pts[best_c].push(ThermochemicalDatum {
+                phase_name: d.phase_name.clone(),
+                property: prop_up,
+                temperature: d.temperature,
+                pressure: d.pressure,
+                site_fractions: d.site_fractions.clone(),
+                value: d.value,
+                weight: d.weight
+            })
+        }
+    }
+
+    let parameters: Vec<FittedParameter> = []
+    let param_names: Vec<str> = []
+    let param_values: Vec<f64> = []
+    let next_sym: u64 = 0
+    let total_rss: f64 = 0.0
+    let total_w: f64 = 0.0
+    let selected_rk_order: u64 = 0
+    let aicc_scores: Vec<f64> = []
+
+    // 1. Fit endmembers `G(PHASE, COMP; 0)` with SGTE basis `[1, T, T*ln(T), T^2, T^3, T^-1]`.
+    for c in 0..n_comp {
+        let pts: Vec<ThermochemicalDatum> = endmember_pts[c]
+        if pts.is_empty() {
+            continue
+        }
+        let has_h: bool = false
+        let has_s: bool = false
+        let has_cp: bool = false
+        let has_g: bool = false
+        let cp_count: u64 = 0
+        for i in 0..pts.len() {
+            let p: str = pts[i].property
+            if p == "HM" || p == "HM_FORM" { has_h = true }
+            else if p == "SM" || p == "SM_FORM" { has_s = true }
+            else if p == "CPM" || p == "CPM_FORM" {
+                has_cp = true
+                cp_count += 1
+            }
+            else { has_g = true }
+        }
+        let active_basis: Vec<u64> = []
+        if has_h || has_g { active_basis.push(0) }
+        if has_s || has_g { active_basis.push(1) }
+        if has_cp {
+            active_basis.push(2)
+            if cp_count >= 2 { active_basis.push(3) }
+            if cp_count >= 3 { active_basis.push(4) }
+            if cp_count >= 4 { active_basis.push(5) }
+        }
+        if active_basis.is_empty() {
+            active_basis.push(0)
+        }
+
+        let n: u64 = pts.len()
+        let p_dim: u64 = active_basis.len()
+        let x_mat: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(n, p_dim)
+        let y_vec: Vec<f64> = Vec.with_capacity(n)
+        let w_vec: Vec<f64> = Vec.with_capacity(n)
+
+        for i in 0..n {
+            let full_b: Vec<f64> = sgte_basis_for_prop(pts[i].property, pts[i].temperature)
+            for j in 0..p_dim {
+                x_mat.set(i, j, full_b[active_basis[j]])
+            }
+            y_vec.push(pts[i].value)
+            w_vec.push(pts[i].weight)
+        }
+
+        let beta: Vec<f64> = solve_ridge_svd(x_mat, y_vec, w_vec, config.ridge_lambda)?
+        let y_hat: Vec<f64> = x_mat.mul_vec(beta)
+        for i in 0..n {
+            let resid: f64 = y_vec[i] - y_hat[i]
+            total_rss += w_vec[i] * resid * resid
+            total_w += w_vec[i]
+        }
+
+        let syms: Vec<str> = []
+        for j in 0..p_dim {
+            let sym: str = format_symbol_name("VV", next_sym)
+            next_sym += 1
+            param_names.push(sym.clone())
+            param_values.push(beta[j])
+            syms.push(sym)
+        }
+
+        parameters.push(FittedParameter {
+            phase_name: phase_up.clone(),
+            param_type: "G",
+            constituents: [comps_up[c].clone()],
+            order: 0,
+            coeffs: move beta,
+            basis_indices: move active_basis,
+            symbol_names: move syms
+        })
+    }
+
+    // 2. Fit binary Redlich-Kister excess interactions with AICc model selection across `0..=max_order`.
+    if !binary_pts.is_empty() && n_comp >= 2 {
+        let temp_basis: Vec<u64> = infer_temp_basis(binary_pts)
+        let n_t: u64 = temp_basis.len()
+        let n: u64 = binary_pts.len()
+
+        let best_order: u64 = 0
+        let best_aicc: f64 = std.f64.INFINITY
+        let best_beta: Vec<f64> = []
+        let has_best: bool = false
+        let best_rss: f64 = 0.0
+        let best_w_sum: f64 = 0.0
+
+        for order in 0..=max_order {
+            let k: u64 = (order + 1) * n_t
+            let x_mat: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(n, k)
+            let y_vec: Vec<f64> = Vec.with_capacity(n)
+            let w_vec: Vec<f64> = Vec.with_capacity(n)
+
+            for i in 0..n {
+                let ya: f64 = binary_pts[i].site_fractions[0]
+                let yb: f64 = binary_pts[i].site_fractions[1]
+                let prod: f64 = ya * yb
+                let diff: f64 = ya - yb
+                let t_full: Vec<f64> = sgte_basis_for_prop(binary_pts[i].property, binary_pts[i].temperature)
+                for v in 0..=order {
+                    let rk: f64 = prod * pow_f64_u64(diff, v)
+                    for tb in 0..n_t {
+                        x_mat.set(i, v * n_t + tb, rk * t_full[temp_basis[tb]])
+                    }
+                }
+                y_vec.push(binary_pts[i].value)
+                w_vec.push(binary_pts[i].weight)
+            }
+
+            let beta: Vec<f64> = solve_ridge_svd(x_mat, y_vec, w_vec, config.ridge_lambda)?
+            let y_hat: Vec<f64> = x_mat.mul_vec(beta)
+            let rss: f64 = 0.0
+            let w_sum: f64 = 0.0
+            for i in 0..n {
+                let resid: f64 = y_vec[i] - y_hat[i]
+                rss += w_vec[i] * resid * resid
+                w_sum += w_vec[i]
+            }
+            let aicc: f64 = compute_aicc(n, k, rss, config.aicc_penalty)
+            aicc_scores.push(aicc)
+
+            let is_better: bool = if !has_best {
+                true
+            } else if aicc.is_finite() && best_aicc.is_finite() {
+                aicc < best_aicc
+            } else {
+                aicc.is_finite() && !best_aicc.is_finite()
+            }
+
+            if is_better {
+                best_order = order
+                best_aicc = aicc
+                best_beta = move beta
+                has_best = true
+                best_rss = rss
+                best_w_sum = w_sum
+            }
+        }
+
+        selected_rk_order = best_order
+        total_rss += best_rss
+        total_w += best_w_sum
+
+        for v in 0..=best_order {
+            let coeffs_v: Vec<f64> = []
+            let syms_v: Vec<str> = []
+            for tb in 0..n_t {
+                let val: f64 = best_beta[v * n_t + tb]
+                let sym: str = format_symbol_name("VV", next_sym)
+                next_sym += 1
+                param_names.push(sym.clone())
+                param_values.push(val)
+                coeffs_v.push(val)
+                syms_v.push(sym)
+            }
+            parameters.push(FittedParameter {
+                phase_name: phase_up.clone(),
+                param_type: "L",
+                constituents: [comps_up[0].clone(), comps_up[1].clone()],
+                order: v,
+                coeffs: move coeffs_v,
+                basis_indices: temp_basis.clone(),
+                symbol_names: move syms_v
+            })
+        }
+    }
+
+    // 3. Fit ternary Muggianu excess interaction `L(PHASE, A,B,C; 0/1/2)`.
+    if !ternary_pts.is_empty() && n_comp == 3 && config.fit_ternary {
+        let temp_basis: Vec<u64> = infer_temp_basis(ternary_pts)
+        let n_t: u64 = temp_basis.len()
+        let n: u64 = ternary_pts.len()
+        let k: u64 = 3 * n_t
+
+        let x_mat: ferrocal.math.Matrix = ferrocal.math.Matrix.zeros(n, k)
+        let y_vec: Vec<f64> = Vec.with_capacity(n)
+        let w_vec: Vec<f64> = Vec.with_capacity(n)
+
+        for i in 0..n {
+            let ya: f64 = ternary_pts[i].site_fractions[0]
+            let yb: f64 = ternary_pts[i].site_fractions[1]
+            let yc: f64 = ternary_pts[i].site_fractions[2]
+            let prod: f64 = ya * yb * yc
+            let shift: f64 = (1.0 - ya - yb - yc) / 3.0
+            let v_terms: Vec<f64> = [ya + shift, yb + shift, yc + shift]
+            let t_full: Vec<f64> = sgte_basis_for_prop(ternary_pts[i].property, ternary_pts[i].temperature)
+            for v in 0..3 {
+                let basis_val: f64 = prod * v_terms[v]
+                for tb in 0..n_t {
+                    x_mat.set(i, v * n_t + tb, basis_val * t_full[temp_basis[tb]])
+                }
+            }
+            y_vec.push(ternary_pts[i].value)
+            w_vec.push(ternary_pts[i].weight)
+        }
+
+        let beta: Vec<f64> = solve_ridge_svd(x_mat, y_vec, w_vec, config.ridge_lambda)?
+        let y_hat: Vec<f64> = x_mat.mul_vec(beta)
+        for i in 0..n {
+            let resid: f64 = y_vec[i] - y_hat[i]
+            total_rss += w_vec[i] * resid * resid
+            total_w += w_vec[i]
+        }
+
+        for v in 0..3 {
+            let coeffs_v: Vec<f64> = []
+            let syms_v: Vec<str> = []
+            for tb in 0..n_t {
+                let val: f64 = beta[v * n_t + tb]
+                let sym: str = format_symbol_name("VV", next_sym)
+                next_sym += 1
+                param_names.push(sym.clone())
+                param_values.push(val)
+                coeffs_v.push(val)
+                syms_v.push(sym)
+            }
+            parameters.push(FittedParameter {
+                phase_name: phase_up.clone(),
+                param_type: "L",
+                constituents: [comps_up[0].clone(), comps_up[1].clone(), comps_up[2].clone()],
+                order: v,
+                coeffs: move coeffs_v,
+                basis_indices: temp_basis.clone(),
+                symbol_names: move syms_v
+            })
+        }
+    }
+
+    let rmse: f64 = if total_w > 0.0 { (total_rss / total_w).sqrt() } else { 0.0 }
+
+    GenerateResult {
+        parameters: move parameters,
+        selected_rk_order: selected_rk_order,
+        aicc_scores: move aicc_scores,
+        rmse: rmse,
+        param_names: move param_names,
+        param_values: move param_values
+    }
+}
+
+// ============================================================================
+// SGTE .tdb Parameter Emitter
+// ============================================================================
+
+priv fn format_tdb_num(v: f64) -> str {
+    if !v.is_finite() || v == 0.0 {
+        return "0"
+    }
+    let neg: bool = v < 0.0
+    let av: f64 = v.abs()
+    let rounded: f64 = av.round()
+    if av >= 1.0e-4 && av < 1.0e12 && (av - rounded).abs() < 1.0e-7 {
+        let iv: u64 = rounded.to_u64()
+        let b: std.text.Builder = std.text.Builder.new()
+        if neg { b.push_byte('-') }
+        b.push_u64(iv)
+        return b.finish()
+    }
+    // Fixed-point 6 decimal digits for standard CALPHAD numbers.
+    let scaled: u64 = (av * 1000000.0 + 0.5).floor().to_u64()
+    let whole: u64 = scaled / 1000000
+    let frac: u64 = scaled % 1000000
+    let b: std.text.Builder = std.text.Builder.new()
+    if neg { b.push_byte('-') }
+    b.push_u64(whole)
+    if frac > 0 {
+        b.push_byte('.')
+        let div: u64 = 100000
+        let rem: u64 = frac
+        while div > 0 && rem > 0 {
+            let digit: u64 = rem / div
+            b.push_byte((48 + digit).to_u8())
+            rem = rem % div
+            div /= 10
+        }
+    }
+    b.finish()
+}
+
+/// Emits a valid SGTE `.tdb` string combining `base_db` with fitted symbolic `FUNCTION <prefix>xxxx`
+/// and `PARAMETER G/L(...)` statements that round-trip cleanly through `ferrocal.tdb.parse_tdb`.
+pub fn emit_fitted_tdb(
+    base_db: ferrocal.tdb.TdbDatabase,
+    fitted: GenerateResult,
+    symbol_prefix: str
+) -> str {
+    let prefix: str = if symbol_prefix.is_empty() { "VV" } else { std.text.ascii_upper_str(symbol_prefix) }
+    let base_text: str = ferrocal.tdb.to_tdb_string(base_db)
+
+    let func_block: std.text.Builder = std.text.Builder.new()
+    let param_block: std.text.Builder = std.text.Builder.new()
+    let sym_idx: u64 = 0
+
+    for i in 0..fitted.parameters.len() {
+        let fp: FittedParameter = fitted.parameters[i]
+        let expr_b: std.text.Builder = std.text.Builder.new()
+        for j in 0..fp.coeffs.len() {
+            let sym: str = format_symbol_name(prefix, sym_idx)
+            sym_idx += 1
+            func_block.push_str("FUNCTION ")
+            func_block.push_str(sym)
+            func_block.push_str(" 298.15 ")
+            func_block.push_str(format_tdb_num(fp.coeffs[j]))
+            func_block.push_str("; 6000 N !\n")
+
+            if j > 0 {
+                expr_b.push_byte('+')
+            }
+            expr_b.push_str(sym)
+            let b_idx: u64 = if j < fp.basis_indices.len() { fp.basis_indices[j] } else { 0 }
+            expr_b.push_str(sgte_basis_tdb_suffix(b_idx))
+        }
+
+        let constits: str = std.text.join(fp.constituents, ",")
+        param_block.push_str("PARAMETER ")
+        param_block.push_str(fp.param_type)
+        param_block.push_byte('(')
+        param_block.push_str(fp.phase_name)
+        param_block.push_byte(',')
+        param_block.push_str(constits)
+        param_block.push_byte(';')
+        param_block.push_u64(fp.order)
+        param_block.push_str(") 298.15 ")
+        param_block.push_str(expr_b.finish())
+        param_block.push_str("; 6000 N !\n")
+    }
+
+    let funcs_str: str = func_block.finish()
+    let params_str: str = param_block.finish()
+
+    // Insert FUNCTION definitions before the first PHASE line for clean SGTE ordering.
+    let lines: Vec<str> = base_text.lines()
+    let out: std.text.Builder = std.text.Builder.new()
+    let inserted_funcs: bool = false
+    for i in 0..lines.len() {
+        let trimmed_up: str = std.text.ascii_upper_str(lines[i].trim_start())
+        if !inserted_funcs && trimmed_up.starts_with("PHASE ") {
+            if !funcs_str.is_empty() {
+                out.push_str(funcs_str)
+                out.push_byte('\n')
+            }
+            inserted_funcs = true
+        }
+        out.push_str(lines[i])
+        out.push_byte('\n')
+    }
+    if !inserted_funcs && !funcs_str.is_empty() {
+        out.push_byte('\n')
+        out.push_str(funcs_str)
+    }
+    if !params_str.is_empty() {
+        out.push_byte('\n')
+        out.push_str(params_str)
+    }
+    out.finish()
+}
